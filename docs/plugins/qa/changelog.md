@@ -2,6 +2,12 @@
 
 This page lists user-visible changes per release.
 
+## 3.4.0: only a blocker starts another plan review round
+
+A QA plan review now ends at the first round that finds no blocker. Its concerns no longer send the plan back to the planner: the planner checks each one against the repository and records it as `accepted` (the plan leaves that gap uncovered in this run) or `declined` with its reason, without changing the scenarios, so testers run the plan the reviewer checked. The plan's `Review:` is `open`. A round with a blocker still goes back to the planner, who resolves its blockers and concerns, and the review still stops after three rounds.
+
+The concerns and the planner's decisions are listed in a `## Open coverage items` section at the end of the plan, written by the new `--open-items` option of the engine command `plan review`, and the QA report repeats them in a section of the same name before `## Issues Found`. `/qa:create-plan` and `/qa:run` print them with the review outcome. Open concerns still never stop `/qa:run`, so Delivery is unchanged.
+
 ## 3.3.0: plan identity, not-run causes and resumed plan reviews
 
 `/qa:run` and `/qa:create-plan` print `QA plan: <path> sha256=<hash> review=<state>` after the planner drafts a plan, after each revision and when the review ends. `/qa:run` also prints it when it selects an existing plan. Before every stop that happens before a run starts, `/qa:run` prints `QA not run: <cause>` immediately before the stop message, except when a generated plan has nothing to test. An unattended harness can use these lines to decide whether and how to run QA again. See [Lines for automation](../qa.md#lines-for-automation) for review states, causes and retry advice.
