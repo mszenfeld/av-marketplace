@@ -11,6 +11,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from dataclasses import field
 import hashlib
+import json
 from pathlib import Path
 import re
 
@@ -51,6 +52,12 @@ REVIEW_STATES = ("draft", *RECORDED_REVIEW_STATES)
 _LINE_START = r"(?:\A|(?<=\n)|(?<=\r)(?!\n))"
 _LINE_BREAK = re.compile(r"\r\n?|\n")
 _SOURCE_BOUNDARY = re.compile(rf"{_LINE_START}#{{1,2}}\s+")
+OPEN_ITEMS_HEADING = "## Open coverage items"
+OPEN_ITEMS_INTRO = "Concerns the last plan review left open, with the planner's decision on each. Testers do not run this section."
+OPEN_ITEM_DECISIONS = ("accepted", "declined", "undecided")
+_OPEN_ITEM_KEYS = frozenset({"location", "issue", "fix", "decision", "note"})
+_OPEN_ITEMS_SECTION = re.compile(rf"{_LINE_START}## Open coverage items[ \t]*(?=[\r\n]|\Z)")
+_OPEN_ITEMS_END = re.compile(rf"{_LINE_START}#{{1,3}}[ \t]")
 
 
 @dataclass
@@ -111,6 +118,7 @@ class Plan:
     scenarios: list[Scenario]
     users: dict[str, str] = field(default_factory=dict)
     review: str | None = None
+    open_items: list[str] = field(default_factory=list)
 
     @property
     def sections(self) -> dict[str, list[str]]:
@@ -214,11 +222,84 @@ def plan_identity(repo: Path, path: Path) -> dict[str, str]:
     }
 
 
-def record_review(repo: Path, path: Path, state: str) -> dict[str, str]:
-    """Record a review outcome without rewriting line endings, then return the plan identity."""
+def read_open_items(path: Path) -> list[dict[str, str]]:
+    """Read and validate the JSON items supplied to plan review."""
+
+    try:
+        items = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as error:
+        raise ConfigError("open items file is not readable JSON") from error
+
+    if not isinstance(items, list) or any(
+        not isinstance(item, dict)
+        or item.keys() != _OPEN_ITEM_KEYS
+        or not all(isinstance(value, str) for value in item.values())
+        or item["decision"] not in OPEN_ITEM_DECISIONS
+        or not item["location"].strip()
+        or not item["issue"].strip()
+        for item in items
+    ):
+        raise ConfigError(
+            "open items must be a JSON array of objects with exactly location, issue, fix, decision and note strings; "
+            "decision is accepted, declined or undecided"
+        )
+
+    return items
+
+
+def _flat(value: str) -> str:
+    return " ".join(value.split())
+
+
+def _open_item_line(item: dict[str, str]) -> str:
+    line = f"- [{item['decision']}] {_flat(item['location'])}: {_flat(item['issue'])}"
+    if fix := _flat(item["fix"]):
+        line += f" Fix: {fix}"
+    if note := _flat(item["note"]):
+        line += f" — {note}"
+    return line
+
+
+def _replace_open_items(text: str, items: list[dict[str, str]]) -> str:
+    """Drop any Open coverage items section, then append one for ``items``."""
+
+    line_break = _LINE_BREAK.search(text)
+    newline = line_break.group() if line_break else "\n"
+    section = _OPEN_ITEMS_SECTION.search(text)
+    if section is not None:
+        following = _OPEN_ITEMS_END.search(text, section.end())
+        before = text[:section.start()]
+        if following is not None:
+            text = before + text[following.start():]
+        else:
+            text = before.rstrip("\r\n") + newline
+
+    if not items:
+        return text
+
+    lines = [OPEN_ITEMS_HEADING, "", OPEN_ITEMS_INTRO, "", *(_open_item_line(item) for item in items)]
+    return text.rstrip("\r\n") + newline * 2 + newline.join(lines) + newline
+
+
+def _open_items(text: str) -> list[str]:
+    section = _OPEN_ITEMS_SECTION.search(text)
+    if section is None:
+        return []
+
+    following = _OPEN_ITEMS_END.search(text, section.end())
+    content = text[section.end():following.start() if following else len(text)]
+    return [line.rstrip() for line in content.split("\n") if line.startswith("- ")]
+
+
+def record_review(
+    repo: Path, path: Path, state: str, open_items: list[dict[str, str]] | None = None,
+) -> dict[str, str]:
+    """Record a review outcome and the plan's open coverage items without rewriting line endings, then return the plan identity."""
 
     if state not in RECORDED_REVIEW_STATES:
         raise ConfigError("review state must be approved, open, blocked or unreviewed")
+    if open_items and state != "open":
+        raise ConfigError("open items need review state open")
 
     try:
         path = path.resolve(strict=True)
@@ -242,7 +323,7 @@ def record_review(repo: Path, path: Path, state: str) -> dict[str, str]:
         newline = line_break.group() if line_break else "\n"
         updated = f"{source[:index]}{newline}{line}{source[index:]}"
 
-    atomic_write(path, f"{text[:start]}{updated}{text[end:]}".encode("utf-8"))
+    atomic_write(path, _replace_open_items(f"{text[:start]}{updated}{text[end:]}", open_items or []).encode("utf-8"))
     return plan_identity(repo, path)
 
 
@@ -319,7 +400,10 @@ def parse_plan(path: Path) -> Plan:
         start = SCENARIO.match(text, match.start())
     if start is not None:
         scenarios.append(_scenario(start, text[start.start():].rstrip()))
-    return Plan(path, source.get("branch"), source.get("head"), scenarios, _users_section(text), _review_state(source))
+    return Plan(
+        path, source.get("branch"), source.get("head"), scenarios, _users_section(text), _review_state(source),
+        _open_items(text),
+    )
 
 
 def resolve_plan(repo: Path, argument: str = "") -> dict[str, object]:

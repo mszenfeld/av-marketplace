@@ -20,6 +20,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 from av_config.errors import ConfigError
 from qa_engine.config import Config
+from qa_engine.plan import OPEN_ITEMS_INTRO
 from qa_engine.plan import check_plan
 from qa_engine.plan import parse_plan
 from qa_engine.plan import plan_identity
@@ -62,6 +63,26 @@ DESKTOP = '''### DESKTOP-01: Console prints the seed
 - **Expected:** Shot `console` shows the seed. (pkg/game/console/console.go:65)
 '''
 APP = '[qa.desktop.app]\ndriver = "fake"\n'
+OPEN_ITEMS = [
+    {
+        "location": "src/api.py", "issue": "DELETE /api/v1/cvs/{id} has\nno scenario.",
+        "fix": "Add a BE scenario.", "decision": "accepted", "note": "src/api.py:210 changes it.",
+    },
+    {
+        "location": "BE-01", "issue": "No 404 edge.", "fix": "Add a 404 edge.",
+        "decision": "declined", "note": "The route returns 410 (src/api.py:220).",
+    },
+    {"location": "FE-01", "issue": "Unverified tag.", "fix": "", "decision": "undecided", "note": ""},
+]
+OPEN_LINES = [
+    "- [accepted] src/api.py: DELETE /api/v1/cvs/{id} has no scenario. Fix: Add a BE scenario. — src/api.py:210 changes it.",
+    "- [declined] BE-01: No 404 edge. Fix: Add a 404 edge. — The route returns 410 (src/api.py:220).",
+    "- [undecided] FE-01: Unverified tag.",
+]
+SHAPE_ERROR = (
+    "open items must be a JSON array of objects with exactly location, issue, fix, decision and note strings; "
+    "decision is accepted, declined or undecided"
+)
 
 
 class PlanTests(unittest.TestCase):
@@ -227,6 +248,109 @@ class PlanTests(unittest.TestCase):
         record_review(self.repo, path, "approved")
 
         self.assertEqual(path.read_text(), "## Source\n- Review: approved\n- Review: approved\n")
+
+    def test_review_writes_open_coverage_items_at_plan_end(self) -> None:
+        for newline in (b"\n", b"\r\n"):
+            with self.subTest(newline=newline):
+                path = self.plan(review="draft")
+                original = path.read_bytes().replace(b"\n", newline)
+                path.write_bytes(original)
+                before = parse_plan(path)
+
+                result = record_review(self.repo, path, "open", OPEN_ITEMS)
+
+                expected = (
+                    original.replace(b"- Review: draft", b"- Review: open", 1).rstrip(b"\r\n")
+                    + newline * 2
+                    + newline.join([
+                        b"## Open coverage items", b"", OPEN_ITEMS_INTRO.encode(), b"",
+                        *(line.encode() for line in OPEN_LINES),
+                    ])
+                    + newline
+                )
+                self.assertEqual(path.read_bytes(), expected)
+                self.assertEqual(result["review"], "open")
+                after = parse_plan(path)
+                self.assertEqual(after.open_items, OPEN_LINES)
+                self.assertEqual([s.text for s in after.scenarios], [s.text for s in before.scenarios])
+
+    def test_review_replaces_and_removes_open_coverage_items(self) -> None:
+        path = self.plan(review="draft")
+        original = path.read_bytes()
+        record_review(self.repo, path, "open", OPEN_ITEMS)
+
+        record_review(self.repo, path, "open", OPEN_ITEMS[1:])
+
+        self.assertEqual(path.read_text().count("## Open coverage items"), 1)
+        self.assertEqual(parse_plan(path).open_items, OPEN_LINES[1:])
+
+        record_review(self.repo, path, "approved")
+
+        self.assertEqual(path.read_bytes(), original.replace(b"- Review: draft", b"- Review: approved", 1))
+
+    def test_review_preserves_scenario_after_open_coverage_items(self) -> None:
+        path = self.plan(review="draft")
+        record_review(self.repo, path, "open", OPEN_ITEMS)
+        scenario = (
+            "### BE-02: Delete a CV\n"
+            "- **Writes:** yes\n"
+            "- **Method:** DELETE /api/v1/cvs/1\n"
+            "- **Expected:** 204. (src/api.py:210)\n"
+        )
+        with path.open("a", encoding="utf-8") as plan_file:
+            plan_file.write("\n" + scenario)
+
+        before = parse_plan(path)
+        record_review(self.repo, path, "approved")
+        after = parse_plan(path)
+
+        self.assertEqual(before.open_items, OPEN_LINES)
+        self.assertEqual(after.open_items, [])
+        self.assertEqual([s.text for s in after.scenarios], [SCENARIO.rstrip(), scenario.rstrip()])
+
+    def test_record_review_rejects_open_items_for_other_states(self) -> None:
+        path = self.plan(review="draft")
+        original = path.read_bytes()
+        for state in ("approved", "blocked", "unreviewed"):
+            with self.subTest(state=state):
+                with self.assertRaisesRegex(ConfigError, "^open items need review state open$"):
+                    record_review(self.repo, path, state, OPEN_ITEMS)
+
+                self.assertEqual(path.read_bytes(), original)
+
+    def test_cli_plan_review_reads_open_items_file(self) -> None:
+        path = self.plan(review="draft")
+        relative = str(path.relative_to(self.repo))
+        items = Path(self.tmp.name) / "items.json"
+        items.write_text(json.dumps(OPEN_ITEMS), encoding="utf-8")
+
+        result = self.cli("plan", "review", relative, "--state", "open", "--open-items", str(items))
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)["review"], "open")
+        self.assertEqual(parse_plan(path).open_items, OPEN_LINES)
+
+        original = path.read_bytes()
+        read_error = "open items file is not readable JSON"
+        without_note = {key: value for key, value in OPEN_ITEMS[0].items() if key != "note"}
+        for content, message in (
+            ("not json", read_error),
+            (None, read_error),
+            (json.dumps([{**OPEN_ITEMS[0], "decision": "maybe"}]), SHAPE_ERROR),
+            (json.dumps([without_note]), SHAPE_ERROR),
+            (json.dumps({"items": OPEN_ITEMS}), SHAPE_ERROR),
+        ):
+            with self.subTest(content=content):
+                if content is None:
+                    items.unlink()
+                else:
+                    items.write_text(content, encoding="utf-8")
+
+                result = self.cli("plan", "review", relative, "--state", "open", "--open-items", str(items))
+
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"error": message})
+                self.assertEqual(path.read_bytes(), original)
 
     def test_record_review_updates_symlink_target_without_replacing_link(self) -> None:
         target = self.plan(name="original.md", review="draft")

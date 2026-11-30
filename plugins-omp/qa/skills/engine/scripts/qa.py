@@ -33,6 +33,7 @@ from qa_engine.plan import RECORDED_REVIEW_STATES
 from qa_engine.plan import check_plan
 from qa_engine.plan import parse_plan
 from qa_engine.plan import plan_identity
+from qa_engine.plan import read_open_items
 from qa_engine.plan import record_review
 from qa_engine.plan import resolve_plan
 from qa_engine.report import refresh_accounts
@@ -114,6 +115,7 @@ def parser() -> argparse.ArgumentParser:
     review.set_defaults(handler=_execute_plan_review)
     review.add_argument("plan", type=Path)
     review.add_argument("--state", choices=RECORDED_REVIEW_STATES, required=True)
+    review.add_argument("--open-items", type=Path)
     check = repo_option(plan_operations.add_parser("check"))
     check.set_defaults(handler=_execute_plan_check)
     check.add_argument("plan", type=Path)
@@ -331,7 +333,8 @@ def _execute_plan_identity(repo: Path, args: argparse.Namespace) -> tuple[dict[s
 
 def _execute_plan_review(repo: Path, args: argparse.Namespace) -> tuple[dict[str, str], int]:
     path = args.plan if args.plan.is_absolute() else repo / args.plan
-    return record_review(repo, path, args.state), 0
+    items = read_open_items(args.open_items) if args.open_items is not None else None
+    return record_review(repo, path, args.state, items), 0
 
 
 def _execute_plan_check(repo: Path, args: argparse.Namespace) -> tuple[dict[str, object], int]:
