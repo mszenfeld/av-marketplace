@@ -249,6 +249,27 @@ class PlanTests(unittest.TestCase):
 
         self.assertEqual(path.read_text(), "## Source\n- Review: approved\n- Review: approved\n")
 
+    def test_review_ignores_open_coverage_items_inside_fences(self) -> None:
+        for newline, opener, closer in ((b"\n", "```", "```"), (b"\r\n", "~~~~", "~~~~~"), (b"\r", "```", "```")):
+            with self.subTest(newline=newline, opener=opener):
+                example = f"{opener}markdown\n## Open coverage items\n- [accepted] x: y\n{closer}\n"
+                body = (
+                    SCENARIO.replace("- **Edge cases:**", example + "- **Edge cases:**")
+                    + "\n"
+                    + SCENARIO.replace("BE-01", "BE-02")
+                )
+                path = self.plan(body, review="draft")
+                original = path.read_bytes().replace(b"\n", newline)
+                path.write_bytes(original)
+                before = parse_plan(path)
+
+                record_review(self.repo, path, "approved")
+
+                self.assertEqual(path.read_bytes(), original.replace(b"- Review: draft", b"- Review: approved", 1))
+                after = parse_plan(path)
+                self.assertEqual((before.open_items, after.open_items), ([], []))
+                self.assertEqual([scenario.id for scenario in after.scenarios], ["BE-01", "BE-02"])
+
     def test_review_writes_open_coverage_items_at_plan_end(self) -> None:
         for newline in (b"\n", b"\r\n"):
             with self.subTest(newline=newline):
@@ -290,6 +311,7 @@ class PlanTests(unittest.TestCase):
 
     def test_review_preserves_scenario_after_open_coverage_items(self) -> None:
         path = self.plan(review="draft")
+        original = path.read_bytes()
         record_review(self.repo, path, "open", OPEN_ITEMS)
         scenario = (
             "### BE-02: Delete a CV\n"
@@ -297,8 +319,9 @@ class PlanTests(unittest.TestCase):
             "- **Method:** DELETE /api/v1/cvs/1\n"
             "- **Expected:** 204. (src/api.py:210)\n"
         )
-        with path.open("a", encoding="utf-8") as plan_file:
-            plan_file.write("\n" + scenario)
+        reviewed = path.read_text(encoding="utf-8")
+        reviewed = reviewed.replace(OPEN_LINES[0], f"```markdown\n### Example heading\n```\n{OPEN_LINES[0]}", 1)
+        path.write_text(reviewed + "\n" + scenario, encoding="utf-8")
 
         before = parse_plan(path)
         record_review(self.repo, path, "approved")
@@ -307,6 +330,8 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(before.open_items, OPEN_LINES)
         self.assertEqual(after.open_items, [])
         self.assertEqual([s.text for s in after.scenarios], [SCENARIO.rstrip(), scenario.rstrip()])
+        expected = original.replace(b"- Review: draft", b"- Review: approved", 1) + b"\n" + scenario.encode()
+        self.assertEqual(path.read_bytes(), expected)
 
     def test_record_review_rejects_open_items_for_other_states(self) -> None:
         path = self.plan(review="draft")
@@ -338,6 +363,10 @@ class PlanTests(unittest.TestCase):
             (None, read_error),
             (json.dumps([{**OPEN_ITEMS[0], "decision": "maybe"}]), SHAPE_ERROR),
             (json.dumps([without_note]), SHAPE_ERROR),
+            (json.dumps([{**OPEN_ITEMS[0], "location": "  "}]), SHAPE_ERROR),
+            (json.dumps([{**OPEN_ITEMS[0], "issue": ""}]), SHAPE_ERROR),
+            (json.dumps([{**OPEN_ITEMS[0], "fix": None}]), SHAPE_ERROR),
+            (json.dumps([1]), SHAPE_ERROR),
             (json.dumps({"items": OPEN_ITEMS}), SHAPE_ERROR),
         ):
             with self.subTest(content=content):

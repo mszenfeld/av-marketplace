@@ -8,6 +8,7 @@ User gaps carry ``name``, ``token``, and ``reason``; other gaps carry config nam
 from __future__ import annotations
 
 from collections.abc import Iterable
+from collections.abc import Iterator
 from dataclasses import dataclass
 from dataclasses import field
 import hashlib
@@ -31,7 +32,6 @@ from qa_engine.models import Run
 from qa_engine.models import StateStop
 
 SCENARIO = re.compile(r"^###[ \t]+((FE|BE|DESKTOP)-\d{2,})(?=[ \t:]|$)[ \t]*:?[ \t]*(.*)$", re.MULTILINE)
-BLOCK_BOUNDARY = re.compile(r"^#{1,3}[ \t]+.*$|^[ \t]*(?P<fence>`{3,}|~{3,})(?P<info>.*)$", re.MULTILINE)
 FIELD = re.compile(r"^(?:-[ \t]*)?\*\*([^*\n]+?):\*\*[ \t]*(.*)$", re.MULTILINE)
 TOKEN = re.compile(r"\$\{(QA_[A-Z0-9_]+)\}|\$(QA_[A-Z0-9_]+)(?![A-Za-z0-9_])")
 URL = re.compile(r"https?://[^\s`\"'<>]+", re.IGNORECASE)
@@ -56,8 +56,9 @@ OPEN_ITEMS_HEADING = "## Open coverage items"
 OPEN_ITEMS_INTRO = "Concerns the last plan review left open, with the planner's decision on each. Testers do not run this section."
 OPEN_ITEM_DECISIONS = ("accepted", "declined", "undecided")
 _OPEN_ITEM_KEYS = frozenset({"location", "issue", "fix", "decision", "note"})
-_OPEN_ITEMS_SECTION = re.compile(rf"{_LINE_START}## Open coverage items[ \t]*(?=[\r\n]|\Z)")
-_OPEN_ITEMS_END = re.compile(rf"{_LINE_START}#{{1,3}}[ \t]")
+_PLAN_LINE = re.compile(
+    rf"{_LINE_START}(?:#{{1,3}}[ \t]+[^\r\n]*|[ \t]*(?P<fence>`{{3,}}|~{{3,}})(?P<info>[^\r\n]*))"
+)
 
 
 @dataclass
@@ -260,19 +261,39 @@ def _open_item_line(item: dict[str, str]) -> str:
     return line
 
 
+def _unfenced_headings(text: str) -> Iterator[re.Match[str]]:
+    fence: str | None = None
+    for match in _PLAN_LINE.finditer(text):
+        marker = match.group("fence")
+        if marker:
+            if fence is None:
+                fence = marker
+            elif marker[0] == fence[0] and len(marker) >= len(fence) and not match.group("info").strip():
+                fence = None
+        elif fence is None:
+            yield match
+
+
+def _open_items_span(text: str) -> tuple[int, int, int] | None:
+    headings = _unfenced_headings(text)
+    for heading in headings:
+        if heading.group().rstrip(" \t") == OPEN_ITEMS_HEADING:
+            following = next(headings, None)
+            end = following.start() if following is not None else len(text)
+            return heading.start(), heading.end(), end
+    return None
+
+
 def _replace_open_items(text: str, items: list[dict[str, str]]) -> str:
     """Drop any Open coverage items section, then append one for ``items``."""
 
     line_break = _LINE_BREAK.search(text)
     newline = line_break.group() if line_break else "\n"
-    section = _OPEN_ITEMS_SECTION.search(text)
-    if section is not None:
-        following = _OPEN_ITEMS_END.search(text, section.end())
-        before = text[:section.start()]
-        if following is not None:
-            text = before + text[following.start():]
-        else:
-            text = before.rstrip("\r\n") + newline
+    span = _open_items_span(text)
+    if span is not None:
+        start, _, end = span
+        before = text[:start]
+        text = before + text[end:] if end < len(text) else before.rstrip("\r\n") + newline
 
     if not items:
         return text
@@ -282,13 +303,12 @@ def _replace_open_items(text: str, items: list[dict[str, str]]) -> str:
 
 
 def _open_items(text: str) -> list[str]:
-    section = _OPEN_ITEMS_SECTION.search(text)
-    if section is None:
+    span = _open_items_span(text)
+    if span is None:
         return []
 
-    following = _OPEN_ITEMS_END.search(text, section.end())
-    content = text[section.end():following.start() if following else len(text)]
-    return [line.rstrip() for line in content.split("\n") if line.startswith("- ")]
+    _, start, end = span
+    return [line.rstrip() for line in text[start:end].split("\n") if line.startswith("- ")]
 
 
 def record_review(
@@ -384,17 +404,7 @@ def parse_plan(path: Path) -> Plan:
     source = _source(text)
     scenarios: list[Scenario] = []
     start: re.Match[str] | None = None
-    fence: str | None = None
-    for match in BLOCK_BOUNDARY.finditer(text):
-        marker = match.group("fence")
-        if marker:
-            if fence is None:
-                fence = marker
-            elif marker[0] == fence[0] and len(marker) >= len(fence) and not match.group("info").strip():
-                fence = None
-            continue
-        if fence is not None:
-            continue
+    for match in _unfenced_headings(text):
         if start is not None:
             scenarios.append(_scenario(start, text[start.start():match.start()].rstrip()))
         start = SCENARIO.match(text, match.start())
