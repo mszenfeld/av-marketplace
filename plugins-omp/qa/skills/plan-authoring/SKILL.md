@@ -16,7 +16,7 @@ The caller supplies:
 - The three progress tasks (detect tools, draft, review), if the harness supports them. In the steps below, tasks 1-3 mean those subjects; `/qa:run` can map them to its own progress tasks. A subagent with no progress tool skips task updates, not the work.
 - Optionally, a `Desktop drivers:` block the caller already produced with qa:engine's Desktop drivers procedure.
 
-Build one **Config block** for every planner dispatch (draft and revise) and every reviewer dispatch. When `config.state` is `ok`, use exactly this projection of the engine's returned metadata:
+Build one **Config block** for every planner dispatch (draft, revise and decide) and every reviewer dispatch. When `config.state` is `ok`, use exactly this projection of the engine's returned metadata:
 
 ```text
 Config:
@@ -64,7 +64,7 @@ In OMP substitute the absolute path returned by `realpath skill://qa:engine/scri
 
 Write the results as a `Detected tools:` block: one `<tool>: available` or `<tool>: unavailable` line per tool above. The planner copies it into the plan's `## Detected Tools`.
 
-**Desktop drivers:** run qa:engine's Desktop drivers procedure, or reuse the `Desktop drivers:` block the caller supplied. Pass that block right after `Detected tools:` in the Step 3 draft dispatch and, unchanged, in every revise and reviewer dispatch of Step 4. The planner writes `- Desktop drivers: <comma-separated driver names, or none>` into `## Detected Tools`. Return the block to the caller with the plan.
+**Desktop drivers:** run qa:engine's Desktop drivers procedure, or reuse the `Desktop drivers:` block the caller supplied. Pass that block right after `Detected tools:` in the Step 3 draft dispatch and, unchanged, in every revise, decide and reviewer dispatch of Step 4. The planner writes `- Desktop drivers: <comma-separated driver names, or none>` into `## Detected Tools`. Return the block to the caller with the plan.
 
 **Task Update:** Mark task 1 as `completed`, task 2 as `in_progress`.
 
@@ -96,7 +96,7 @@ Keep `plan`, `source` and `changed_files` for the review. Print the plan identit
 
 ### Step 4: Review the Plan
 
-Run at most 3 review rounds. In round `n`:
+Run at most 3 review rounds; only a blocker starts another round. In round `n`:
 
 1. Dispatch the reviewer:
 
@@ -121,8 +121,9 @@ Run at most 3 review rounds. In round `n`:
 
 2. The reviewer's answer must be one JSON object `{"findings": [...]}` whose findings each carry a `severity` of `blocker`, `concern` or `nit`. On a failed dispatch or any other answer, the review could not run: end the review and keep the plan unreviewed, with the reason.
 3. No `blocker` or `concern` → the plan is approved; end the review.
-4. `n` is 3 → end the review; this round's blockers and concerns stay open for the user.
-5. Otherwise number this round's findings, continuing after the last number of earlier rounds, and dispatch the planner:
+4. No `blocker` → end the review; this round's concerns stay open. Number them, continuing after the last number of earlier rounds, and run **Decide open concerns** below.
+5. `n` is 3 → end the review; this round's blockers and concerns stay open for the user.
+6. Otherwise number this round's findings, continuing after the last number of earlier rounds, and dispatch the planner:
 
    ```
    Task(
@@ -144,11 +145,33 @@ Run at most 3 review rounds. In round `n`:
 
    The planner answers `{"plan": ..., "dispositions": [...]}`. On `{"error": ...}`, a failed dispatch or any other answer, end the review; this round's blockers and concerns stay open. Otherwise print the plan identity, record each disposition with its finding and start round `n + 1`.
 
+**Decide open concerns.** The review is over: the planner records a decision on each open concern and leaves the plan unchanged. Dispatch it:
+
+```
+Task(
+  subagent_type: "qa:test-planner",
+  run_in_background: false,
+  description: "Decide open concerns (round <n>)",
+  prompt: "Mode: decide
+Plan: <plan>
+Diff source: <source>
+Desktop drivers:
+<the Desktop drivers block's lines, without repeating its Desktop drivers: label>
+Config:
+<the Config block from Input, without repeating its Config: label>
+Round: <n> of 3
+Concerns:
+<this round's concerns, one per line: number, [concern] location: issue Fix: fix>"
+)
+```
+
+The planner answers `{"plan": ..., "decisions": [...]}` with one `{"finding": <number>, "outcome": "accepted|declined", "note": "<reason>"}` per concern. Give each concern the outcome and note of its number. A concern without a valid decision — after `{"error": ...}`, a failed dispatch, any other answer, a missing number or another outcome — is `undecided` with an empty note; explain a failed or malformed answer in `reason`. No decision closes a concern: `accepted` means the plan leaves that gap uncovered, `declined` that the planner found it does not hold, and both stay open.
+
 **Task Update:** Mark task 3 as `completed`.
 
 ### Step 5: Record the review outcome
 
-Run `plan review <plan> --state <state>`. Record `blocked` when `open_findings` contains a `blocker`, or when resuming a `blocked` plan whose `review.outcome` is `unreviewed`: a failed review cannot clear a recorded blocker. Otherwise record `review.outcome` (`approved`, `open` or `unreviewed`). Print the plan identity from the returned JSON. On failure, print the error and return the review outcome anyway. A later `/qa:run <plan>` resumes review if the saved state is `draft`, `blocked` or `unreviewed`.
+Run `plan review <plan> --state <state>`. Record `blocked` when `open_findings` contains a `blocker`, or when resuming a `blocked` plan whose `review.outcome` is `unreviewed`: a failed review cannot clear a recorded blocker. Otherwise record `review.outcome` (`approved`, `open` or `unreviewed`). When the review ended at Step 4 item 4, first use Write to save the open concerns to a temporary file outside the repository, as a JSON array in finding-number order with one `{"location": "<location>", "issue": "<issue>", "fix": "<fix>", "decision": "accepted|declined|undecided", "note": "<note, or empty>"}` object per concern, and add `--open-items <file>` to the call. The engine writes them to the plan's `## Open coverage items` section, which the QA report repeats; a call without `--open-items` removes that section. Print the plan identity from the returned JSON. On failure, print the error and return the review outcome anyway. A later `/qa:run <plan>` resumes review if the saved state is `draft`, `blocked` or `unreviewed`.
 
 ## Resume review
 
@@ -168,18 +191,18 @@ Return one JSON object to the caller; do not propose `/qa:run` from this skill. 
   "plan": "<saved plan path>",
   "desktop_drivers": "<the Desktop drivers block, verbatim>",
   "review": {"outcome": "approved|open|unreviewed", "round": 1, "reason": null},
-  "open_findings": [{"severity": "blocker|concern", "location": "<section or path>", "issue": "<finding>", "fix": "<requested fix>"}],
+  "open_findings": [{"severity": "blocker|concern", "location": "<section or path>", "issue": "<finding>", "fix": "<requested fix>", "decision": "accepted|declined|undecided", "note": "<planner's note>"}],
   "nits": [{"severity": "nit", "location": "<section or path>", "issue": "<finding>", "fix": "<optional fix>"}],
   "declined_findings": [{"number": 1, "severity": "blocker|concern|nit", "location": "<section or path>", "issue": "<finding>", "fix": "<requested fix>", "note": "<planner's reason>"}]
 }
 ```
 
-The alternatives in this shape are closed vocabularies, not literal strings containing `|`. Empty lists are `[]`. `round` is the last attempted review round (1-3); `reason` is `null` unless a dispatch, malformed answer or revision failure needs explaining.
+The alternatives in this shape are closed vocabularies, not literal strings containing `|`. Empty lists are `[]`. `round` is the last attempted review round (1-3); `reason` is `null` unless a dispatch, malformed answer, revision failure or decision failure needs explaining. `decision` and `note` are `null` except on the concerns of a review that ended at Step 4 item 4.
 
 - `approved` iff a valid reviewer answer has no blocker or concern. `open_findings` is empty; keep that approving round's optional nits.
-- `open` iff the last valid review still has blockers/concerns after round 3, or revision fails before they are cleared. Return those findings in `open_findings` and explain any revision failure in `reason`. Round exhaustion is not approval.
+- `open` iff a valid reviewer answer has concerns and no blocker, or the last valid review still has blockers after round 3 (that round's concerns stay open with them), or revision fails before they are cleared. Return those findings in `open_findings`, with the planner's decisions on the concerns of a review without blockers and that round's optional nits in `nits`, and explain any revision or decision failure in `reason`. Neither open concerns nor round exhaustion is approval.
 - `unreviewed` iff the reviewer dispatch/answer failed. Keep the reason and any unresolved findings from the last valid review; never erase them or call the plan approved.
 
 A planner's `declined` disposition is not proof that a finding was fixed. Preserve its numbered finding and note in `declined_findings`; only subsequent review resolves whether it remains open. If drafting/tool detection fails before a usable plan exists, return `{"error": "<reason>"}` instead; the caller stops and displays `Test plan generation failed: <reason>`.
 
-**Caller routing:** `/qa:create-plan` prints the review outcome, open findings, optional nits and declined findings, then proposes `/qa:run <plan>`. `/qa:run` uses the returned path and shows the review outcome; it prints open concerns and continues, while an open blocker requires an interactive run-anyway/stop choice (headless stops). Approved does not waive `plan check`, trust, origin or mutation checks. The execution command, not this skill, owns those choices and the subsequent run. `/qa:run` treats the outcome of a resumed review like a generated plan's.
+**Caller routing:** `/qa:create-plan` prints the review outcome, open findings with the planner's decisions, optional nits and declined findings, then proposes `/qa:run <plan>`. `/qa:run` uses the returned path and shows the review outcome; it prints open concerns with the planner's decisions and continues, while an open blocker requires an interactive run-anyway/stop choice (headless stops). Approved does not waive `plan check`, trust, origin or mutation checks. The execution command, not this skill, owns those choices and the subsequent run. `/qa:run` treats the outcome of a resumed review like a generated plan's.

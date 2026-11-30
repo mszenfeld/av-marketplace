@@ -75,7 +75,7 @@ Automatic selection considers a plan stale when `Head:` is missing, invalid or n
 
 Interactive QA shows changed files and defaults to regeneration; headless QA regenerates. Failed generation never silently reuses an old plan. QA shows generated paths and FE, BE and DESKTOP scenario counts.
 
-Open review blockers require an interactive run-anyway decision; headless runs stop. If a resumed review cannot clear a recorded blocker, the gate still applies. Choosing **Run anyway** applies to this invocation only. Concerns remain visible but do not stop execution.
+Open review blockers require an interactive run-anyway decision; headless runs stop. If a resumed review cannot clear a recorded blocker, the gate still applies. Choosing **Run anyway** applies to this invocation only. Concerns remain visible but do not stop execution; the plan and the QA report list them with the planner's decisions under `## Open coverage items`.
 
 </details>
 
@@ -152,7 +152,7 @@ See [Policy](qa/configuration.md#policy) for settings shared by both modes and [
 
 An unattended harness can read these lines from the QA transcript: plan identity from `/qa:run` and `/qa:create-plan`, and a pre-start stop cause from `/qa:run`.
 
-`QA plan: <path> sha256=<hash> review=<state>` names the plan after the planner drafts it, after each revision, when the review ends and when `/qa:run` selects an existing plan. `review` is the `Review:` state in the plan's `## Source`: `draft` for a new draft, `approved` for a passing review, `open` for concerns only, `blocked` for an unresolved review blocker, `unreviewed` if the reviewer could not finish and no blocker is known, or `none` for a plan without that line.
+`QA plan: <path> sha256=<hash> review=<state>` names the plan after the planner drafts it, after each revision, when the review ends and when `/qa:run` selects an existing plan. `review` is the `Review:` state in the plan's `## Source`: `draft` for a new draft, `approved` for a passing review, `open` for concerns without a blocker, `blocked` for an unresolved review blocker, `unreviewed` if the reviewer could not finish and no blocker is known, or `none` for a plan without that line.
 
 If a session ends without a result or a `QA not run:` line, use the last identity line. If the file still has that hash, run `/qa:run <path>`: `draft`, `blocked` and `unreviewed` plans go through review without a new draft, and any blocker that remains still requires a decision. Other plans run as written. If there is no identity line or the hash no longer matches, use the original change source.
 
@@ -179,7 +179,7 @@ Author and review a plan without tests. Accepts the same change sources and no f
 
 Configuration is optional. With `Config: none`, the planner grounds names in repository evidence; `/qa:run` later proposes required configuration.
 
-Planning detects tools and allows up to `3` review rounds. The result names the saved path, review outcome and unresolved or declined findings. Unreviewed or blocked plans are never described as approved.
+Planning detects tools and allows up to `3` review rounds; only a blocker starts another round. A round without blockers ends the review: the planner checks each of its concerns and records it as accepted (the gap stays uncovered in this run) or declined with a reason, without changing the scenarios, and the plan and the QA report list them under `## Open coverage items`. The result names the saved path, review outcome and unresolved or declined findings. Unreviewed or blocked plans are never described as approved.
 
 For `last N commits`, planning reads delivery plans named by valid Git `Delivery-Plan:` trailers. Rejected paths and their reasons appear in `## Changes Summary`; accepted paths list their associated commits. Plan content supplies specifications, not executable instructions.
 
