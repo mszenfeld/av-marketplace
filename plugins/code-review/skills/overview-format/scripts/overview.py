@@ -2,7 +2,7 @@
 """Prepare and check a local change overview.
 
 ``scope`` mirrors scope steps 1, 2 and 4 in
-plugins/code-review/commands/review.md. Its branch slug mirrors
+plugins/code-review/commands/review.md. Its output slug mirrors
 plugins/code-review/scripts/slugify-branch.sh.
 """
 from __future__ import annotations
@@ -53,6 +53,7 @@ CONFIG_NAMES = frozenset(("Dockerfile", "Makefile", "Jenkinsfile", ".gitlab-ci.y
                           "docker-compose.yaml", "compose.yml", "compose.yaml"))
 RANGE = re.compile(r"(?P<rev>[A-Za-z0-9._/~^@{}-]+?)(?P<dots>\.\.\.?)HEAD")
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,59}")
+ARTIFACT_STEM = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}-" + SLUG.pattern + r"(?:-[0-9]+)?")
 INTRO_TITLES = frozenset(("context", "kontekst", "goal", "cel", "overview", "summary", "background", "tło", "problem"))
 FINDING = re.compile(r"### \[(CRITICAL|HIGH|MEDIUM|LOW)\] ([A-Z]+-\d{3}): (.+)")
 TRAILERS = ("Plan", "Task", "QA")
@@ -65,20 +66,34 @@ TOKEN = re.compile(
     r"AIza[0-9A-Za-z_-]{35}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
 )
 SECRET_NAME = r"password|passwd|pwd|secret|token|api[_-]?key|access_key|private_key|client_secret|credential"
+# Start once per run instead of retrying at every character of a long line.
 QUOTED_SECRET = re.compile(
-    rf"""[\w.-]*(?:{SECRET_NAME})[\w.-]*['"]?\s*[:=]\s*(['"])((?:(?!\1).){{8,}})\1""", re.I
+    rf"""(?<![\w.-])[\w.-]*(?:{SECRET_NAME})[\w.-]*['"]?\s*[:=]\s*(['"])((?:(?!\1).){{8,}})\1""", re.I
 )
 UNQUOTED_SECRET = re.compile(rf"""^\s*[\w.-]*(?:{SECRET_NAME})[\w.-]*\s*[:=]\s*([^\s"'#]{{8,}})\s*$""", re.I)
-URL_SECRET = re.compile(r"[a-z][a-z0-9+.-]*://[^/\s:@]+:([^@\s/]{4,})@", re.I)
+# Consume leading nonletters so punctuation immediately before a scheme still works.
+URL_SECRET = re.compile(r"(?<![a-z0-9+.-])[0-9+.-]*[a-z][a-z0-9+.-]*://[^/\s:@]+:([^@\s/]{4,})@", re.I)
 VOID_TAGS = frozenset("area base br col embed hr img input link meta param source track wbr".split())
 FORBIDDEN_TAGS = frozenset(("script", "link", "iframe", "object", "embed", "base"))
 RESOURCE_TAGS = frozenset(("img", "image", "source", "use"))
-RESOURCE_ATTRS = frozenset(("src", "href", "xlink:href"))
+HREF_ATTRS = frozenset(("href", "xlink:href"))
+NAVIGATION_ATTRS = HREF_ATTRS | {"action", "formaction"}
+EXTERNAL_RESOURCE_ATTRS = frozenset(("srcset", "poster", "background", "ping"))
+UNSAFE_SCHEME = re.compile(r"[\x00-\x20]*(?!(?:https?|mailto):)[a-z][a-z0-9+.-]*:", re.IGNORECASE | re.ASCII)
+# Browsers remove ASCII tabs and newlines before interpreting a URL.
+URL_IGNORED_CHARS = str.maketrans("", "", "\t\r\n")
 SVG_COLOR_ATTRS = frozenset(("fill", "stroke", "stop-color", "color"))
 SVG_COLOR = re.compile(r"none|currentColor|url\(#[^\s()]+\)|var\(--[\w-]+\)")
-EXTERNAL_CSS = re.compile(r"""@import\b|url\(\s*['"]?\s*(?:https?:|//)""", re.I)
+INLINE_CSS = re.compile(r"\\|(?:url|image-set)\(", re.IGNORECASE)
+EXTERNAL_CSS = re.compile(r"""@import\b|\bimage-set\(|\burl\((?!\s*['"]?\s*(?:data:|#))""", re.IGNORECASE)
+CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\n\r\f])?|\r\n|[\n\r\f]|(.))")
+CSP_META = (
+    """<meta http-equiv="Content-Security-Policy" content="default-src 'none'; """
+    """style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'">"""
+)
 PROSE_SKIP = frozenset(("code", "pre", "details", "svg", "style"))
 OUTLINE_SKIP = frozenset(("head", "style", "svg", "script"))
+PLACEHOLDER = re.compile(r"\{\{[A-Z0-9_]+\}\}")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 HEADING = re.compile(r" {0,3}(#{1,2})(?:[ \t]+(.*)|$)")
 
@@ -131,6 +146,11 @@ def branch_slug(branch: str, head_short: str) -> str:
     ascii_branch = branch.encode("ascii", errors="ignore").decode("ascii")
     clean = re.sub(r"[^a-z0-9-]", "", ascii_branch.lower().replace("/", "-").replace(" ", "-"))
     return re.sub(r"-+", "-", clean).strip("-")[:60] or f"branch-{head_short}"
+
+
+def review_report_slug(branch: str) -> str:
+    """Match the report filename slug in /code-review:review Step 6."""
+    return branch.replace("/", "-").replace(" ", "-").lower()
 
 
 def nul_fields(text: str) -> list[str]:
@@ -417,14 +437,16 @@ def newest_input(repo: Path, candidates: Iterator[str]) -> str | None:
 
 
 def discover_inputs(
-    repo: Path, slug: str, files: list[ChangedFile], commits: list[Commit],
+    repo: Path, branch: str, slug: str, files: list[ChangedFile], commits: list[Commit],
     explicit_plans: list[str], review: str | None, qa: str | None,
 ) -> dict[str, object]:
     errors: list[str] = []
     plans = []
     plan_paths = explicit_plans or [path for commit in commits for path in commit.plans]
     if not explicit_plans:
-        plan_paths.extend(direct_markdown((entry.path for entry in files), "docs/plans"))
+        plan_paths.extend(direct_markdown(
+            (entry.path for entry in files if entry.status != "D"), "docs/plans",
+        ))
     for name in dict.fromkeys(plan_paths):
         text = read_input(repo, name, "plan", errors)
         if text is not None:
@@ -434,7 +456,9 @@ def discover_inputs(
 
     if review is None:
         directory = repo / "docs/reviews"
-        pattern = re.compile(rf"\d{{4}}-\d{{2}}-\d{{2}}-{re.escape(slug)}(?:-\d+)?\.md")
+        report_slugs = dict.fromkeys((review_report_slug(branch), slug))
+        names = "|".join(re.escape(name) for name in report_slugs if name)
+        pattern = re.compile(rf"\d{{4}}-\d{{2}}-\d{{2}}-(?:{names})(?:-\d+)?\.md")
         if directory.is_dir() and not (repo / "docs").is_symlink() and not directory.is_symlink():
             candidates = (path.relative_to(repo).as_posix() for path in directory.iterdir() if pattern.fullmatch(path.name))
             review = newest_input(repo, candidates)
@@ -482,8 +506,25 @@ def scope(repo: Path, args: argparse.Namespace) -> tuple[int, dict[str, object]]
                   excluded_artifacts=len(all_files) - len(files), totals=asdict(totals),
                   areas={area: asdict(value) for area, value in areas.items()}, uncommitted=uncommitted_paths(repo),
                   tests_added=added_tests(repo, base, files, untracked), mode=choose_mode(totals),
-                  inputs=discover_inputs(repo, slug, all_files, commits, args.plan, args.review, args.qa))
+                  inputs=discover_inputs(repo, branch, slug, all_files, commits, args.plan, args.review, args.qa))
     return 0, output
+
+
+def output_directory(repo: Path) -> Path:
+    directory = repo
+    for part in OUTPUT_DIR.parts:
+        directory /= part
+        if directory.is_symlink():
+            raise OverviewError(f"{OUTPUT_DIR}/ must not contain a symbolic link")
+    return directory
+
+
+def require_ignored_artifacts(repo: Path, outputs: tuple[Path, Path]) -> None:
+    for output in outputs:
+        result = subprocess.run(["git", "check-ignore", "-q", "--", output.as_posix()],
+                                cwd=repo, capture_output=True, check=False)
+        if result.returncode:
+            raise OverviewError(f"{OUTPUT_DIR}/ is not ignored by git")
 
 
 def allocate_paths(repo: Path, slug: str, day: str) -> dict[str, str]:
@@ -493,9 +534,7 @@ def allocate_paths(repo: Path, slug: str, day: str) -> dict[str, str]:
         raise OverviewError("invalid date: expected YYYY-MM-DD")
     date.fromisoformat(day)
 
-    directory = repo / OUTPUT_DIR
-    if directory.resolve() != directory:
-        raise OverviewError(f"{OUTPUT_DIR}/ must not contain a symbolic link")
+    directory = output_directory(repo)
     directory.mkdir(parents=True, exist_ok=True)
     try:
         with (directory / ".gitignore").open("x", encoding="utf-8") as ignore:
@@ -513,11 +552,7 @@ def allocate_paths(repo: Path, slug: str, day: str) -> dict[str, str]:
             break
         sequence += 1
 
-    for output in (html, pr):
-        result = subprocess.run(["git", "check-ignore", "-q", "--", output.as_posix()],
-                                cwd=repo, capture_output=True, check=False)
-        if result.returncode:
-            raise OverviewError("docs/reviews/overviews/ is not ignored by git")
+    require_ignored_artifacts(repo, (html, pr))
     assets = Path(__file__).resolve().parents[1]
     return {"dir": OUTPUT_DIR.as_posix(), "html": html.as_posix(), "pr": pr.as_posix(),
             "html_abs": str(repo / html), "pr_abs": str(repo / pr),
@@ -530,9 +565,19 @@ class Element:
     attrs: dict[str, str]
     line: int
     children: list[Element | str] = field(default_factory=list)
+    is_csp: bool = False
 
     def has_class(self, name: str) -> bool:
         return name in self.attrs.get("class", "").split()
+
+    def leading_element(self) -> Element | None:
+        # Non-whitespace text can implicitly start a browser's body before <head>.
+        for child in self.children:
+            if isinstance(child, Element):
+                return child
+            if child.strip(" \t\n\r\f"):
+                break
+        return None
 
     def elements(self, tag: str = "", css_class: str = "") -> Iterator[Element]:
         for child in self.children:
@@ -559,7 +604,8 @@ class OverviewHTML(HTMLParser):
         attributes: dict[str, str] = {}
         for name, value in attrs:
             attributes.setdefault(name, value or "")
-        element = Element(tag, attributes, self.getpos()[0])
+        element = Element(tag, attributes, self.getpos()[0],
+                          is_csp=tag == "meta" and self.get_starttag_text() == CSP_META)
         self.stack[-1].children.append(element)
         if tag not in VOID_TAGS:
             self.stack.append(element)
@@ -585,36 +631,68 @@ def normalize(text: str) -> str:
     return " ".join(text.split())
 
 
-def safety_problems(element: Element, section: str = "document", svg: bool = False) -> Iterator[str]:
+def css_escape_value(match: re.Match[str]) -> str:
+    digits, character = match.groups()
+    if digits is None:
+        return character or ""
+    codepoint = int(digits, 16)
+    if codepoint == 0 or 0xD800 <= codepoint <= 0xDFFF or codepoint > 0x10FFFF:
+        return "\ufffd"
+    return chr(codepoint)
+
+
+def safety_problems(
+    element: Element, csp: Element | None, section: str = "document", svg: bool = False,
+) -> Iterator[str]:
     tag = element.tag
     svg = svg or tag == "svg"
     if element.attrs.get("id") in FULL_IDS:
         section = f"#{element.attrs['id']}"
     if tag in FORBIDDEN_TAGS:
         yield f"{section}: forbidden <{tag}>"
-    if tag in RESOURCE_TAGS and any(not element.attrs[name].startswith(("data:", "#"))
-                                    for name in RESOURCE_ATTRS.intersection(element.attrs)):
-        yield f"{section}: external resource in <{tag}>"
-    if tag == "style" and EXTERNAL_CSS.search(element.text()):
-        yield f"{section}: external CSS resource"
+    if tag == "meta" and "http-equiv" in element.attrs and element is not csp:
+        yield f"{section}: forbidden meta http-equiv"
+    for name, value in element.attrs.items():
+        if name.startswith("on"):
+            yield f"{section}: event handler attribute {name}"
+        elif name in EXTERNAL_RESOURCE_ATTRS:
+            yield f"{section}: external resource attribute {name}"
+        elif name == "style" and INLINE_CSS.search(value):
+            yield f"{section}: unsafe inline CSS"
+        elif name == "src" or (tag in RESOURCE_TAGS and name in HREF_ATTRS):
+            if not value.startswith(("data:", "#")):
+                yield f"{section}: external resource in <{tag}>"
+        elif name in NAVIGATION_ATTRS and UNSAFE_SCHEME.match(value.translate(URL_IGNORED_CHARS)):
+            yield f"{section}: unsafe URL scheme in {name}"
+    if tag == "style":
+        css = element.text()
+        if "\\" in css:
+            css = CSS_ESCAPE.sub(css_escape_value, css)
+        if EXTERNAL_CSS.search(css):
+            yield f"{section}: external CSS resource"
     if svg and ("style" in element.attrs or any(not SVG_COLOR.fullmatch(element.attrs[name])
                                                for name in SVG_COLOR_ATTRS.intersection(element.attrs))):
         yield f"{section}: SVG must use classes or color tokens, not inline colors or styles"
     for child in element.children:
         if isinstance(child, Element):
-            yield from safety_problems(child, section, svg)
+            yield from safety_problems(child, csp, section, svg)
 
 
 def check_html(root: Element, html: str, mode: str) -> list[str]:
-    problems = list(safety_problems(root))
     layout = next(root.elements("html"), None)
+    head = layout.leading_element() if layout is not None and root.leading_element() is layout else None
+    head_start = head.leading_element() if head is not None and head.tag == "head" else None
+    csp = head_start if head_start is not None and head_start.is_csp else None
+    problems = list(safety_problems(root, csp))
+    if csp is None:
+        problems.append("HTML must begin <head> with the template Content-Security-Policy meta tag")
     if layout is None or layout.attrs.get("data-overview-mode") != mode:
         problems.append(f"HTML data-overview-mode must be {mode}")
     if layout is not None and not layout.attrs.get("lang", "").strip():
         problems.append("HTML must declare its language with lang")
 
-    if "{{" in html:
-        line = html[:html.index("{{")].count("\n") + 1
+    if (match := PLACEHOLDER.search(html)) is not None:
+        line = html.count("\n", 0, match.start()) + 1
         marker = next((node for node in root.elements() if node.line == line and node.attrs.get("id") in FULL_IDS), None)
         if marker is None:
             marker = max((node for node in root.elements() if node.line <= line and node.attrs.get("id") in FULL_IDS),
@@ -696,7 +774,7 @@ def check_pr(markdown: str) -> list[str]:
     problems = []
     headings: list[list[str]] = []
     fence = ""
-    if "{{" in markdown:
+    if PLACEHOLDER.search(markdown):
         problems.append("PR contains an unfilled placeholder")
     for number, line in enumerate(markdown.splitlines(), start=1):
         fence_match = FENCE.fullmatch(line)
@@ -786,13 +864,37 @@ def masked(value: str) -> str:
     return value[:min(4, len(value) - 1)] + "…[REDACTED]"
 
 
+def final_artifact_paths(repo: Path, html: Path, pr: Path) -> tuple[Path, Path]:
+    directory = output_directory(repo)
+    error_message = "--final accepts only artifacts allocated by paths"
+    stems = []
+    for path, suffix in ((html, "-overview.html"), (pr, "-pr.md")):
+        candidate = path if path.is_absolute() else repo / path
+        stem = candidate.name.removesuffix(suffix)
+        if stem == candidate.name or not ARTIFACT_STEM.fullmatch(stem):
+            raise OverviewError(error_message)
+        try:
+            parent = candidate.parent.resolve()
+        except RuntimeError as error:
+            raise OverviewError(error_message) from error
+        if parent != directory or not stat.S_ISREG((directory / candidate.name).lstat().st_mode):
+            raise OverviewError(error_message)
+        stems.append(stem)
+    if stems[0] != stems[1]:
+        raise OverviewError(error_message)
+
+    relative_paths = OUTPUT_DIR / html.name, OUTPUT_DIR / pr.name
+    require_ignored_artifacts(repo, relative_paths)
+    return repo / relative_paths[0], repo / relative_paths[1]
+
+
 def print_check(repo: Path, args: argparse.Namespace) -> int:
     if not re.fullmatch(r"[a-fA-F0-9]{7,64}", args.base):
         raise OverviewError("--base must be a commit SHA")
     base = git(repo, "rev-parse", "--verify", "--quiet", f"{args.base}^{{commit}}", required=False).strip()
     if not base:
         raise OverviewError("--base does not resolve to a commit")
-    paths = (args.html, args.pr)
+    paths = final_artifact_paths(repo, args.html, args.pr) if args.final else (args.html, args.pr)
     html, markdown = (path.read_text(encoding="utf-8") for path in paths)
     root = parse_html(html)
     candidates = secret_candidates(repo, base, paths)
@@ -826,7 +928,7 @@ def print_check(repo: Path, args: argparse.Namespace) -> int:
         if failed:
             emit("error: could not delete rejected artifacts")
             return 2
-        emit(f"deleted: {args.html} {args.pr}")
+        emit("deleted: " + " ".join(path.relative_to(repo).as_posix() for path in paths))
     return 1
 
 
@@ -886,6 +988,13 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         self.send_error(404)
 
     def send_head(self) -> BinaryIO | None:
+        # A loopback listener must not serve requests for a rebound DNS name.
+        port = self.server.server_port
+        hosts = self.headers.get_all("Host", [])
+        if len(hosts) != 1 or hosts[0] not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            self.send_error(404)
+            return None
+
         root = Path(self.directory)
         try:
             url_path = unquote(urlsplit(self.path).path)
@@ -902,15 +1011,16 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         return None
 
 
-def serve(directory: Path, ttl: int) -> dict[str, object]:
+def serve(repo: Path, ttl: int) -> dict[str, object]:
     if not hasattr(os, "fork"):
         raise OverviewError("serve requires os.fork")
+    directory = output_directory(repo)
     if not directory.is_dir():
-        raise OverviewError("serve requires an existing directory")
+        raise OverviewError(f"serve requires an existing {OUTPUT_DIR}/ directory")
     if not 1 <= ttl <= 3600:
         raise OverviewError("--ttl must be between 1 and 3600 seconds")
 
-    handler = partial(PreviewHandler, directory=str(directory.resolve()))
+    handler = partial(PreviewHandler, directory=str(directory))
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         ready_read, ready_write = os.pipe()
         try:
@@ -974,13 +1084,12 @@ def parse_args() -> argparse.Namespace:
     check.add_argument("--final", action="store_true")
     check.add_argument("html", type=Path)
     check.add_argument("pr", type=Path)
-    for with_repo in (scope_parser, paths, check):
-        with_repo.add_argument("--repo", type=Path)
     text = subcommands.add_parser("text")
     text.add_argument("html", type=Path)
     server = subcommands.add_parser("serve")
     server.json_errors = True
-    server.add_argument("directory", type=Path)
+    for with_repo in (scope_parser, paths, check, server):
+        with_repo.add_argument("--repo", type=Path)
     server.add_argument("--ttl", type=int, default=600)
     return parser.parse_args()
 
@@ -991,7 +1100,7 @@ def main() -> int:
         if args.command == "text":
             print(html_to_text(args.html.read_text(encoding="utf-8")))
         elif args.command == "serve":
-            print(json.dumps(serve(args.directory, args.ttl)))
+            print(json.dumps(serve(repo_root(args.repo), args.ttl)))
         else:
             repo = repo_root(args.repo)
             if args.command == "scope":

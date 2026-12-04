@@ -78,7 +78,7 @@ The task loop dispatches the routed developer agent, then `delivery:task-reviewe
 
 Each task commit carries `Delivery-Plan: <PLAN_PATH>`, `Delivery-Task: <N>`, and `Delivery-Task-Title: <title>`. If you choose to accept unresolved review findings, it also carries `Delivery-Review: accepted-with-open-findings`.
 
-A QA fix commit carries `Delivery-Plan: <PLAN_PATH>`, `Delivery-QA: <report path>` and `Delivery-QA-Result: <Pass|Fail|Budget Exhausted|Stopped>`; it has no task number, so resuming never counts it as a task. Resuming a delivery whose tasks are all done runs Verification, QA and the final review again.
+A QA fix commit carries `Delivery-Plan: <PLAN_PATH>`, `Delivery-QA: <report path>` and `Delivery-QA-Result: <Pass|Fail|Budget Exhausted|Stopped>`; it has no task number, so resuming never counts it as a task. Resuming a delivery whose tasks are all done runs Verification, QA, the final review and the change overview again.
 
 To resume, run `/delivery:execute <PLAN_PATH>`. Delivery skips a task only if a commit for that exact plan path contains both its task number and exactly the same task title as the current plan. If a task number matches but the title differs (or the title trailer is missing), Delivery stops and shows the commit, task number, committed title, and plan title rather than silently treating the task as done. The stop message names them: `Task N is committed as "<committed title>" in <commit>, but <plan> titles it "<plan title>"`.
 

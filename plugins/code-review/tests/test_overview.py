@@ -9,8 +9,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from http.client import HTTPConnection
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 PLUGIN = Path(__file__).resolve().parents[1]
@@ -31,6 +33,10 @@ Lock an account after five failed attempts.
 ## How to revert
 Revert the merge commit.
 """
+CSP_META = (
+    """<meta http-equiv="Content-Security-Policy" content="default-src 'none'; """
+    """style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'">"""
+)
 
 
 class OverviewTests(unittest.TestCase):
@@ -88,10 +94,16 @@ class OverviewTests(unittest.TestCase):
         self, html: str | None = None, pr: str = BASE_PR, *,
         mode: str = "full", code: int = 0, final: bool = False,
     ) -> str:
+        if final:
+            paths = json.loads(self.cli("paths", "--slug", "feature-x"))
+            self.html = self.repo / paths["html"]
+            self.pr = self.repo / paths["pr"]
+            check_args = ("--final", paths["html"], paths["pr"])
+        else:
+            check_args = (self.html, self.pr)
         self.html.write_text(self.example() if html is None else html, encoding="utf-8")
         self.pr.write_text(pr, encoding="utf-8")
-        args = ["--final"] if final else []
-        return self.cli("check", "--base", self.base, "--mode", mode, *args, self.html, self.pr, code=code)
+        return self.cli("check", "--base", self.base, "--mode", mode, *check_args, code=code)
 
     def test_explicit_range_and_small_change_is_short(self) -> None:
         self.put("seed.py", "# base\nx = 1\ny = 2\nz = 3\n")
@@ -151,6 +163,39 @@ class OverviewTests(unittest.TestCase):
         self.assertEqual(inputs["qa"]["findings"][0]["status"], "✅ Fixed (2026-12-04)")
         self.assertEqual([(commit["plan"], commit["task"]) for commit in scope["commits"]],
                          [(plan, "1"), (None, None)])
+
+    def test_discovers_changed_plans_without_rejecting_deleted_plans(self) -> None:
+        deleted_plan = "docs/plans/obsolete.md"
+        self.put(deleted_plan, "# Obsolete plan\n")
+        base = self.commit("Track an old plan")
+        (self.repo / deleted_plan).unlink()
+        current_plan = "docs/plans/current.md"
+        self.put(current_plan, "# Current plan\n")
+
+        scope_args = ("scope", "--range", f"{base}..HEAD")
+        inputs = json.loads(self.cli(*scope_args))["inputs"]
+        self.assertEqual([plan["path"] for plan in inputs["plans"]], [current_plan])
+        self.assertEqual(inputs["errors"], [])
+
+        explicit = json.loads(self.cli(*scope_args, "--plan", deleted_plan))["inputs"]
+        self.assertEqual(explicit["errors"], [f"plan {deleted_plan} rejected: not a regular file"])
+
+    def test_discovers_review_slug_without_changing_output_slug(self) -> None:
+        self.git("checkout", "-qb", "fix/login_timeout")
+        legacy = "docs/reviews/2026-12-04-fix-logintimeout.md"
+        legacy_report = self.put(legacy, "# Review\n")
+        os.utime(legacy_report, (10000, 10000))
+        scope = json.loads(self.cli("scope"))
+        self.assertEqual(scope["inputs"]["review"]["path"], legacy)
+
+        review = "docs/reviews/2026-12-04-fix-login_timeout-2.md"
+        report = self.put(review, "### [LOW] MAINT-001: Timeout\n")
+        os.utime(report, (13600, 13600))
+        scope = json.loads(self.cli("scope"))
+        self.assertEqual(scope["slug"], "fix-logintimeout")
+        self.assertEqual(scope["inputs"]["review"], {"path": review, "checks": [], "findings": [
+            {"id": "MAINT-001", "title": "Timeout", "severity": "LOW", "status": "open"},
+        ]})
 
     def test_none_disables_discovery_and_unsafe_paths_are_rejected(self) -> None:
         self.put("docs/reviews/2026-12-04-feature-x.md", "# Review\n")
@@ -243,6 +288,72 @@ class OverviewTests(unittest.TestCase):
         self.assertEqual(self.check(html.replace(token, "ghp_…[REDACTED]"),
                                     pr.replace(password, "s3cr…[REDACTED]")).strip(), "check: ok")
 
+    def test_final_check_rejects_out_of_scope_paths_before_reading_either_file(self) -> None:
+        paths = json.loads(self.cli("paths", "--slug", "feature-x"))
+        html = self.repo / paths["html"]
+        pr = self.repo / paths["pr"]
+        outside = self.workspace / pr.name
+        unrelated = pr.with_name("notes.md")
+        # Invalid UTF-8 would produce a read error if either path were opened.
+        for path in (html, outside, unrelated):
+            path.write_bytes(b"\xff")
+        pr.symlink_to(outside)
+        wrong_pair = pr.with_name("2026-12-04-other-pr.md")
+        wrong_pair.write_bytes(b"\xff")
+        for disallowed in (outside, unrelated, pr, wrong_pair):
+            with self.subTest(path=disallowed):
+                output = self.cli("check", "--base", self.base, "--mode", "full",
+                                  "--final", html, disallowed, code=2)
+                self.assertIn("--final accepts only artifacts allocated by paths", output)
+                self.assertEqual(html.read_bytes(), b"\xff")
+                self.assertEqual(disallowed.read_bytes(), b"\xff")
+                self.assertEqual(outside.read_bytes(), b"\xff")
+        self.assertTrue(pr.is_symlink())
+
+    def test_final_check_rejects_tracked_artifact_names(self) -> None:
+        paths = json.loads(self.cli("paths", "--slug", "feature-x"))
+        html = self.put(paths["html"], self.example())
+        pr = self.put(paths["pr"], BASE_PR)
+        self.git("add", "-f", "--", paths["pr"])
+
+        output = self.cli("check", "--base", self.base, "--mode", "full", "--final",
+                          paths["html"], paths["pr"], code=2)
+        self.assertIn("is not ignored by git", output)
+        self.assertTrue(html.is_file())
+        self.assertTrue(pr.is_file())
+
+    def test_output_directory_must_not_be_a_symlink(self) -> None:
+        outside = self.workspace / "external"
+        outside.mkdir()
+        directory = self.repo / "docs/reviews/overviews"
+        directory.parent.mkdir(parents=True)
+        directory.symlink_to(outside, target_is_directory=True)
+        html = directory / "2026-12-04-feature-x-overview.html"
+        pr = directory / "2026-12-04-feature-x-pr.md"
+        for path in (html, pr):
+            path.write_bytes(b"\xff")
+
+        output = self.cli("check", "--base", self.base, "--mode", "full", "--final", html, pr, code=2)
+        self.assertIn("must not contain a symbolic link", output)
+        self.assertEqual(html.read_bytes(), b"\xff")
+        self.assertEqual(pr.read_bytes(), b"\xff")
+        if hasattr(os, "fork"):
+            error = json.loads(self.cli("serve", "--repo", self.repo, "--ttl", "1", code=2))
+            self.assertIn("must not contain a symbolic link", error["error"])
+
+    def test_check_scans_a_long_diff_line_and_detects_credentials(self) -> None:
+        assignment_value, url_value = "quoted-fixture-value", "url-fixture-value"
+        self.put(
+            "seed.py",
+            "a" * 100_000 + f' API_TOKEN="{assignment_value}" -https://demo:{url_value}@example.invalid\n',
+        )
+        # The CLI runner enforces a ten-second timeout, including credential scanning.
+        output = self.check(pr=BASE_PR + f"\nCheck `{assignment_value}` and `{url_value}`.\n", code=1)
+        self.assertIn(f"secret from seed.py appears in {self.pr}: quot…[REDACTED]", output)
+        self.assertIn(f"secret from seed.py appears in {self.pr}: url-…[REDACTED]", output)
+        self.assertNotIn(assignment_value, output)
+        self.assertNotIn(url_value, output)
+
     def test_check_rejects_unsafe_or_incomplete_html(self) -> None:
         example = self.example()
         cases = {
@@ -266,6 +377,79 @@ class OverviewTests(unittest.TestCase):
             with self.subTest(defect=defect):
                 self.assertNotEqual(html, example)
                 self.assertRegex(self.check(html, code=1), rf"(?m)^problem: .*{section}")
+
+    def test_check_rejects_active_markup_and_external_resources(self) -> None:
+        example = self.example()
+        cases = (
+            ('<img src="data:," OnError="">', "event handler attribute onerror"),
+            ('<a href="javascript:">Link</a>', "unsafe URL scheme in href"),
+            ('<a href="f&#9;ile:">Link</a>', "unsafe URL scheme in href"),
+            ('<a xlink:href="file:">Link</a>', "unsafe URL scheme in xlink:href"),
+            ('<form action="file:"></form>', "unsafe URL scheme in action"),
+            ('<button formaction="file:">Save</button>', "unsafe URL scheme in formaction"),
+            ('<img srcset="/asset.png 1x">', "external resource attribute srcset"),
+            ('<video poster="/asset.png"></video>', "external resource attribute poster"),
+            ('<table background="/asset.png"></table>', "external resource attribute background"),
+            ('<a href="#why" ping="/ping">Link</a>', "external resource attribute ping"),
+            ('<audio src="/asset.ogg"></audio>', "external resource in <audio>"),
+            ('<p style="background:url(/asset.png)">Text</p>', "unsafe inline CSS"),
+            ('<p style="background:image-set()">Text</p>', "unsafe inline CSS"),
+            (r'<p style="opacity:\31">Text</p>', "unsafe inline CSS"),
+            ('<style>p {background:image-set("/asset.png" 1x)}</style>', "external CSS resource"),
+            (r'<style>p {background:url(\68ttps://example.invalid/asset.png)}</style>', "external CSS resource"),
+            ('<meta http-equiv="refresh" content="0">', "forbidden meta http-equiv"),
+        )
+        for markup, reason in cases:
+            with self.subTest(markup=markup):
+                html = example.replace('id="why">', f'id="why">{markup}', 1)
+                self.assertIn(f"problem: #why: {reason}", self.check(html, code=1))
+
+    def test_check_requires_the_exact_csp_as_the_first_head_element(self) -> None:
+        example = self.example()
+        first = f"<head>\n{CSP_META}"
+        cases = (
+            example.replace(CSP_META, "", 1),
+            example.replace(CSP_META, CSP_META.replace("<meta ", "<meta  "), 1),
+            example.replace(CSP_META, CSP_META.replace("font-src data:;", ""), 1),
+            example.replace(first, f'<head>\n<meta name="description">\n{CSP_META}', 1),
+            example.replace(first, f"<head>\nNot head content\n{CSP_META}", 1),
+            example.replace(first, "<head>", 1).replace("</head>", f"</head>\n{CSP_META}", 1),
+        )
+        for html in cases:
+            with self.subTest(head=html.partition("</head>")[0][:400]):
+                self.assertNotEqual(html, example)
+                self.assertIn("problem: HTML must begin <head> with the template Content-Security-Policy meta tag",
+                              self.check(html, code=1))
+        duplicate = example.replace(CSP_META, f"{CSP_META}\n{CSP_META}", 1)
+        self.assertIn("problem: document: forbidden meta http-equiv", self.check(duplicate, code=1))
+
+    def test_check_allows_self_contained_markup_and_normal_links(self) -> None:
+        markup = (
+            '<img src="data:,">'
+            '<style>p {mask: url("#mask"); background: url(data:,);}</style>'
+            '<p style="opacity:1">Text</p>'
+            '<a href="https://example.invalid/">Reference</a>'
+            '<a href="mailto:review@example.invalid">Contact</a>'
+            '<pre>&lt;img onerror=""&gt;</pre>'
+        )
+        html = self.example().replace("<head>", "<head>\n<!-- Kept from the template -->", 1)
+        html = html.replace('id="why">', f'id="why">{markup}', 1)
+        self.assertEqual(self.check(html).splitlines()[-1], "check: ok")
+
+    def test_check_keeps_artifacts_with_quoted_jsx(self) -> None:
+        jsx = '<div style={{ color: "red" }} />'
+        escaped = jsx.replace("<", "&lt;").replace(">", "&gt;")
+        html = self.example().replace(
+            'id="changes">', f'id="changes"><details><pre><code>{escaped}</code></pre></details>', 1,
+        )
+        pr = BASE_PR + f"\n- Quote `{jsx}`.\n"
+        self.assertEqual(self.check(html, pr, final=True).splitlines()[-1], "check: ok")
+        self.assertTrue(self.html.is_file())
+        self.assertTrue(self.pr.is_file())
+
+    def test_check_rejects_an_unfilled_pr_placeholder(self) -> None:
+        pr = BASE_PR + "\n{{REVERT_STEP_2}}\n"
+        self.assertIn("problem: PR contains an unfilled placeholder", self.check(pr=pr, code=1))
 
     def test_check_pr_section_rules(self) -> None:
         cases = {
@@ -315,12 +499,16 @@ class OverviewTests(unittest.TestCase):
         self.assertNotIn("--panel", outline)
         self.assertNotIn("Count failures", outline)
 
+    def test_serve_rejects_a_positional_directory(self) -> None:
+        output = self.cli("serve", self.repo, "--ttl", "0", code=2)
+        self.assertIn("unrecognized arguments", output)
+
     @unittest.skipUnless(hasattr(os, "fork"), "serve requires fork")
     def test_serve_serves_only_its_directory_and_detaches(self) -> None:
         contents = "<!doctype html>\n<h1>Local page</h1>\n"
         self.put("outside.txt", "Not served\n")
-        directory = self.put("public/a.html", contents).parent
-        server = json.loads(self.cli("serve", directory, "--ttl", "120"))
+        self.put("docs/reviews/overviews/a.html", contents)
+        server = json.loads(self.cli("serve", "--repo", self.repo, "--ttl", "120"))
         self.addCleanup(os.kill, server["pid"], signal.SIGTERM)
         with urlopen(server["url"] + "a.html", timeout=5) as response:
             self.assertEqual((response.status, response.read()), (200, contents.encode("utf-8")))
@@ -330,6 +518,35 @@ class OverviewTests(unittest.TestCase):
                     urlopen(server["url"] + path, timeout=5).close()
                 with error.exception:
                     self.assertEqual(error.exception.code, 404)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "serve requires fork")
+    def test_serve_requires_one_loopback_host_with_its_port(self) -> None:
+        self.put("docs/reviews/overviews/a.html", "<h1>Local page</h1>\n")
+        server = json.loads(self.cli("serve", "--repo", self.repo, "--ttl", "120"))
+        self.addCleanup(os.kill, server["pid"], signal.SIGTERM)
+        address = urlsplit(server["url"])
+        localhost = f"localhost:{address.port}"
+        connection = HTTPConnection(address.netloc, timeout=5)
+        self.addCleanup(connection.close)
+
+        for method in ("GET", "HEAD"):
+            for hosts, status in (
+                ((address.netloc,), 200),
+                ((localhost,), 200),
+                ((), 404),
+                ((f"example.invalid:{address.port}",), 404),
+                (("localhost",), 404),
+                (("localhost:0",), 404),
+                ((localhost, localhost), 404),
+            ):
+                with self.subTest(method=method, hosts=hosts):
+                    connection.putrequest(method, "/a.html", skip_host=True)
+                    for host in hosts:
+                        connection.putheader("Host", host)
+                    connection.endheaders()
+                    with connection.getresponse() as response:
+                        response.read()
+                        self.assertEqual(response.status, status)
 
 
 if __name__ == "__main__":
