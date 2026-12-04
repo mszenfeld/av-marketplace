@@ -2,7 +2,7 @@
 
 Security, architecture, and code quality analysis for your codebase.
 
-**Version:** 2.8.0
+**Version:** 2.9.0
 
 ## Commands
 
@@ -205,6 +205,62 @@ Each issue includes a `**Source:**` field linking back to the original PR commen
 On feedback-origin issues the `**OWASP:**` and `**CWE:**` fields are optional — they are included only when the agent can confidently infer them from the reviewer's comment, and omitted otherwise.
 
 **Reject classification** — comments marked as "Reject" are handled as before: reasoning shown in the report, optional draft responses published to GitHub via Phase 6.
+
+### `/overview`
+
+```text
+/overview
+/overview <base>..HEAD
+```
+
+In OMP, use `/code-review:overview`, with the same optional range.
+
+The overview is for a reviewer who knows only the task title and a short description of the feature. It answers three questions:
+
+1. What changes for the people who use or maintain the project?
+2. Which rules must always hold, and how does the change affect them?
+3. Which settings weaken, disable or otherwise change those rules?
+
+A **rule** (invariant) must hold regardless of inputs or settings. For example, passwords must never appear in logs. A **setting** (policy) is something a person can change without editing code, such as a configuration key, environment variable, feature flag, command-line flag, role, permission or default. Named constants that set a limit, duration or threshold also count. For example, `lockout_minutes` could control how long an account stays locked.
+
+Each rule has a status and a verdict. The status says what the change did to the rule. The verdict says whether the code still satisfies it. A rule is marked `Violated` only when a failing check, a verified open finding, or a concrete counterexample shows it fails. If the same behavior already broke the rule before the change, the overview marks it as pre-existing.
+
+Violations appear in a callout on the first screen and come first among the rule cards. Each violation gets a High risk, so the Risk tile also shows High. The PR bullets put violated rules first and include their evidence.
+
+**Output.** The command writes a self-contained HTML overview and a Markdown section to paste into the PR description. They go in `docs/reviews/overviews/` as `<YYYY-MM-DD>-<branch-slug>-overview.html` and `<YYYY-MM-DD>-<branch-slug>-pr.md`. If either name is taken, the same suffix (`-2`, `-3`, …) is added to the stem of both names. The helper creates a `.gitignore` with `*` if none exists, so it ignores itself as well as both artifacts. It leaves an existing `.gitignore` alone and writes neither artifact unless Git ignores both paths. Nothing is committed. `/fix-all`, `/fix-report`, `/fix` and `/analyze-feedback` still select code review reports directly from `docs/reviews/`.
+
+**Scope.** Like `/review`'s change scope, an explicit `<rev>..HEAD` or `<rev>...HEAD` sets the base. Without a usable range, the command uses the merge base with the default branch. The overview includes commits since the base, uncommitted edits and untracked files, but leaves out artifacts under `docs/plans/`, `docs/reviews/`, `docs/testing/` and `docs/superpowers/`.
+
+**Inputs.** Supply `Plan: <path>`, `Review report: <path>` or `QA report: <path>` on separate lines. The command ignores a value that is neither `none` nor a path matching `^[A-Za-z0-9._/-]+$`, such as one containing a space or a non-ASCII character, as though its line were absent, and prints `<label> <value> ignored: not a path matching ^[A-Za-z0-9._/-]+$` for it. Without those lines, plans come from `Delivery-Plan:` commit trailers and changed Markdown files directly under `docs/plans/`, excluding deletions. The QA report comes from the latest `Delivery-QA:` trailer or the newest changed report under `docs/testing/reports/`. For the review report, the command selects the newest saved review in `docs/reviews/` matching either `/review`'s branch slug (which keeps characters such as `_` and `.`) or the overview's output slug. Use `none` for a report to disable its discovery.
+
+**Modes.** The command uses `short` when at most 3 files are in scope and there are at most 50 added and deleted lines combined. Otherwise it uses `full`.
+
+| Mode | HTML sections, in order |
+|---|---|
+| `short` | `summary`, `rules`, `policies`, `changes`, `evidence`, `risks`, `undo`, `sources` |
+| `full` | `summary`, `toc`, `why`, `what`, `rules`, `policies`, `changes`, `evidence`, `risks`, `undo`, `before-merge`, `glossary`, `sources` |
+
+**Appearance and language.** The HTML uses Tern design tokens for both light and dark themes. In `full`, it includes an SVG diagram showing the flow before and after the change, or a map of the changed parts if no flow changed. The prose follows the language of the conversation, or the plan's language when the description has a `Plan:` line, as the description Delivery passes always does. The PR section is always in English and has exactly five level-two headings in this order: `Summary`, `What must stay true`, `Risk`, `Verification`, `How to revert`.
+
+**Checks.** Before writing either file, the command masks every secret value to its first four characters followed by `…[REDACTED]`. The helper's `check` validates both formats, catches known secret values copied from the change, and warns about readability issues such as long sentences. Warnings alone do not reject the overview. The `overview-reader` agent sees only the title, feature description and extracted overview text. It retells the change and flags unclear passages; the command checks that retelling against its evidence and revises the text if needed.
+
+**Rendering and cost.** One model session writes both files and normally dispatches one outside reader. The render check takes screenshots of the page in light and dark and of each diagram. In Claude Code it uses a temporary local HTTP server because Playwright MCP blocks `file://` navigation by default. In OMP the browser opens the HTML file directly. If no browser is available, the command can still produce both files and reports `Render: not checked (<reason>)`.
+
+#### Lines for automation
+
+On success the command ends with these five lines. Paths are relative to the repository root; the command prints one outcome per line.
+
+```text
+Overview: <html path> (<short|full>)
+PR section: <pr.md path>
+Rules: <a> violated, <b> at risk, <c> unverified, <d> hold
+Reader: clear | fixed <n> places | not run (<reason>)
+Render: checked (light and dark) | partially checked (<reason>) | not checked (<reason>)
+```
+
+If no rule is touched, the third line is `Rules: none touched`.
+
+If the command produces no artifacts, the only result line is `Overview: not created (<reason>)`. Delivery prints `Overview: skipped (<reason>)` when it skips the step.
 
 <a id="untrusted-provenance"></a>
 ### Untrusted Provenance
@@ -417,6 +473,14 @@ After saving the report, the review runs the post-review action selected by `aft
 
 ## Skills
 
+### Overview Format
+
+**Skill:** `overview-format`
+
+Guides `/overview` in writing for a reader who has no context beyond the task title and feature description. It explains how to identify rules and settings, use the HTML template and filled example, draw diagrams in the Tern style, and structure the PR description section.
+
+The skill ships `overview.py`: `scope` gathers changes and inputs, `paths` chooses git-ignored filenames, `check` validates both artifacts, `text` extracts the overview for the outside reader, and `serve` starts a temporary local HTTP server for the Claude Code render check.
+
 ### Developer Plugins Integration
 
 **Skill:** `developer-plugins-integration`
@@ -583,6 +647,8 @@ Each auto-accepted finding is listed under **Auto-accepted** in the run summary,
 
 <a id="upgrade-notes"></a>
 ## Upgrade Notes
+
+**`code-review` 2.9.0 adds `/overview`.** The command uses the new `overview-format` skill and `overview-reader` agent to write a local change overview and a PR description section. `/review` and the fix commands are unchanged. Delivery 0.12.0 runs the command after the post-review action. With an older Code Review plugin, Delivery prints `Overview: skipped (…)`.
 
 **`code-review` 2.8.0 keeps every composite with one answer.** `/fix-all` and `/fix-report` now ask first whether to keep all composites or dissolve some, and list the composites to dissolve only after `Dissolve some`, three per page with a `None of these` option. Keeping them used to mean submitting an empty multi-select, which Claude Code reports as no answer, so the run dissolved every composite instead. `/fix-all --yes`, and with it `after_review = "fix-all"` and the review's `Fix all` answer, no longer asks: every composite is fixed as one unit and **Set out to fix** says `Dissolve question: skipped (--yes); all composites kept for this run`. To veto a grouping before it is fixed, run `/fix-all` without `--yes`, or `/fix-report`. An empty, dismissed or typed answer still dissolves every composite for the run.
 

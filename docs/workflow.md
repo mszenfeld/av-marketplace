@@ -152,6 +152,8 @@ still uncommitted; `/commit` picks the changes up.
 
 **Purpose:** ship the change with a clean history and guarded pushes.
 
+Before committing, `/code-review:overview` writes an overview for the reviewer (what changes, which rules must hold, and which settings change them) and a PR description section in `docs/reviews/overviews/`; Delivery runs it automatically.
+
 ```
 /commit
 ```
@@ -173,7 +175,7 @@ with pushes guarded by the plugin; feedback analysis persisted by
 | 2. Spec review | superutils | `/superutils:spec-review` | `docs/superpowers/specs/reviews/*` |
 | 3. Plan & implement | delivery or frontend/php/python-developer (or superpowers) | superpowers plan → subagent-driven execution (Delivery), or `CLAUDE.md` note → `developer` agent (or `/develop <task>`) | code on the branch |
 | 4. QA | qa | `/qa:run` (or `/qa:create-plan` first); Delivery runs it for testable deliveries | `.av/config.toml`, `docs/testing/plans/*`, `docs/testing/reports/*` |
-| 5. Code review | code-review | `/review`, then `/fix` · `/fix-report` · `/fix-all` | `docs/reviews/*` |
+| 5. Code review | code-review | `/review`, then `/fix` · `/fix-report` · `/fix-all` · `/overview` | `docs/reviews/*`, `docs/reviews/overviews/*` |
 | 6. Commit & PR | commit | `/commit` | commits (PR opened manually) |
 
 ## Outside the cycle

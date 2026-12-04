@@ -1,8 +1,8 @@
 # Delivery Plugin
 
-Delivery runs approved plans task by task, or delivers an existing plan with `/delivery:execute <PLAN_PATH>`. Each task goes to the agent the router selects from its file list, then receives a review and its own commit. After the last task, Delivery runs the plan's Verification, QA when the change is testable, and a full code review. Delivery never asks which developer should implement a task.
+Delivery runs approved plans task by task, or delivers an existing plan with `/delivery:execute <PLAN_PATH>`. Each task goes to the agent the router selects from its file list, then receives a review and its own commit. After the last task, Delivery runs the plan's Verification, QA when the change is testable, and a full code review. It ends by writing a change overview for the reviewer. Delivery never asks which developer should implement a task.
 
-**Version:** 0.11.0
+**Version:** 0.12.0
 
 ## How a delivery starts
 
@@ -66,6 +66,8 @@ On `main` or `master`, Delivery creates a `delivery/<slug>` branch (adding a num
 
 Run in a git repository on a checked-out branch. At detached HEAD, Delivery stops with `Check out a branch first.` The working tree must have no changes other than the plan itself; commit or stash other changes before starting. Install the plugin for each agent that will receive a task (Python Developer, Frontend Developer, PHP Developer, or Delivery's generic implementer). If an agent is unavailable, Delivery stops and prints the plugin installation command. The final review needs Code Review. QA needs the QA plugin (`qa@av-marketplace`; from 3.0.0 its planner reads the delivery plan) and its prerequisites, Python 3.11 among them; without the plugin the QA step prints `QA: Skipped` and the delivery goes on. The Superpowers hand-over needs the `superpowers` plugin from the official Claude Code marketplace.
 
+The change overview requires Code Review 2.9.0 or newer.
+
 Delivery needs Python 3.9 or newer as `python3` on `PATH`: its plan check, task router, hooks and preflight run Python. Without it, approving a plan does not start a delivery and the plan runs as usual.
 
 ## Agents and models
@@ -76,7 +78,7 @@ The task loop dispatches the routed developer agent, then `delivery:task-reviewe
 
 Each task commit carries `Delivery-Plan: <PLAN_PATH>`, `Delivery-Task: <N>`, and `Delivery-Task-Title: <title>`. If you choose to accept unresolved review findings, it also carries `Delivery-Review: accepted-with-open-findings`.
 
-A QA fix commit carries `Delivery-Plan: <PLAN_PATH>`, `Delivery-QA: <report path>` and `Delivery-QA-Result: <Pass|Fail|Budget Exhausted|Stopped>`; it has no task number, so resuming never counts it as a task. Resuming a delivery whose tasks are all done runs Verification, QA and the final review again.
+A QA fix commit carries `Delivery-Plan: <PLAN_PATH>`, `Delivery-QA: <report path>` and `Delivery-QA-Result: <Pass|Fail|Budget Exhausted|Stopped>`; it has no task number, so resuming never counts it as a task. Resuming a delivery whose tasks are all done runs Verification, QA, the final review and the change overview again.
 
 To resume, run `/delivery:execute <PLAN_PATH>`. Delivery skips a task only if a commit for that exact plan path contains both its task number and exactly the same task title as the current plan. If a task number matches but the title differs (or the title trailer is missing), Delivery stops and shows the commit, task number, committed title, and plan title rather than silently treating the task as done. The stop message names them: `Task N is committed as "<committed title>" in <commit>, but <plan> titles it "<plan title>"`.
 
@@ -88,7 +90,13 @@ Every task is reviewed before its commit. Findings marked `critical` or `importa
 
 After the last task, the plan's Verification and QA, Delivery runs `/code-review:review` over the delivered commits. The review always saves its report; Delivery commits it alone as `docs: add review of delivery <slug>`, unless your `.gitignore` excludes the report, in which case it stays uncommitted. Then the review's post-review action runs as `[code-review] after_review` sets it ([Code Review configuration](code-review.md#configuration)): by default it asks whether to run `/code-review:fix-all`, choose from `/code-review:fix-report`'s checklist, or stop. Whatever the fix commands change, including the statuses they write into the report, stays uncommitted for you to review and commit.
 
-The closing message `Review fixes are uncommitted; review them and commit.` appears only when a fix command ran. Otherwise, Delivery ends after the review's post-review action without claiming there are fixes to commit.
+The closing message `Review fixes are uncommitted; review them and commit.` appears after the change overview step, and only when a fix command ran.
+
+## Change overview
+
+Step 8 runs [`/code-review:overview`](code-review.md#overview) after the post-review action, so the overview includes any uncommitted review fixes. Delivery passes a description with the branch and range, the `Plan:`, `Review report:` and `QA report:` paths (`none` for a missing report), the `QA:` result line, all `Verification:` lines in order, and `Review fixes: uncommitted` or `Review fixes: none`.
+
+The command writes the HTML overview and the PR description section under `docs/reviews/overviews/`. Both files are ignored by Git and neither is committed. Delivery passes through the `Overview:`, `PR section:`, `Rules:`, `Reader:` and `Render:` lines. With an older Code Review plugin that lacks the command, it prints `Overview: skipped (code-review@av-marketplace has no overview command; update it)`. The delivery's result does not depend on the overview.
 
 ## Plan Review findings
 
