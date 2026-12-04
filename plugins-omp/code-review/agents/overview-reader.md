@@ -38,7 +38,7 @@ Reply in exactly this format, without a code fence:
 ## Retelling
 <3–5 sentences: what changes and why, in your own words>
 ## Rules
-- <rule in your own words> — <new|changed|weakened|removed|kept>
+- <rule in your own words> — <new|changed|weakened|removed|kept>; <violated|at risk|unverified|holds>
 ## Settings
 - <setting = value> — <what it does to which rule>
 ## Unclear

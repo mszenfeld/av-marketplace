@@ -153,7 +153,7 @@ Mark `Change overview` in progress.
   <every Verification: line step 3 printed, in order>
   Review fixes: <REVIEW_FIXES>
   ~~~
-  Carry it out completely. Never answer a question for it and never substitute another command or skill. It writes two git-ignored files under `docs/reviews/overviews/` and commits nothing; Delivery commits nothing in this step either. Relay its `Overview:`, `PR section:`, `Reader:` and `Render:` lines as it prints them. When it ends without an `Overview:` line, print `Overview: not created (<its error, or "no result">)`. The delivery's result does not depend on this step.
+  Carry it out completely. Never answer a question for it and never substitute another command or skill. It writes two git-ignored files under `docs/reviews/overviews/` and commits nothing; Delivery commits nothing in this step either. Relay its `Overview:`, `PR section:`, `Rules:`, `Reader:` and `Render:` lines as it prints them. When it ends without an `Overview:` line, print `Overview: not created (<its error, or "no result">)`. The delivery's result does not depend on this step.
 
 Mark `Change overview` done. When `REVIEW_FIXES` is `uncommitted`, end with `Review fixes are uncommitted; review them and commit.`
 

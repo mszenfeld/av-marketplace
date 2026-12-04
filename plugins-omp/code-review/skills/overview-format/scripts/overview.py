@@ -4,6 +4,7 @@
 ``scope`` mirrors scope steps 1, 2 and 4 in
 plugins/code-review/commands/review.md. Its output slug mirrors
 plugins/code-review/scripts/slugify-branch.sh.
+``check`` validates the HTML and PR section, including their rule verdicts.
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ import re
 import stat
 import subprocess
 import time
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from datetime import date
@@ -32,8 +34,13 @@ SHORT_MAX_LINES = 50
 FULL_IDS = ("summary", "toc", "why", "what", "rules", "policies", "changes", "evidence", "risks", "undo",
             "before-merge", "glossary", "sources")
 SHORT_IDS = ("summary", "rules", "policies", "changes", "evidence", "risks", "undo", "sources")
-RULE_STATUSES = frozenset(("new", "changed", "weakened", "removed", "kept"))
+STATUS_ORDER = ("removed", "weakened", "changed", "new", "kept")
+RULE_STATUSES = frozenset(STATUS_ORDER)
+RULE_VERDICTS = ("violated", "at-risk", "unverified", "holds")
+RULE_ORIGINS = frozenset(("change", "pre-existing", "unknown"))
 PR_HEADINGS = ("Summary", "What must stay true", "Risk", "Verification", "How to revert")
+PR_VERDICTS = {"Violated": "violated", "At risk": "at-risk", "Unverified": "unverified", "Holds": "holds"}
+PR_RULE_BULLET = re.compile(r"- \*\*(Violated|At risk|Unverified|Holds) · (New|Changed|Weakened|Removed|Unchanged):\*\* \S")
 MAX_SENTENCE_WORDS = 30
 MAX_LEAD_WORDS = 60
 MAX_RULE_WORDS = 25
@@ -678,6 +685,70 @@ def safety_problems(
             yield from safety_problems(child, csp, section, svg)
 
 
+def rule_verdicts(root: Element) -> Counter[str]:
+    """Count the valid verdicts on the cards in #rules."""
+    rules = next((node for node in root.elements() if node.attrs.get("id") == "rules"), None)
+    if rules is None:
+        return Counter()
+
+    return Counter(verdict for card in rules.elements("article", "rule")
+                   if (verdict := card.attrs.get("data-verdict", "")) in RULE_VERDICTS)
+
+
+def risk_text(element: Element) -> str:
+    # Keep words in separate paragraphs apart, even when the markup has no whitespace.
+    text = "".join(child if isinstance(child, str) else risk_text(child) for child in element.children)
+    return f" {text} " if element.tag in ("br", "div", "h3", "li", "p") else text
+
+
+def rule_problems(cards: list[Element], summary: Element | None, risks: Element | None) -> Iterator[str]:
+    order: list[tuple[int, int]] = []
+    has_violation = False
+    risk_cards = [
+        (risk_text(risk), any(chip.has_class("bad") for chip in risk.elements(css_class="chip")))
+        for risk in risks.elements("article", "risk")
+    ] if risks is not None else []
+
+    for index, card in enumerate(cards, start=1):
+        prefix = f"#rules card {index}"
+        status = card.attrs.get("data-status", "")
+        verdict = card.attrs.get("data-verdict", "")
+        violated = verdict == "violated"
+        has_violation |= violated
+
+        if status not in RULE_STATUSES or not card.has("p", "rule-text"):
+            yield f"{prefix} needs a valid data-status and p.rule-text"
+        if verdict not in RULE_VERDICTS:
+            yield f"{prefix} needs a valid data-verdict"
+        elif status in RULE_STATUSES:
+            order.append((RULE_VERDICTS.index(verdict), STATUS_ORDER.index(status)))
+        if not card.has(css_class="evidence"):
+            yield f"{prefix} needs .evidence"
+        rule_id = next((text for node in card.elements("span", "rule-id") if (text := normalize(node.text()))), "")
+        if not rule_id:
+            yield f"{prefix} needs a nonempty span.rule-id"
+        if violated and card.attrs.get("data-origin") not in RULE_ORIGINS:
+            yield f"{prefix} needs a valid data-origin"
+
+        if rule_id and verdict in ("violated", "at-risk"):
+            mentions_rule = re.compile(rf"\b{re.escape(rule_id)}\b").search
+            if not any((high or not violated) and mentions_rule(text) for text, high in risk_cards):
+                if violated:
+                    yield f"#risks needs a High risk naming violated rule {rule_id}"
+                else:
+                    yield f"#risks needs a risk naming at-risk rule {rule_id}"
+
+    if order != sorted(order):
+        yield "#rules cards must be sorted by verdict, then status"
+    has_bad_callout = summary is not None and any(
+        node.has_class("bad") for node in summary.elements(css_class="callout")
+    )
+    if has_violation and not has_bad_callout:
+        yield "#summary needs a .callout.bad for violated rules"
+    elif has_bad_callout and not has_violation:
+        yield "#summary has a .callout.bad without any violated rule"
+
+
 def check_html(root: Element, html: str, mode: str) -> list[str]:
     layout = next(root.elements("html"), None)
     head = layout.leading_element() if layout is not None and root.leading_element() is layout else None
@@ -736,13 +807,10 @@ def check_html(root: Element, html: str, mode: str) -> list[str]:
         if not what.has("table", "cmp"):
             problems.append("#what needs table.cmp")
     rules = sections.get("rules")
-    if rules is not None:
-        cards = list(rules.elements("article", "rule"))
-        if not cards and not rules.has("p", "none"):
-            problems.append("#rules needs article.rule or p.none")
-        for index, card in enumerate(cards, start=1):
-            if card.attrs.get("data-status") not in RULE_STATUSES or not card.has("p", "rule-text"):
-                problems.append(f"#rules card {index} needs a valid data-status and p.rule-text")
+    cards = list(rules.elements("article", "rule")) if rules is not None else []
+    if rules is not None and not cards and not rules.has("p", "none"):
+        problems.append("#rules needs article.rule or p.none")
+    problems.extend(rule_problems(cards, summary, sections.get("risks")))
     policies = sections.get("policies")
     if policies is not None and not (policies.has("table", "policy-matrix") or policies.has("p", "none")):
         problems.append("#policies needs table.policy-matrix or p.none")
@@ -770,8 +838,10 @@ def hide_inline_code(line: str) -> str:
     return " ".join([*output, line[cursor:]])
 
 
-def check_pr(markdown: str) -> list[str]:
+def check_pr(markdown: str) -> tuple[list[str], Counter[str]]:
+    """Return PR section problems and count verdicts from its rule bullets."""
     problems = []
+    verdicts: Counter[str] = Counter()
     headings: list[list[str]] = []
     fence = ""
     if PLACEHOLDER.search(markdown):
@@ -795,6 +865,11 @@ def check_pr(markdown: str) -> list[str]:
             continue
         if line.strip() and headings:
             headings[-1].append(line)
+            if headings[-1][0] == "## What must stay true" and line.startswith("- "):
+                if (match := PR_RULE_BULLET.match(line)) is not None:
+                    verdicts[PR_VERDICTS[match[1]]] += 1
+                else:
+                    problems.append(f"PR What must stay true line {number}: invalid rule bullet")
         prose = hide_inline_code(line)
         if re.search(r"<[A-Za-z!/]|!\[", prose):
             problems.append(f"PR line {number}: HTML and images are forbidden")
@@ -806,7 +881,7 @@ def check_pr(markdown: str) -> list[str]:
         for section in headings:
             if len(section) == 1:
                 problems.append(f"PR section {section[0]} is empty")
-    return problems
+    return problems, verdicts
 
 
 def readability_warnings(element: Element, section: str = "document") -> Iterator[str]:
@@ -898,7 +973,13 @@ def print_check(repo: Path, args: argparse.Namespace) -> int:
     html, markdown = (path.read_text(encoding="utf-8") for path in paths)
     root = parse_html(html)
     candidates = secret_candidates(repo, base, paths)
-    problems = check_html(root, html, args.mode) + check_pr(markdown)
+    pr_problems, pr_counts = check_pr(markdown)
+    problems = check_html(root, html, args.mode) + pr_problems
+    html_counts = rule_verdicts(root)
+    if html_counts != pr_counts:
+        html_totals = {verdict: html_counts[verdict] for verdict in RULE_VERDICTS}
+        pr_totals = {verdict: pr_counts[verdict] for verdict in RULE_VERDICTS}
+        problems.append(f"PR What must stay true verdict counts differ: HTML {html_totals}; PR {pr_totals}")
     for path, contents in zip(paths, (html, markdown)):
         if "PRIVATE KEY-----" in contents:
             problems.append(f"private key marker appears in {path}")

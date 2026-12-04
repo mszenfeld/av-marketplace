@@ -19,6 +19,7 @@
   --accent-soft: rgba(61,111,255,.10); --accent-well: rgba(61,111,255,.05); --accent-ring: rgba(61,111,255,.16);
   --ok-soft: rgba(47,174,116,.12); --ok-faint: rgba(47,174,116,.06);
   --warn-soft: rgba(217,138,11,.13); --warn-well: rgba(217,138,11,.06); --bad-soft: rgba(229,72,77,.12);
+  --bad-well: rgba(229,72,77,.06);
   --r-chip: 6px; --r-ctl: 8px; --r-card: 12px; --r-panel: 16px;
   --sans: 'Geist', -apple-system, 'SF Pro Text', system-ui, 'Segoe UI', Roboto, sans-serif;
   --mono: 'Ioskeley Mono Term', ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
@@ -34,6 +35,7 @@
     --accent-soft: rgba(90,140,255,.16); --accent-well: rgba(90,140,255,.05); --accent-ring: rgba(90,140,255,.16);
     --ok-soft: rgba(62,207,142,.16); --ok-faint: rgba(62,207,142,.07);
     --warn-soft: rgba(245,165,36,.16); --warn-well: rgba(245,165,36,.07); --bad-soft: rgba(255,97,102,.16);
+    --bad-well: rgba(255,97,102,.07);
   }
 }
 *, *::before, *::after { box-sizing: border-box; }
@@ -71,10 +73,12 @@ h3 { margin: 0 0 6px; font-size: 15px; }
 p { margin: 0 0 8px; }
 .answer { margin-bottom: 12px; color: var(--t1); font: 14px/20px var(--sans); }
 .card { margin-top: 8px; padding: 14px 16px; background: var(--card); border: 1px solid var(--l2); border-radius: var(--r-card); }
-article.rule { border-left: 3px solid var(--accent); }
-article.rule[data-status="new"] { border-left-color: var(--ok); }
-article.rule[data-status="changed"] { border-left-color: var(--warn); }
-article.rule:is([data-status="weakened"], [data-status="removed"]) { border-left-color: var(--bad); }
+.verdicts { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 12px; }
+article.rule { border-left: 3px solid var(--l2); }
+article.rule[data-verdict="violated"] { border-left-color: var(--bad); }
+article.rule[data-verdict="at-risk"] { border-left-color: var(--warn); }
+article.rule[data-verdict="unverified"] { border-left-color: var(--t4); }
+article.rule[data-verdict="holds"] { border-left-color: var(--ok); }
 .rule-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
 .rule-id { color: var(--t3); font: 12px/16px var(--mono); }
 .rule-text { font-weight: 600; }
@@ -89,6 +93,7 @@ article.rule:is([data-status="weakened"], [data-status="removed"]) { border-left
 .dot.bad { background: var(--bad); } .dot.accent { background: var(--accent); }
 .callout { margin: 12px 0 0; padding: 12px 16px; border-radius: var(--r-card); background: var(--accent-well); box-shadow: inset 0 0 0 1px var(--accent-ring); }
 .callout.warn { background: var(--warn-well); box-shadow: inset 0 0 0 1px var(--warn); }
+.callout.bad { background: var(--bad-well); box-shadow: inset 0 0 0 1px var(--bad); }
 table { width: 100%; margin: 8px 0 12px; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { padding: 6px 16px 6px 0; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
 th { color: var(--t3); font-size: 12px; font-weight: 600; border-bottom: 1px solid var(--l2); }
@@ -148,13 +153,17 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
     <div class="kicker"><span class="chip muted">{{TASK_ID}}</span><span>{{HEAD}} → {{BASE}}</span><time>{{DATE}}</time></div>
     <h1>{{TITLE}}</h1>
     <p class="lead">{{LEAD}}</p>
+    <!-- The Rules value shows verdict counts, worst first, with a bad dot for violated or a warn dot for at-risk.
+         The Rules note gives status counts. The Risk value shows the highest level in the risks section. -->
     <div class="facts">
       <div class="fact"><span class="fact-label">Role</span><span class="fact-value">{{FACT_ROLE}}</span><span class="fact-note">{{FACT_ROLE_NOTE}}</span></div>
       <div class="fact"><span class="fact-label">Rules</span><span class="fact-value">{{FACT_RULES}}</span><span class="fact-note">{{FACT_RULES_NOTE}}</span></div>
       <div class="fact"><span class="fact-label">Risk</span><span class="fact-value">{{FACT_RISK}}</span><span class="fact-note">{{FACT_RISK_NOTE}}</span></div>
       <div class="fact"><span class="fact-label">Checked</span><span class="fact-value">{{FACT_CHECKS}}</span><span class="fact-note">{{FACT_CHECKS_NOTE}}</span></div>
     </div>
-    <!-- Include a .callout.warn for uncommitted changes or review fixes. -->
+    <!-- Only when a rule is violated, put p.callout.bad first. Name the violated rule IDs and what fails.
+         Name up to three, then say "and N more" if needed. Point to the rules section number.
+         After that, include p.callout.warn for uncommitted changes or review fixes. -->
     {{CALLOUTS}}
   </header>
   <div class="layout with-toc">
@@ -236,11 +245,19 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
         <div class="section-kicker">{{RULES_NUM}} · {{RULES_KICKER}}</div>
         <h2>{{RULES_HEADING}}</h2>
         <p class="answer">{{RULES_ANSWER}}</p>
-        <!-- one article.rule per rule; data-status: new|changed|weakened|removed|kept; or a single <p class="none"> when no rule is touched -->
-        <article class="rule card" data-status="changed">
-          <div class="rule-head"><span class="chip warn">{{RULE_STATUS_LABEL}}</span><span class="rule-id">R1</span></div>
+        <!-- Show one chip per verdict present in div.verdicts, in the same verdict order as the cards.
+             Use one article.rule per touched rule, or a single p.none when no rule is touched.
+             Sort by data-verdict (violated|at-risk|unverified|holds), then by data-status (removed|weakened|changed|new|kept).
+             Number rule IDs in card order. A violated card requires data-origin: change|pre-existing|unknown.
+             Use bad, warn, muted and ok verdict chips in that order. The status chip is always muted.
+             For a pre-existing violation, add a muted origin chip before the rule ID.
+             Put the evidence row first. Cite the failure or passing result, or explain why the rule is at risk or unverified. -->
+        <div class="verdicts">{{RULE_VERDICT_COUNTS}}</div>
+        <article class="rule card" data-status="changed" data-verdict="holds">
+          <div class="rule-head"><span class="chip ok">{{RULE_VERDICT_LABEL}}</span><span class="chip muted">{{RULE_STATUS_LABEL}}</span><span class="rule-id">R1</span></div>
           <p class="rule-text">{{RULE_TEXT}}</p>
           <dl class="rule-facts">
+            <dt>{{LABEL_EVIDENCE}}</dt><dd class="evidence">{{RULE_EVIDENCE}}</dd>
             <dt>{{LABEL_BEFORE}}</dt><dd>{{RULE_BEFORE}}</dd>
             <dt>{{LABEL_GUARDED_BY}}</dt><dd>{{RULE_GUARDED_BY}}</dd>
             <dt>{{LABEL_DEPENDS_ON}}</dt><dd>{{RULE_DEPENDS_ON}}</dd>
@@ -292,7 +309,8 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
         <div class="section-kicker">{{RISKS_NUM}} · {{RISKS_KICKER}}</div>
         <h2>{{RISKS_HEADING}}</h2>
         <p class="answer">{{RISKS_ANSWER}}</p>
-        <!-- Repeat the card for each risk; use bad for high, warn for medium, muted for low. -->
+        <!-- Repeat the card for each risk; use bad for high, warn for medium, muted for low.
+             Each violated rule needs a High (bad) risk naming its ID. Each at-risk rule needs a risk naming its ID. -->
         <article class="risk card"><span class="chip warn">{{RISK_LEVEL}}</span><p>{{RISK_TEXT}}</p><p class="action">{{RISK_ACTION}}</p></article>
       </section>
       <section id="undo">

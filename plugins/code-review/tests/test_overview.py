@@ -22,13 +22,18 @@ BASE_PR = """## Summary
 Lock an account after five failed attempts.
 
 ## What must stay true
-- **Changed:** Five failed attempts lock the account — guarded by `test_locks`; settings: `LOGIN_MAX_ATTEMPTS`.
+**1 violated · 0 at risk · 0 unverified · 2 hold**
+
+- **Violated · Unchanged:** A password never reaches the logs. — Verified open finding SEC-001: the new message at `shop/login.py:58` logs the typed password at `DEBUG`; guarded by `redact_password()` and `test_password_never_logged` (INFO only); settings: `LOG_LEVEL`.
+- **Holds · Changed:** After 5 failed attempts the account locks for 15 minutes. — `test_locks_after_max_attempts` and the QA lock scenario passed; guarded by `LoginGuard.check()` and `test_locks_after_max_attempts`; settings: `LOGIN_MAX_ATTEMPTS`, `LOCKOUT_MINUTES`.
+- **Holds · New:** An administrator can unlock any locked account. — `test_admin_unlocks` and the QA unlock scenario passed; guarded by `POST /admin/users/{id}/unlock` and `test_admin_unlocks`; settings: `admin` role.
 
 ## Risk
+- **High:** R1 is violated (SEC-001) — remove the password from the new log message and test at `DEBUG`.
 - **Medium:** The lock can be switched off — keep the default setting.
 
 ## Verification
-- `tests` → passed; QA passed; no open review findings.
+- `tests` → passed; QA passed; one open review finding (SEC-001).
 
 ## How to revert
 Revert the merge commit.
@@ -366,8 +371,8 @@ class OverviewTests(unittest.TestCase):
             "id": ("evidence", example.replace(' id="evidence"', "", 1)),
             "mode": ("mode", example.replace('data-overview-mode="full"', 'data-overview-mode="short"', 1)),
             "answer": ("rules", re.sub(r'(id="rules">.*?)<p class="answer">.*?</p>', r"\1", example, count=1, flags=re.S)),
-            "rule status": ("rules", example.replace('<article class="rule card" data-status="changed"',
-                                                     '<article class="rule card" data-status="maybe"', 1)),
+            "rule status": ("rules", example.replace('data-status="changed" data-verdict="holds"',
+                                                     'data-status="maybe" data-verdict="holds"', 1)),
             "diagram": ("what", re.sub(r"<svg\b.*?</svg>", "", example, count=1, flags=re.S)),
             "glossary": ("glossary", re.sub(r'(<dl class="glossary">).*?(</dl>)', r"\1\2", example, count=1, flags=re.S)),
             "policies": ("policies", re.sub(r'<table class="policy-matrix">.*?</table>', "", example, count=1, flags=re.S)),
@@ -377,6 +382,75 @@ class OverviewTests(unittest.TestCase):
             with self.subTest(defect=defect):
                 self.assertNotEqual(html, example)
                 self.assertRegex(self.check(html, code=1), rf"(?m)^problem: .*{section}")
+
+    def test_check_requires_a_valid_rule_verdict(self) -> None:
+        for attribute in ("", ' data-verdict="maybe"'):
+            with self.subTest(attribute=attribute):
+                html = self.example().replace(' data-verdict="holds"', attribute, 1)
+                self.assertIn("problem: #rules card 2 needs a valid data-verdict", self.check(html, code=1))
+
+    def test_check_requires_rule_evidence(self) -> None:
+        html = self.example().replace(' class="evidence"', "", 1)
+        self.assertIn("problem: #rules card 1 needs .evidence", self.check(html, code=1))
+
+    def test_check_requires_a_nonempty_span_rule_id(self) -> None:
+        for markup in ('<span class="rule-id"> </span>', '<b class="rule-id">R1</b>'):
+            with self.subTest(markup=markup):
+                html = self.example().replace('<span class="rule-id">R1</span>', markup, 1)
+                self.assertIn("problem: #rules card 1 needs a nonempty span.rule-id", self.check(html, code=1))
+
+    def test_check_requires_origin_for_a_violated_rule(self) -> None:
+        for attribute in ("", ' data-origin="maybe"'):
+            with self.subTest(attribute=attribute):
+                html = self.example().replace(' data-origin="change"', attribute, 1)
+                self.assertIn("problem: #rules card 1 needs a valid data-origin", self.check(html, code=1))
+
+    def test_check_requires_cards_in_verdict_then_status_order(self) -> None:
+        example = self.example()
+        cards = re.findall(r'<article class="rule card".*?</article>', example, flags=re.S)
+        for order in ((1, 0, 2), (0, 2, 1)):
+            with self.subTest(order=order):
+                replacements = dict(zip(cards, (cards[index] for index in order)))
+                html = re.sub(r'<article class="rule card".*?</article>',
+                              lambda match: replacements[match[0]], example, flags=re.S)
+                self.assertIn("problem: #rules cards must be sorted by verdict, then status",
+                              self.check(html, code=1))
+
+    def test_check_requires_a_bad_callout_with_a_violated_rule(self) -> None:
+        html = self.example().replace('class="callout bad"', 'class="callout warn"', 1)
+        self.assertEqual(self.check(html, code=1).strip(),
+                         "problem: #summary needs a .callout.bad for violated rules")
+
+    def test_check_rejects_a_bad_callout_without_a_violated_rule(self) -> None:
+        html = self.example().replace(' data-verdict="violated"', ' data-verdict="at-risk"', 1)
+        pr = BASE_PR.replace("1 violated · 0 at risk", "0 violated · 1 at risk").replace(
+            "**Violated · Unchanged:**", "**At risk · Unchanged:**", 1,
+        )
+        self.assertEqual(self.check(html, pr, code=1).strip(),
+                         "problem: #summary has a .callout.bad without any violated rule")
+
+    def test_check_requires_a_high_risk_naming_the_violated_rule(self) -> None:
+        example = self.example()
+        cases = {
+            "different rule": re.sub(r'(<article class="risk card">.*?<p>)R1\b', r"\g<1>R10", example, count=1),
+            "medium only": example.replace('<span class="chip bad">High</span>',
+                                           '<span class="chip warn">Medium</span>', 1),
+        }
+        for defect, html in cases.items():
+            with self.subTest(defect=defect):
+                self.assertNotEqual(example, html)
+                self.assertEqual(self.check(html, code=1).strip(),
+                                 "problem: #risks needs a High risk naming violated rule R1")
+
+    def test_check_requires_a_risk_naming_the_at_risk_rule(self) -> None:
+        html = self.example().replace('data-status="changed" data-verdict="holds"',
+                                      'data-status="changed" data-verdict="at-risk"', 1)
+        pr = BASE_PR.replace("0 at risk · 0 unverified · 2 hold", "1 at risk · 0 unverified · 1 hold").replace(
+            "**Holds · Changed:**", "**At risk · Changed:**", 1,
+        )
+        self.assertEqual(self.check(html, pr).strip(), "check: ok")
+        html = html.replace("(R2)", "(R20)")
+        self.assertEqual(self.check(html, pr, code=1).strip(), "problem: #risks needs a risk naming at-risk rule R2")
 
     def test_check_rejects_active_markup_and_external_resources(self) -> None:
         example = self.example()
@@ -468,6 +542,31 @@ class OverviewTests(unittest.TestCase):
                 self.assertIn("problem: ", self.check(pr=pr, code=1))
         self.assertEqual(self.check(pr=BASE_PR + "\nUse `<T>` for the type.\n").strip(), "check: ok")
 
+    def test_check_rejects_a_pr_rule_bullet_in_the_wrong_format(self) -> None:
+        pr = BASE_PR.replace("\n## Risk\n", "\n- **Unknown · Changed:** Invalid verdict.\n\n## Risk\n")
+        self.assertRegex(self.check(pr=pr, code=1),
+                         r"(?m)^problem: PR What must stay true line \d+: invalid rule bullet$")
+
+    def test_check_ignores_pr_rule_bullets_inside_code_fences(self) -> None:
+        for marker in ("```", "~~~"):
+            with self.subTest(marker=marker):
+                pr = BASE_PR.replace(
+                    "\n## Risk\n",
+                    f"\n{marker}\n- Not a rule bullet\n- **Holds · New:** Also not a rule\n{marker}\n\n## Risk\n",
+                )
+                self.assertEqual(self.check(pr=pr).strip(), "check: ok")
+
+    def test_check_rejects_different_rule_verdict_counts_in_html_and_pr(self) -> None:
+        pr = BASE_PR.replace("0 unverified · 2 hold", "1 unverified · 1 hold").replace(
+            "**Holds · Changed:**", "**Unverified · Changed:**", 1,
+        )
+        self.assertIn(
+            "problem: PR What must stay true verdict counts differ: "
+            "HTML {'violated': 1, 'at-risk': 0, 'unverified': 0, 'holds': 2}; "
+            "PR {'violated': 1, 'at-risk': 0, 'unverified': 1, 'holds': 1}",
+            self.check(pr=pr, code=1),
+        )
+
     def test_readability_warnings_do_not_fail(self) -> None:
         example = self.example()
         long_sentence = " ".join(["word"] * 31) + "."
@@ -484,17 +583,36 @@ class OverviewTests(unittest.TestCase):
     def test_template_and_example_pass_check(self) -> None:
         template = (SKILL / "template.html").read_text(encoding="utf-8")
         full = re.sub(r"\{\{[A-Z0-9_]+\}\}", "x", template)
-        self.assertEqual(self.check(full).strip(), "check: ok")
+        template_pr = """## Summary
+x
+
+## What must stay true
+**0 violated · 0 at risk · 0 unverified · 1 hold**
+
+- **Holds · Changed:** x — x; guarded by x; settings: none.
+
+## Risk
+x
+
+## Verification
+x
+
+## How to revert
+x
+"""
+        self.assertEqual(self.check(full, template_pr).strip(), "check: ok")
         short = re.sub(r"<!-- full only -->\s*<(nav|section)\b.*?</\1>", "", full, flags=re.S)
         short = short.replace('data-overview-mode="full"', 'data-overview-mode="short"').replace(" with-toc", "")
-        self.assertEqual(self.check(short, mode="short").strip(), "check: ok")
+        self.assertEqual(self.check(short, template_pr, mode="short").strip(), "check: ok")
         self.assertEqual(self.check().strip(), "check: ok")
 
     def test_text_gives_a_readable_outline(self) -> None:
         outline = self.cli("text", SKILL / "example.html")
         self.assertIn("# Lock an account after failed logins", outline)
         self.assertIn("## Which rules must always hold?", outline)
-        self.assertRegex(outline, r"(?m)^LOGIN_MAX_ATTEMPTS = 5.* \| holds")
+        self.assertIn("Violated Unchanged · code touched R1", outline)
+        self.assertIn("Evidence: SEC-001", outline)
+        self.assertRegex(outline, r"(?m)^LOGIN_MAX_ATTEMPTS = 5.* \| — \| holds \| —$")
         self.assertRegex(outline, r"(?m)^\[diagram\]")
         self.assertNotIn("--panel", outline)
         self.assertNotIn("Count failures", outline)

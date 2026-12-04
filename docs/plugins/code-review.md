@@ -223,6 +223,10 @@ The overview is for a reviewer who knows only the task title and a short descrip
 
 A **rule** (invariant) must hold regardless of inputs or settings. For example, passwords must never appear in logs. A **setting** (policy) is something a person can change without editing code, such as a configuration key, environment variable, feature flag, command-line flag, role, permission or default. Named constants that set a limit, duration or threshold also count. For example, `lockout_minutes` could control how long an account stays locked.
 
+Each rule has a status and a verdict. The status says what the change did to the rule. The verdict says whether the code still satisfies it. A rule is marked `Violated` only when a failing check, a verified open finding, or a concrete counterexample shows it fails. If the same behavior already broke the rule before the change, the overview marks it as pre-existing.
+
+Violations appear in a callout on the first screen and come first among the rule cards. Each violation gets a High risk, so the Risk tile also shows High. The PR bullets put violated rules first and include their evidence.
+
 **Output.** The command writes a self-contained HTML overview and a Markdown section to paste into the PR description. They go in `docs/reviews/overviews/` as `<YYYY-MM-DD>-<branch-slug>-overview.html` and `<YYYY-MM-DD>-<branch-slug>-pr.md`. If either name is taken, the same suffix (`-2`, `-3`, …) is added to the stem of both names. The helper creates a `.gitignore` with `*` if none exists, so it ignores itself as well as both artifacts. It leaves an existing `.gitignore` alone and writes neither artifact unless Git ignores both paths. Nothing is committed. `/fix-all`, `/fix-report`, `/fix` and `/analyze-feedback` still select code review reports directly from `docs/reviews/`.
 
 **Scope.** Like `/review`'s change scope, an explicit `<rev>..HEAD` or `<rev>...HEAD` sets the base. Without a usable range, the command uses the merge base with the default branch. The overview includes commits since the base, uncommitted edits and untracked files, but leaves out artifacts under `docs/plans/`, `docs/reviews/`, `docs/testing/` and `docs/superpowers/`.
@@ -244,14 +248,17 @@ A **rule** (invariant) must hold regardless of inputs or settings. For example, 
 
 #### Lines for automation
 
-On success the command ends with these four lines. Paths are relative to the repository root; the command prints one outcome per line.
+On success the command ends with these five lines. Paths are relative to the repository root; the command prints one outcome per line.
 
 ```text
 Overview: <html path> (<short|full>)
 PR section: <pr.md path>
+Rules: <a> violated, <b> at risk, <c> unverified, <d> hold
 Reader: clear | fixed <n> places | not run (<reason>)
 Render: checked (light and dark) | partially checked (<reason>) | not checked (<reason>)
 ```
+
+If no rule is touched, the third line is `Rules: none touched`.
 
 If the command produces no artifacts, the only result line is `Overview: not created (<reason>)`. Delivery prints `Overview: skipped (<reason>)` when it skips the step.
 

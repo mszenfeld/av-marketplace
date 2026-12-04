@@ -19,6 +19,7 @@
   --accent-soft: rgba(61,111,255,.10); --accent-well: rgba(61,111,255,.05); --accent-ring: rgba(61,111,255,.16);
   --ok-soft: rgba(47,174,116,.12); --ok-faint: rgba(47,174,116,.06);
   --warn-soft: rgba(217,138,11,.13); --warn-well: rgba(217,138,11,.06); --bad-soft: rgba(229,72,77,.12);
+  --bad-well: rgba(229,72,77,.06);
   --r-chip: 6px; --r-ctl: 8px; --r-card: 12px; --r-panel: 16px;
   --sans: 'Geist', -apple-system, 'SF Pro Text', system-ui, 'Segoe UI', Roboto, sans-serif;
   --mono: 'Ioskeley Mono Term', ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
@@ -34,6 +35,7 @@
     --accent-soft: rgba(90,140,255,.16); --accent-well: rgba(90,140,255,.05); --accent-ring: rgba(90,140,255,.16);
     --ok-soft: rgba(62,207,142,.16); --ok-faint: rgba(62,207,142,.07);
     --warn-soft: rgba(245,165,36,.16); --warn-well: rgba(245,165,36,.07); --bad-soft: rgba(255,97,102,.16);
+    --bad-well: rgba(255,97,102,.07);
   }
 }
 *, *::before, *::after { box-sizing: border-box; }
@@ -71,10 +73,12 @@ h3 { margin: 0 0 6px; font-size: 15px; }
 p { margin: 0 0 8px; }
 .answer { margin-bottom: 12px; color: var(--t1); font: 14px/20px var(--sans); }
 .card { margin-top: 8px; padding: 14px 16px; background: var(--card); border: 1px solid var(--l2); border-radius: var(--r-card); }
-article.rule { border-left: 3px solid var(--accent); }
-article.rule[data-status="new"] { border-left-color: var(--ok); }
-article.rule[data-status="changed"] { border-left-color: var(--warn); }
-article.rule:is([data-status="weakened"], [data-status="removed"]) { border-left-color: var(--bad); }
+.verdicts { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 12px; }
+article.rule { border-left: 3px solid var(--l2); }
+article.rule[data-verdict="violated"] { border-left-color: var(--bad); }
+article.rule[data-verdict="at-risk"] { border-left-color: var(--warn); }
+article.rule[data-verdict="unverified"] { border-left-color: var(--t4); }
+article.rule[data-verdict="holds"] { border-left-color: var(--ok); }
 .rule-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
 .rule-id { color: var(--t3); font: 12px/16px var(--mono); }
 .rule-text { font-weight: 600; }
@@ -89,6 +93,7 @@ article.rule:is([data-status="weakened"], [data-status="removed"]) { border-left
 .dot.bad { background: var(--bad); } .dot.accent { background: var(--accent); }
 .callout { margin: 12px 0 0; padding: 12px 16px; border-radius: var(--r-card); background: var(--accent-well); box-shadow: inset 0 0 0 1px var(--accent-ring); }
 .callout.warn { background: var(--warn-well); box-shadow: inset 0 0 0 1px var(--warn); }
+.callout.bad { background: var(--bad-well); box-shadow: inset 0 0 0 1px var(--bad); }
 table { width: 100%; margin: 8px 0 12px; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { padding: 6px 16px 6px 0; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
 th { color: var(--t3); font-size: 12px; font-weight: 600; border-bottom: 1px solid var(--l2); }
@@ -150,10 +155,11 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
     <p class="lead">Today anyone can guess a password without limit. After this change an account locks for 15 minutes after 5 failed attempts, and an administrator can unlock it.</p>
     <div class="facts">
       <div class="fact"><span class="fact-label">Role</span><span class="fact-value">Fix</span><span class="fact-note">Closes SHOP-142</span></div>
-      <div class="fact"><span class="fact-label">Rules</span><span class="fact-value">1 changed · 1 new</span><span class="fact-note">1 unchanged</span></div>
-      <div class="fact"><span class="fact-label">Risk</span><span class="fact-value"><span class="dot warn" aria-hidden="true"></span> Medium</span><span class="fact-note">A setting can switch the lock off</span></div>
-      <div class="fact"><span class="fact-label">Checked</span><span class="fact-value">Tests and QA pass</span><span class="fact-note">0 open findings</span></div>
+      <div class="fact"><span class="fact-label">Rules</span><span class="fact-value"><span class="dot bad" aria-hidden="true"></span> 1 violated</span><span class="fact-note">2 hold</span></div>
+      <div class="fact"><span class="fact-label">Risk</span><span class="fact-value"><span class="dot bad" aria-hidden="true"></span> High</span><span class="fact-note">A password can reach the logs</span></div>
+      <div class="fact"><span class="fact-label">Checked</span><span class="fact-value">Tests and QA pass</span><span class="fact-note">1 open finding</span></div>
     </div>
+    <p class="callout bad">R1 is violated: with debug logging, a failed login writes the typed password to the log (section 3).</p>
     <p class="callout warn">Before merging: 2 review fixes are not committed yet (section 9).</p>
   </header>
   <div class="layout with-toc">
@@ -237,55 +243,61 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
       <section id="rules">
         <div class="section-kicker">3 · Rules</div>
         <h2>Which rules must always hold?</h2>
-        <p class="answer">Repeated failures now lock the account, and an administrator can remove that lock. Failed login messages still leave out the password.</p>
-        <article class="rule card" data-status="changed">
-          <div class="rule-head"><span class="chip warn">Changed</span><span class="rule-id">R1</span></div>
+        <p class="answer">One rule is broken: a failed login logs the password at <code>DEBUG</code>. The lock and the administrator's unlock work as tested.</p>
+        <div class="verdicts"><span class="chip bad">1 violated</span><span class="chip ok">2 hold</span></div>
+        <article class="rule card" data-status="kept" data-verdict="violated" data-origin="change">
+          <div class="rule-head"><span class="chip bad">Violated</span><span class="chip muted">Unchanged · code touched</span><span class="rule-id">R1</span></div>
+          <p class="rule-text">A password never reaches the logs.</p>
+          <dl class="rule-facts">
+            <dt>Evidence</dt><dd class="evidence">SEC-001 (verified, open): with <code>LOG_LEVEL = DEBUG</code>, the new failed-login message in <code>shop/login.py:58</code> includes the typed password. <code>test_password_never_logged</code> passes but runs only at the default <code>INFO</code> level.</dd>
+            <dt>Why it's here</dt><dd>The change adds a log message for failed logins.</dd>
+            <dt>Guarded by</dt><dd><code>redact_password()</code> and <code>test_password_never_logged</code> (INFO only)</dd>
+            <dt>Depends on</dt><dd><code>LOG_LEVEL</code></dd>
+          </dl>
+        </article>
+        <article class="rule card" data-status="changed" data-verdict="holds">
+          <div class="rule-head"><span class="chip ok">Holds</span><span class="chip muted">Changed</span><span class="rule-id">R2</span></div>
           <p class="rule-text">After 5 failed attempts the account locks for 15 minutes.</p>
           <dl class="rule-facts">
+            <dt>Evidence</dt><dd class="evidence"><code>test_locks_after_max_attempts</code> passed (Verification line), and the QA lock scenario passed.</dd>
             <dt>Before</dt><dd>There was no limit.</dd>
             <dt>Guarded by</dt><dd><code>LoginGuard.check()</code> and <code>test_locks_after_max_attempts</code></dd>
             <dt>Depends on</dt><dd><code>LOGIN_MAX_ATTEMPTS</code>, <code>LOCKOUT_MINUTES</code></dd>
           </dl>
           <details><summary>Where the lock starts</summary><p><code>LoginGuard.check()</code> starts the lock when the fifth consecutive failure is recorded.</p></details>
         </article>
-        <article class="rule card" data-status="new">
-          <div class="rule-head"><span class="chip ok">New</span><span class="rule-id">R2</span></div>
+        <article class="rule card" data-status="new" data-verdict="holds">
+          <div class="rule-head"><span class="chip ok">Holds</span><span class="chip muted">New</span><span class="rule-id">R3</span></div>
           <p class="rule-text">An administrator can unlock any locked account.</p>
           <dl class="rule-facts">
+            <dt>Evidence</dt><dd class="evidence"><code>test_admin_unlocks</code> passed, and the QA unlock scenario passed.</dd>
             <dt>Guarded by</dt><dd><code>POST /admin/users/{id}/unlock</code> and <code>test_admin_unlocks</code></dd>
             <dt>Depends on</dt><dd>Role <code>admin</code></dd>
-          </dl>
-        </article>
-        <article class="rule card" data-status="kept">
-          <div class="rule-head"><span class="chip accent">Unchanged · code touched</span><span class="rule-id">R3</span></div>
-          <p class="rule-text">A password never reaches the logs.</p>
-          <dl class="rule-facts">
-            <dt>Why it's here</dt><dd>The change touches the code that logs failed logins.</dd>
-            <dt>Guarded by</dt><dd><code>redact_password()</code> and <code>test_password_never_logged</code></dd>
-            <dt>Depends on</dt><dd><code>LOG_LEVEL</code></dd>
           </dl>
         </article>
       </section>
       <section id="policies">
         <div class="section-kicker">4 · Settings</div>
         <h2>Which settings change these rules?</h2>
-        <p class="answer">An operator can turn the lock off or make it shorter. The setting for more detailed logs still leaves passwords out.</p>
+        <p class="answer">Debug logging exposes the typed password. An operator can also turn the lock off or make it shorter.</p>
         <table class="policy-matrix">
-          <thead><tr><th>Setting value</th><th>R1 Lock</th><th>R2 Unlock</th><th>R3 No passwords</th></tr></thead>
+          <thead><tr><th>Setting value</th><th>R1 No passwords</th><th>R2 Lock</th><th>R3 Unlock</th></tr></thead>
           <tbody>
-            <tr><td class="setting"><code>LOGIN_MAX_ATTEMPTS = 5</code> <span class="where">Login settings · default</span></td><td><span class="chip ok">holds</span></td><td><span class="na">—</span></td><td><span class="na">—</span></td></tr>
-            <tr><td class="setting"><code>LOGIN_MAX_ATTEMPTS = 0</code> <span class="where">Login settings</span></td><td><span class="chip bad">off</span></td><td><span class="na">—</span></td><td><span class="na">—</span></td></tr>
-            <tr><td class="setting"><code>LOCKOUT_MINUTES = 1</code> <span class="where">Login settings · default is 15</span></td><td><span class="chip warn">weaker</span></td><td><span class="na">—</span></td><td><span class="na">—</span></td></tr>
-            <tr><td class="setting">Role <code>admin</code> granted <span class="where">Admin panel · customers do not have this role</span></td><td><span class="na">—</span></td><td><span class="chip ok">holds</span></td><td><span class="na">—</span></td></tr>
-            <tr><td class="setting"><code>LOG_LEVEL = DEBUG</code> <span class="where">Logging settings · default is INFO</span></td><td><span class="na">—</span></td><td><span class="na">—</span></td><td><span class="chip ok">holds</span></td></tr>
+            <tr><td class="setting"><code>LOGIN_MAX_ATTEMPTS = 5</code> <span class="where">Login settings · default</span></td><td><span class="na">—</span></td><td><span class="chip ok">holds</span></td><td><span class="na">—</span></td></tr>
+            <tr><td class="setting"><code>LOGIN_MAX_ATTEMPTS = 0</code> <span class="where">Login settings</span></td><td><span class="na">—</span></td><td><span class="chip bad">off</span></td><td><span class="na">—</span></td></tr>
+            <tr><td class="setting"><code>LOCKOUT_MINUTES = 1</code> <span class="where">Login settings · default is 15</span></td><td><span class="na">—</span></td><td><span class="chip warn">weaker</span></td><td><span class="na">—</span></td></tr>
+            <tr><td class="setting">Role <code>admin</code> granted <span class="where">Admin panel · customers do not have this role</span></td><td><span class="na">—</span></td><td><span class="na">—</span></td><td><span class="chip ok">holds</span></td></tr>
+            <tr><td class="setting"><code>LOG_LEVEL = INFO</code> <span class="where">Logging settings · default</span></td><td><span class="chip ok">holds</span></td><td><span class="na">—</span></td><td><span class="na">—</span></td></tr>
+            <tr><td class="setting"><code>LOG_LEVEL = DEBUG</code> <span class="where">Logging settings</span></td><td><span class="chip bad">off</span></td><td><span class="na">—</span></td><td><span class="na">—</span></td></tr>
           </tbody>
         </table>
         <ul class="notes">
-          <li>R1 off: setting <code>LOGIN_MAX_ATTEMPTS</code> to zero lets people keep guessing without a pause.</li>
-          <li>R1 weaker: setting <code>LOCKOUT_MINUTES</code> to one lets people start guessing again after a minute.</li>
+          <li>R1 off: at <code>DEBUG</code>, a failed login logs the typed password (SEC-001).</li>
+          <li>R2 off: setting <code>LOGIN_MAX_ATTEMPTS</code> to zero lets people keep guessing without a pause.</li>
+          <li>R2 weaker: setting <code>LOCKOUT_MINUTES</code> to one lets people start guessing again after a minute.</li>
         </ul>
         <details><summary>Where the settings take effect</summary>
-          <p><code>LoginGuard.check()</code> treats zero as no limit and reads the lock duration from <code>LOCKOUT_MINUTES</code>. The unlock handler checks the administrator role. <code>redact_password()</code> runs before the logging level is applied.</p>
+          <p><code>LoginGuard.check()</code> treats zero as no limit and reads the lock duration from <code>LOCKOUT_MINUTES</code>. The unlock handler checks the administrator role. The default <code>INFO</code> level leaves out the password, but the new message at <code>DEBUG</code> includes it.</p>
         </details>
       </section>
       <section id="changes">
@@ -330,28 +342,30 @@ account.clear_lock()</code></pre>
       <section id="evidence">
         <div class="section-kicker">6 · Evidence</div>
         <h2>How do we know it works?</h2>
-        <p class="answer">The tests cover all three rules. The hands-on check confirmed that a customer can sign in after an administrator unlocks the account.</p>
+        <p class="answer">Tests and QA confirmed the lock and the administrator's unlock. The password test passed at <code>INFO</code>, but review found a leak at <code>DEBUG</code>.</p>
         <table class="evidence">
           <thead><tr><th>Check</th><th>What it proves</th><th>Result</th></tr></thead>
           <tbody>
-            <tr><td><code>test_locks_after_max_attempts</code></td><td>R1 · The fifth failure locks the account</td><td><span class="chip ok">Pass</span></td></tr>
-            <tr><td><code>test_admin_unlocks</code>, <code>test_password_never_logged</code></td><td>R2 · An admin can unlock; R3 · No password is logged</td><td><span class="chip ok">Pass</span></td></tr>
-            <tr><td>Hands-on check (QA)</td><td>R1, R2 · Login works again after unlock</td><td><span class="chip ok">Pass</span></td></tr>
-            <tr><td>Code review</td><td>Two findings fixed in the working copy</td><td><span class="chip ok">0 open findings</span></td></tr>
+            <tr><td><code>test_locks_after_max_attempts</code></td><td>R2 · The fifth failure locks the account</td><td><span class="chip ok">Pass</span></td></tr>
+            <tr><td><code>test_admin_unlocks</code></td><td>R3 · An admin can unlock</td><td><span class="chip ok">Pass</span></td></tr>
+            <tr><td><code>test_password_never_logged</code></td><td>R1 · Only at the default INFO level</td><td><span class="chip warn">Pass at INFO</span></td></tr>
+            <tr><td>Hands-on check (QA)</td><td>R2, R3 · The account locks, and login works again after unlock</td><td><span class="chip ok">Pass</span></td></tr>
+            <tr><td>Code review</td><td>R1 · SEC-001 is open; two other findings are fixed in the working copy</td><td><span class="chip bad">1 open finding</span></td></tr>
           </tbody>
         </table>
         <p>Not checked: whether customer support gets more calls after the change.</p>
         <details><summary>Raw verification lines</summary><pre class="raw">Verification: login and admin tests — 18 passed
 QA: passed (login, lock, admin unlock, login again)
-Review fixes: uncommitted (2 fixed, 0 open)</pre></details>
+Review fixes: uncommitted (2 fixed, 1 open)</pre></details>
       </section>
       <section id="risks">
         <div class="section-kicker">7 · Risks</div>
         <h2>What can go wrong?</h2>
-        <p class="answer">One setting silently disables the lock. The branch also needs two review fixes before merging.</p>
-        <article class="risk card"><span class="chip warn">Medium</span><p><code>LOGIN_MAX_ATTEMPTS = 0</code> silently switches the lock off (R1).</p><p class="action">Confirm the value is 5 before release.</p></article>
+        <p class="answer">Debug logging exposes passwords and must be fixed before merge. The lock can be switched off, and two review fixes still need to be committed.</p>
+        <article class="risk card"><span class="chip bad">High</span><p>R1 is violated (SEC-001): at <code>DEBUG</code>, a failed login logs the typed password.</p><p class="action">Remove the password from the new log message in <code>shop/login.py:58</code> and run <code>test_password_never_logged</code> at <code>DEBUG</code> too.</p></article>
+        <article class="risk card"><span class="chip warn">Medium</span><p><code>LOGIN_MAX_ATTEMPTS = 0</code> silently switches the lock off (R2).</p><p class="action">Confirm the value is 5 before release.</p></article>
         <article class="risk card"><span class="chip warn">Medium</span><p>2 review fixes are not committed. A merge now could leave them out.</p><p class="action">Commit both fixes and rerun the login and admin tests.</p></article>
-        <article class="risk card"><span class="chip muted">Low</span><p>Anyone who knows a customer's email can lock that account on purpose for 15 minutes (R1).</p><p class="action">Tell support how to verify the customer and unlock the account.</p></article>
+        <article class="risk card"><span class="chip muted">Low</span><p>Anyone who knows a customer's email can lock that account on purpose for 15 minutes (R2).</p><p class="action">Tell support how to verify the customer and unlock the account.</p></article>
       </section>
       <section id="undo">
         <div class="section-kicker">8 · Undo</div>
@@ -367,8 +381,9 @@ Review fixes: uncommitted (2 fixed, 0 open)</pre></details>
       <section id="before-merge">
         <div class="section-kicker">9 · Before merge</div>
         <h2>What to do before merging?</h2>
-        <p class="answer">Commit the review fixes and check the settings in the environment where the change will run.</p>
+        <p class="answer">Fix SEC-001, commit the two review fixes, and check the settings in the deployment environment.</p>
         <ul class="checklist">
+          <li>Fix SEC-001 so a failed login never logs the password, also at <code>DEBUG</code>.</li>
           <li>Commit the two review fixes.</li>
           <li>Run the login and admin tests once more.</li>
           <li>Confirm that <code>LOGIN_MAX_ATTEMPTS</code> is 5 and <code>LOCKOUT_MINUTES</code> is 15.</li>
