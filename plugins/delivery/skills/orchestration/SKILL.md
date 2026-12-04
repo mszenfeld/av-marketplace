@@ -1,6 +1,6 @@
 ---
 name: orchestration
-description: "The Delivery run: delivers a plan task by task, each task to the developer agent the router picks, reviewed and committed, then runs the plan's Verification, QA when the change is testable, and a full code review. Delivery's hooks start it for a Superpowers plan when subagent-driven execution is picked and for a plan approved in plan mode; /delivery:execute starts it for a plan file."
+description: "The Delivery run: delivers a plan task by task, each task to the developer agent the router picks, reviewed and committed, then runs the plan's Verification, QA when the change is testable, a full code review, and a change overview for the reviewer. Delivery's hooks start it for a Superpowers plan when subagent-driven execution is picked and for a plan approved in plan mode; /delivery:execute starts it for a plan file."
 argument-hint: "<plan path>"
 user-invocable: false
 allowed-tools:
@@ -82,7 +82,7 @@ Run the steps in order. Every `stop` prints its message and ends the run. For a 
     ```
     `<agent>` is the entry's `agent`. `<source>` is `files`, `default`, or `text (<evidence joined with "; ">)`.
 14. Every routed agent must be available as a `subagent_type` of the Agent tool. A missing one → stop with `Install <plugin>: /plugin install <plugin>@av-marketplace, then restart Claude Code and run /delivery:execute <PLAN_PATH>.` (`<plugin>` is the part before `:`).
-15. Create one task-list item per not-done task with TaskCreate, `Task <N>: <title>`, then `Plan verification`, `QA` and `Final code review`.
+15. Create one task-list item per not-done task with TaskCreate, `Task <N>: <title>`, then `Plan verification`, `QA`, `Final code review` and `Change overview`.
 
 If every task is already done, print `All tasks of <PLAN_PATH> are delivered.` and go to step 3.
 
@@ -164,7 +164,26 @@ Mark `Final code review` completed.
 
 ### 7. Post-review action
 
-Carry out the review's Step 7 (Post-review action) now, with the report its Step 6 saved, or without one when it printed `Review not saved:`. That step decides from `[code-review] after_review` whether to ask, hand the report to `/code-review:fix-all` or `/code-review:fix-report`, or print the fix commands; never answer its questions yourself. When it hands the report to a fix command, carry that command out completely; whatever it changes, including the statuses it writes into the report, stays uncommitted: end with `Review fixes are uncommitted; review them and commit.` When no fix command ran, end the run after the review's Step 7.
+Carry out the review's Step 7 (Post-review action) now, with the report its Step 6 saved, or without one when it printed `Review not saved:`. That step decides from `[code-review] after_review` whether to ask, hand the report to `/code-review:fix-all` or `/code-review:fix-report`, or print the fix commands; never answer its questions yourself. When it hands the report to a fix command, carry that command out completely; whatever it changes, including the statuses it writes into the report, stays uncommitted: set `REVIEW_FIXES` to `uncommitted`. When no fix command ran, `REVIEW_FIXES` is `none`. Then run **8. Change overview**.
+
+### 8. Change overview
+
+Mark `Change overview` in progress.
+
+- When the Skill tool has no `code-review:overview` → print `Overview: skipped (code-review@av-marketplace has no overview command; update it)`, mark `Change overview` completed and go to the last paragraph of this step.
+- Otherwise invoke the Skill tool with skill `code-review:overview` and these args in place of its `$ARGUMENTS`, then carry out the command it loads:
+  ~~~
+  Changes on branch <BRANCH> in <BASE>..HEAD (git diff <BASE>..HEAD), delivered from <PLAN_PATH>.
+  Plan: <PLAN_PATH>
+  Review report: <the report path the review's Step 6 saved, or none>
+  QA report: <QA_REPORT, or none>
+  QA: <QA_RESULT> (<QA_NOTE>)
+  <every Verification: line step 3 printed, in order>
+  Review fixes: <REVIEW_FIXES>
+  ~~~
+  Carry it out completely. Never answer a question for it and never substitute another command or skill. It writes two git-ignored files under `docs/reviews/overviews/` and commits nothing; Delivery commits nothing in this step either. Relay its `Overview:`, `PR section:`, `Reader:` and `Render:` lines as it prints them. When it ends without an `Overview:` line, print `Overview: not created (<its error, or "no result">)`. The delivery's result does not depend on this step.
+
+Mark `Change overview` completed. When `REVIEW_FIXES` is `uncommitted`, end with `Review fixes are uncommitted; review them and commit.`
 
 ## Task loop
 
