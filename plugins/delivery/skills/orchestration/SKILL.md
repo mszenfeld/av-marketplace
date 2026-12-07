@@ -164,7 +164,7 @@ Mark `Final code review` completed.
 
 ### 7. Post-review action
 
-Carry out the review's Step 7 (Post-review action) now, with the report its Step 6 saved, or without one when it printed `Review not saved:`. That step decides from `[code-review] after_review` whether to ask, hand the report to `/code-review:fix-all` or `/code-review:fix-report`, or print the fix commands; never answer its questions yourself. When it hands the report to a fix command, carry that command out completely; whatever it changes, including the statuses it writes into the report, stays uncommitted: set `REVIEW_FIXES` to `uncommitted`. When no fix command ran, `REVIEW_FIXES` is `none`. Then run **8. Change overview**.
+Carry out the review's Step 7 (Post-review action) now, with the report its Step 6 saved, or without one when it printed `Review not saved:`. That step decides from `[code-review] after_review` whether to ask, hand the report to `/code-review:fix-all` or `/code-review:fix-report`, or print the fix commands; never answer its questions yourself. When it hands the report to a fix command, carry that command out completely; whatever it changes, including the statuses it writes into the report, stays uncommitted: set `REVIEW_FIXES` to `uncommitted`. When no fix command ran, `REVIEW_FIXES` is `none`. Do not run the review's Step 8 (Change overview); run **8. Change overview** below instead, which also passes the plan, QA and verification.
 
 ### 8. Change overview
 

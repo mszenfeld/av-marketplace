@@ -94,7 +94,7 @@ The closing message `Review fixes are uncommitted; review them and commit.` appe
 
 ## Change overview
 
-Step 8 runs [`/code-review:overview`](code-review.md#overview) after the post-review action, so the overview includes any uncommitted review fixes. Delivery passes a description with the branch and range, the `Plan:`, `Review report:` and `QA report:` paths (`none` for a missing report), the `QA:` result line, all `Verification:` lines in order, and `Review fixes: uncommitted` or `Review fixes: none`.
+Step 8 runs [`/code-review:overview`](code-review.md#overview) after the post-review action, so the overview includes any uncommitted review fixes. Delivery passes a description with the branch and range, the `Plan:`, `Review report:` and `QA report:` paths (`none` for a missing report), the `QA:` result line, all `Verification:` lines in order, and `Review fixes: uncommitted` or `Review fixes: none`. It skips the review's own Step 8, which writes an overview without the plan, QA and verification lines, so each delivery gets one overview.
 
 The command writes the HTML overview and the PR description section under `docs/reviews/overviews/`. Both files are ignored by Git and neither is committed. Delivery passes through the `Overview:`, `PR section:`, `Rules:`, `Reader:` and `Render:` lines. With an older Code Review plugin that lacks the command, it prints `Overview: skipped (code-review@av-marketplace has no overview command; update it)`. The delivery's result does not depend on the overview.
 
