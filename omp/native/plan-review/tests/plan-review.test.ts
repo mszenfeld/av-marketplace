@@ -7,12 +7,12 @@ import { join } from "node:path";
 import * as zod from "@oh-my-pi/omptype/zod";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import approvedPlanPrompt from "@oh-my-pi/pi-coding-agent/prompts/system/plan-mode-approved" with { type: "text" };
-import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { PLAN_MODE_CONTEXT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import deliveryExtension from "../../delivery/extensions/delivery";
 import planReviewExtension, { MAX_ROUNDS, PLAN_CHECK_CHANNEL } from "../extensions/plan-review";
 
-type Hook = (event: { toolName?: string; input?: unknown; prompt?: string; systemPrompt?: string[] }, ctx: ExtensionContext) => Promise<unknown>;
+type Hook = (event: { toolName?: string; input?: unknown; prompt?: string; systemPrompt?: string[]; messages?: unknown[] }, ctx: ExtensionContext) => Promise<unknown>;
 type ToolResult = { content: { type: string; text: string }[] };
 type Tool = {
 	execute: (id: string, params: { title: string }, signal: AbortSignal | undefined, onUpdate: ((update: ToolResult) => void) | undefined, ctx: ExtensionContext) => Promise<ToolResult>;
@@ -185,6 +185,12 @@ function startAgent(prompt: string): Promise<unknown> {
 	const hook = hooks.get("before_agent_start");
 	if (!hook) throw new Error("Missing before_agent_start hook");
 	return hook({ prompt, systemPrompt: [] }, ctx);
+}
+
+function contextHook(messages: unknown[]): Promise<unknown> {
+	const hook = hooks.get("context");
+	if (!hook) throw new Error("Missing context hook");
+	return hook({ messages }, ctx);
 }
 
 async function review(title = "feature"): Promise<string> {
@@ -441,6 +447,8 @@ test("propose blocks an unreviewed plan and leaves other tool calls alone", asyn
 	expect(blocked.reason).toContain("run `plan_review feature`");
 
 	expect(await proposeCall({ toolName: "write", input: { path: "README.md", content: "feature" } })).toBeUndefined();
+	expect(await proposeCall({ toolName: "write", input: { path: "local://feature-plan.md", content: "# Feature plan\n" } })).toBeUndefined();
+	expect(await proposeCall({ toolName: "write", input: { path: "xd://plan_review", content: '{"title": "feature"}' } })).toBeUndefined();
 	expect(await proposeCall({ toolName: "bash", input: { command: "echo 'propose feature'" } })).toBeUndefined();
 	expect(await proposeCall({ toolName: "bash", input: { command: "git log --grep propose" } })).toBeUndefined();
 });
@@ -557,6 +565,55 @@ test("propose in a bash command passes the same gate, and a propose call it cann
 		expect(blocked.block).toBe(true);
 		expect(blocked.reason).toContain("run `propose <slug>` as a command of its own");
 	}
+	const blocked = (await proposeCall({ toolName: "write", input: { path: "xd://propose" } })) as Blocked;
+	expect(blocked.block).toBe(true);
+	expect(blocked.reason).toContain("run `propose <slug>` as a command of its own");
+});
+
+test.each([
+	["xd://propose", "feature\n"],
+	["[xd://propose#1A2B]", "feature"],
+	["XD://propose", " feature "],
+])("a write of the slug to %s is blocked until a review approves the plan, then passes", async (path: string, content: string) => {
+	const proposal = { toolName: "write", input: { path, content } };
+	const blocked = (await proposeCall(proposal)) as Blocked;
+	expect(blocked.block).toBe(true);
+	expect(blocked.reason).toContain("This plan has not been reviewed");
+	expect(blocked.reason).toContain("run `plan_review feature`");
+	answers.push({ text: NIT_ONLY });
+	expect(await review()).toContain(`round 1 of ${MAX_ROUNDS}: approved`);
+	expect(await proposeCall(proposal)).toBeUndefined();
+});
+
+test("in a plan-mode session without a mode_change entry (--plan-yolo), the review procedure joins OMP's plan-mode instructions", async () => {
+	const sessionManager = ctx.sessionManager as unknown as { getBranch: () => unknown[] };
+	sessionManager.getBranch = () => [];
+	const planMode = { role: "custom", customType: PLAN_MODE_CONTEXT_MESSAGE_TYPE, content: "Plan mode active.", display: false, timestamp: 1 };
+	const user = { role: "user", content: "Plan the change.", timestamp: 2 };
+	const result = (await contextHook([planMode, user])) as { messages: { content: unknown }[] };
+	expect(result.messages[0].content).toStartWith("Plan mode active.\n\n# Plan review\n");
+	expect(result.messages[1]).toEqual(user);
+	const parts = (await contextHook([{ ...planMode, content: [{ type: "text", text: "Plan mode active." }] }])) as { messages: { content: unknown }[] };
+	expect(parts.messages[0].content).toEqual([{ type: "text", text: "Plan mode active." }, { type: "text", text: expect.stringMatching(/^# Plan review\n/) }]);
+	expect(await contextHook([user])).toBeUndefined();
+	expect(await startAgent("Plan the change.")).toBeUndefined();
+});
+
+test("plan-mode instructions a plan approval follows get no review procedure; a later planning cycle's get it", async () => {
+	// OMP before 19.2.0 keeps plan-mode instructions in the context after approval.
+	const planMode = { role: "custom", customType: PLAN_MODE_CONTEXT_MESSAGE_TYPE, content: "Plan mode active.", display: false, timestamp: 1 };
+	const user = { role: "user", content: "Plan the change.", timestamp: 2 };
+	const prompt = approvedPlanPrompt.replaceAll("{{planFilePath}}", "local://feature-plan.md").replace("{{planContent}}", "# Feature plan");
+	const approval = { role: "user", content: [{ type: "text", text: prompt }], timestamp: 3 };
+	expect(await contextHook([planMode, user, approval])).toBeUndefined();
+	// OMP's interactive approval sends the same prompt as a synthetic developer message.
+	expect(await contextHook([planMode, user, { ...approval, role: "developer", synthetic: true }])).toBeUndefined();
+	const replan = { ...planMode, timestamp: 4 };
+	const next = { role: "user", content: "Plan the next request.", timestamp: 5 };
+	const result = (await contextHook([planMode, user, { ...approval, content: prompt }, replan, next])) as { messages: { content: unknown }[] };
+	expect(result.messages.slice(0, 3)).toEqual([planMode, user, { ...approval, content: prompt }]);
+	expect(result.messages[3].content).toStartWith("Plan mode active.\n\n# Plan review\n");
+	expect(result.messages[4]).toEqual(next);
 });
 
 test("a title that names no plan file is checked against the plan `propose` falls back to", async () => {
@@ -1161,7 +1218,7 @@ test.each(["without a restart", "after a restart before approval", "after a rest
 	if (restart === "after a restart after approval") loadExtension();
 
 	mode = "plan";
-	expect(await startAgent("Revise the plan for the next request.")).toMatchObject({ systemPrompt: [expect.stringContaining("# Plan review")] });
+	expect(await startAgent("Revise the plan for the next request.")).toBeUndefined();
 	const nextPlan = "# Feature plan\n\nDeliver the new request.\n";
 	writeFileSync(planPath, nextPlan);
 	expect(((await propose()) as Blocked).reason).toContain("This plan has not been reviewed");
