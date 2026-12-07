@@ -124,8 +124,9 @@ Mark a technical term where it appears in prose. Do not collect terms in a separ
 <span class="term" tabindex="0">lock<span class="def" role="tooltip">A temporary block on signing in.</span></span>
 ```
 
-- `.term` wraps the word or phrase exactly as the sentence uses it. Its single child `.def` holds the definition: plain language, one sentence of at most 20 words, with no nested `.term`.
-- Mark the first use of a term in each section; `#summary` counts as a section. Do not mark terms inside `code`, `pre`, `svg`, `details > summary` or headings.
+- `.term` wraps the word or phrase exactly as the sentence uses it, inflected forms included. Its single child `.def` holds the definition: plain language, one sentence of at most 20 words, with no nested `.term`. A `.term` may wrap a `<code>` identifier the reader needs, such as a branch name. Two words the prose always pairs, such as “review and QA”, may share one mark.
+- Mark the first use of a term in each section; `#summary` counts as a section. Skip the mark when the same or the next sentence already explains the term.
+- Leave terms unmarked inside `code`, `pre`, `svg`, `<details>` (its summary and body), headings, `.section-kicker`, the `.kicker` line, `#toc` and `#sources`. If a section uses a term only in those places, that section gets no mark for it.
 - The definition appears on hover and on keyboard focus, and a tap focuses it on touch screens. It is plain CSS; scripts stay forbidden. In print, the definition follows the term in parentheses.
 
 ## Look and diagrams
@@ -180,7 +181,7 @@ Use the template's components as follows:
 - `.dot` → an optional 8px colored marker for a fact, using the tone token (`.muted` uses `--t4`). `.callout` → a notice with `--accent-well`, an inset 1px `--accent-ring`, `--r-card` and `12px 16px` padding. Use `.callout.warn` for a warning (`--warn-well`, `--warn` outline). Use `.callout.bad` for violations: `background: var(--bad-well); box-shadow: inset 0 0 0 1px var(--bad);`.
 - `table` → Tern's Markdown table style, without a solid background. Use `th` at 12px and 600 in `--t3` with a `--l2` bottom line. Use `6px 16px 6px 0` cell padding, `--l1` between rows and tabular numbers. `table.cmp td.after` → `--ok-faint` for the after column.
 - `dl.rule-facts` → a `120px 1fr` definition grid with 12px `dt` in `--t3` and 14px `dd`.
-- `.term` → a dotted `--t3` underline with a help cursor; `:focus-visible` adds a 2px `--accent-ring` outline. `.term > .def` → hidden until `:hover`, `:focus` or `:focus-within`, then a box below the term: `--raise` surface, 1px `--l3` border, `--r-ctl`, `8px 10px` padding, 12px/16px text, at most `min(320px, 70vw)` wide.
+- `.term` → a dotted `--t3` underline with a help cursor; `:focus-visible` adds a 2px `--accent-ring` outline. `.term > .def` → hidden until `:hover`, `:focus` or `:focus-within`, then a box with the `--raise` surface, 1px `--l3` border, `--r-ctl`, `8px 10px` padding and 12px/16px text, which ignores the pointer. Where the browser supports `anchor-scope`, the box opens under the term, at most `min(320px, 100vw − 32px)` wide, and flips to the term's right edge or to the window's left margin to stay on screen. Elsewhere it shows centered at the bottom of the window. Keep the template's rules as they are.
 - `details` → technical evidence. Its `summary` uses 13px at 600 in `--accent-ink` and a `›` that rotates 90° when open. Use the `--well` surface, `--r-ctl` and 12px padding for the details content.
 - `code` → inline identifiers with `--mono` at 12.5px, `--l1` background, `0 .3em` padding and 4px radius. `pre` → multiline evidence with `--raise`, `--l2` border, `--r-ctl`, 12px padding, 12.5px/18px and `overflow: auto`.
 - `ul.checklist` → before-merge actions, no bullets and `☐` at each item. `ol.steps` → ordered undo steps with numbers in `--t3`.
