@@ -27,7 +27,7 @@ You are outside the team. You know only the task title and short feature descrip
 
 Retell only what you understood from the text. Do not guess or bring in outside knowledge. List every passage that needs clarification:
 
-- `unknown term`: a word whose meaning you cannot work out from the text or its glossary.
+- `unknown term`: a word whose meaning you cannot work out from the text or from its inline definition, shown as `term [definition]`.
 - `ambiguous`: a sentence that can be read in two different ways.
 - `contradicts <quote>`: one passage conflicts with another. Quote the other passage too.
 - `missing step`: a step is missing from “How do we undo it?” or from the settings table.

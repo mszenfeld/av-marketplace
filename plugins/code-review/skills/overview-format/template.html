@@ -94,6 +94,10 @@ article.rule[data-verdict="holds"] { border-left-color: var(--ok); }
 .callout { margin: 12px 0 0; padding: 12px 16px; border-radius: var(--r-card); background: var(--accent-well); box-shadow: inset 0 0 0 1px var(--accent-ring); }
 .callout.warn { background: var(--warn-well); box-shadow: inset 0 0 0 1px var(--warn); }
 .callout.bad { background: var(--bad-well); box-shadow: inset 0 0 0 1px var(--bad); }
+.term { position: relative; text-decoration: underline dotted var(--t3); text-decoration-thickness: 1px; text-underline-offset: 3px; cursor: help; }
+.term:focus-visible { outline: 2px solid var(--accent-ring); outline-offset: 1px; border-radius: 3px; }
+.term > .def { display: none; position: absolute; left: 0; top: calc(100% + 6px); z-index: 10; width: max-content; max-width: min(320px, 70vw); padding: 8px 10px; background: var(--raise); color: var(--t1); border: 1px solid var(--l3); border-radius: var(--r-ctl); font: 400 12px/16px var(--sans); letter-spacing: normal; text-transform: none; text-align: left; white-space: normal; }
+.term:is(:hover, :focus, :focus-within) > .def { display: block; }
 table { width: 100%; margin: 8px 0 12px; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { padding: 6px 16px 6px 0; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
 th { color: var(--t3); font-size: 12px; font-weight: 600; border-bottom: 1px solid var(--l2); }
@@ -102,7 +106,7 @@ td .chip { white-space: nowrap; }
 .cmp td.after { background: var(--ok-faint); padding-left: 6px; }
 .where { display: block; color: var(--t3); font: 12px/16px var(--sans); }
 .na, .none, .notes, .who, .action { color: var(--t2); }
-.rule-facts, .glossary { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 4px 12px; margin: 8px 0; }
+.rule-facts { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 4px 12px; margin: 8px 0; }
 dt { color: var(--t3); font: 12px/16px var(--sans); }
 dd { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
 details { margin-top: 8px; background: var(--well); border-radius: var(--r-ctl); padding: 12px; }
@@ -144,6 +148,10 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
   .with-toc { display: block; }
   #toc { display: none; }
   .card, .diagram { break-inside: avoid; }
+  .term { text-decoration: none; }
+  .term > .def { display: inline; position: static; padding: 0; border: 0; background: none; color: var(--t2); font: inherit; }
+  .term > .def::before { content: " ("; }
+  .term > .def::after { content: ")"; }
 }
 </style>
 </head>
@@ -180,7 +188,6 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
         <li><a href="#risks"><span class="num">7</span>{{TOC_RISKS}}</a></li>
         <li><a href="#undo"><span class="num">8</span>{{TOC_UNDO}}</a></li>
         <li><a href="#before-merge"><span class="num">9</span>{{TOC_BEFORE_MERGE}}</a></li>
-        <li><a href="#glossary"><span class="num">10</span>{{TOC_GLOSSARY}}</a></li>
       </ol>
     </nav>
     <div class="content">
@@ -189,6 +196,9 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
         <div class="section-kicker">{{WHY_NUM}} · {{WHY_KICKER}}</div>
         <h2>{{WHY_HEADING}}</h2>
         <p class="answer">{{WHY_ANSWER}}</p>
+        <!-- Mark the first use of each term in each section, including the summary:
+             <span class="term" tabindex="0">lock<span class="def" role="tooltip">A temporary block on signing in.</span></span>
+             Use one plain-language sentence of at most 20 words. Do not mark terms in code, pre, svg, details > summary or headings. -->
         <p>{{WHY_BODY}}</p>
       </section>
       <!-- full only -->
@@ -327,14 +337,6 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
         <p class="answer">{{BEFORE_MERGE_ANSWER}}</p>
         <!-- Repeat li for each item to check before merging. -->
         <ul class="checklist"><li>{{BEFORE_MERGE_ITEM}}</li></ul>
-      </section>
-      <!-- full only -->
-      <section id="glossary">
-        <div class="section-kicker">{{GLOSSARY_NUM}} · {{GLOSSARY_KICKER}}</div>
-        <h2>{{GLOSSARY_HEADING}}</h2>
-        <p class="answer">{{GLOSSARY_ANSWER}}</p>
-        <!-- Repeat the dt/dd pair for each technical term in the prose. -->
-        <dl class="glossary"><dt>{{TERM}}</dt><dd>{{DEFINITION}}</dd></dl>
       </section>
     </div>
   </div>

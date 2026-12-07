@@ -22,7 +22,7 @@ The reader does not know the code, the plan or the project's internal names.
 1. Start each content section with a question heading and a `<p class="answer">` that answers it in one or two sentences. Use the rest of the section to explain that answer. The summary, contents and sources have their own format below.
 2. Use at most 25 words per sentence. The helper warns about prose sentences longer than 30 words.
 3. Put the effect on people first: customers, administrators, operators or PR authors. Explain the mechanism afterwards. Name functions, files, keys and commands in prose only where the reader needs them, and always wrap them in `<code>`.
-4. Explain every technical term used in prose outside `<code>` and `<details>`. In `full`, add it to `#glossary`. In `short`, explain it in the sentence that uses it.
+4. Explain every technical term used in prose outside `<code>` and `<details>` with an inline definition the reader sees on hover or keyboard focus, as described in [Inline terms](#inline-terms). There is no separate glossary section.
 5. Put technical details (files, diffs, code before and after, raw command output) in `<details>`, not in the prose.
 6. Avoid generalities. Give each claim a source in the diff, plan, report or command output. State what is unknown.
 7. Use the same names throughout. For example, rule R2 stays R2 and a setting always has the same key.
@@ -80,10 +80,10 @@ Use `scope.mode` without overriding it. `short` means `totals.files <= 3` and `t
 
 | Mode | Required IDs, in document order |
 |---|---|
-| `full` | `summary`, `toc`, `why`, `what`, `rules`, `policies`, `changes`, `evidence`, `risks`, `undo`, `before-merge`, `glossary`, `sources` |
+| `full` | `summary`, `toc`, `why`, `what`, `rules`, `policies`, `changes`, `evidence`, `risks`, `undo`, `before-merge`, `sources` |
 | `short` | `summary`, `rules`, `policies`, `changes`, `evidence`, `risks`, `undo`, `sources` |
 
-In `short`, omit `toc`, `why`, `what`, `before-merge` and `glossary`; explain technical terms in the sentence that uses them. Diagrams are allowed but not required in `short`.
+In `short`, omit `toc`, `why`, `what` and `before-merge`. Both modes explain terms with inline definitions. Diagrams are allowed but not required in `short`.
 
 ## Role of the change
 
@@ -114,8 +114,19 @@ Use `<html lang="<prose language code>" data-overview-mode="short|full">`. Put `
   Give each violated rule a High risk with `span.chip.bad`. Name the rule ID in the risk's text. In `.action`, say what to change so the rule holds again. Give each at-risk rule a risk of any level that names the rule ID.
 - **`#undo` — “How do we undo it?”** Use `ol.steps` for concrete steps, such as reverting the merge commit with `git revert` and undoing any affected data or settings. Do not run these steps.
 - **`#before-merge` — “What to do before merging?”** Use `ul.checklist` for actions the evidence supports.
-- **`#glossary` — “Terms used”**: Use `dl.glossary` with at least one `dt` and explain the technical terms used in prose.
 - **`#sources`**: List the commits, plan, reports, main files and rejected inputs that apply.
+
+### Inline terms
+
+Mark a technical term where it appears in prose. Do not collect terms in a separate section:
+
+```html
+<span class="term" tabindex="0">lock<span class="def" role="tooltip">A temporary block on signing in.</span></span>
+```
+
+- `.term` wraps the word or phrase exactly as the sentence uses it. Its single child `.def` holds the definition: plain language, one sentence of at most 20 words, with no nested `.term`.
+- Mark the first use of a term in each section; `#summary` counts as a section. Do not mark terms inside `code`, `pre`, `svg`, `details > summary` or headings.
+- The definition appears on hover and on keyboard focus, and a tap focuses it on touch screens. It is plain CSS; scripts stay forbidden. In print, the definition follows the term in parentheses.
 
 ## Look and diagrams
 
@@ -168,7 +179,8 @@ Use the template's components as follows:
 - `.rule-head` → keep the chips in a row with a `10px` gap. `.verdicts` → `display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 12px;`. For example, use `<span class="chip bad">1 violated</span>` and `<span class="chip ok">2 hold</span>`.
 - `.dot` → an optional 8px colored marker for a fact, using the tone token (`.muted` uses `--t4`). `.callout` → a notice with `--accent-well`, an inset 1px `--accent-ring`, `--r-card` and `12px 16px` padding. Use `.callout.warn` for a warning (`--warn-well`, `--warn` outline). Use `.callout.bad` for violations: `background: var(--bad-well); box-shadow: inset 0 0 0 1px var(--bad);`.
 - `table` → Tern's Markdown table style, without a solid background. Use `th` at 12px and 600 in `--t3` with a `--l2` bottom line. Use `6px 16px 6px 0` cell padding, `--l1` between rows and tabular numbers. `table.cmp td.after` → `--ok-faint` for the after column.
-- `dl.rule-facts`, `dl.glossary` → a `120px 1fr` definition grid with 12px `dt` in `--t3` and 14px `dd`.
+- `dl.rule-facts` → a `120px 1fr` definition grid with 12px `dt` in `--t3` and 14px `dd`.
+- `.term` → a dotted `--t3` underline with a help cursor; `:focus-visible` adds a 2px `--accent-ring` outline. `.term > .def` → hidden until `:hover`, `:focus` or `:focus-within`, then a box below the term: `--raise` surface, 1px `--l3` border, `--r-ctl`, `8px 10px` padding, 12px/16px text, at most `min(320px, 70vw)` wide.
 - `details` → technical evidence. Its `summary` uses 13px at 600 in `--accent-ink` and a `›` that rotates 90° when open. Use the `--well` surface, `--r-ctl` and 12px padding for the details content.
 - `code` → inline identifiers with `--mono` at 12.5px, `--l1` background, `0 .3em` padding and 4px radius. `pre` → multiline evidence with `--raise`, `--l2` border, `--r-ctl`, 12px padding, 12.5px/18px and `overflow: auto`.
 - `ul.checklist` → before-merge actions, no bullets and `☐` at each item. `ol.steps` → ordered undo steps with numbers in `--t3`.
@@ -261,7 +273,7 @@ It chooses the stem `<YYYY-MM-DD>-<slug>` and the names `<stem>-overview.html` a
 
 The helper prints `problem: <description>` and `warning: <description>` lines. No problems means exit 0 and a final `check: ok` line. Problems mean exit 1. With `--final`, both paths must be regular files directly under the repository's `docs/reviews/overviews/`, ignored by Git and named as a matching pair from `paths`. Both paths are validated before either is read. If the check finds problems, it deletes both files and prints `deleted: <html> <pr>` with repository-relative paths. An invocation or read error prints `error: <description>` and exits 2.
 
-- **HTML problems.** The HTML parser checks the mode, required IDs and their first-occurrence order, `h1`, `p.lead` and four `.fact` tiles in `#summary`, `p.answer` in each content section, `<svg>` in `#what` for `full`, a rule card with a valid `data-status` and `p.rule-text` or `p.none` in `#rules`, a `table.policy-matrix` or `p.none` in `#policies`, and a `dt` in `#glossary` for `full`. It rejects unfilled placeholders such as `{{TITLE}}`; literal `{{` in quoted code is allowed unless it forms a placeholder. No `script`, `link`, `iframe`, `object`, `embed` or `base`. Use only `data:` or `#` in `src`, `href` and `xlink:href` on `img`, `image`, `source` and `use`. No `@import` or `url(` with `http:`, `https:` or `//` in `<style>`. Within SVG, no `style` attributes; `fill`, `stroke`, `stop-color` and `color` may only be `none`, `currentColor`, `url(#…)` or `var(--…)`.
+- **HTML problems.** The HTML parser checks the mode, required IDs and their first-occurrence order, `h1`, `p.lead` and four `.fact` tiles in `#summary`, `p.answer` in each content section, `<svg>` in `#what` for `full`, a rule card with a valid `data-status` and `p.rule-text` or `p.none` in `#rules`, and a `table.policy-matrix` or `p.none` in `#policies`. Every `.term` needs exactly one nonempty `.def` child, every `.def` must sit directly inside a `.term`, and an element with `id="glossary"` is a problem. It rejects unfilled placeholders such as `{{TITLE}}`; literal `{{` in quoted code is allowed unless it forms a placeholder. No `script`, `link`, `iframe`, `object`, `embed` or `base`. Use only `data:` or `#` in `src`, `href` and `xlink:href` on `img`, `image`, `source` and `use`. No `@import` or `url(` with `http:`, `https:` or `//` in `<style>`. Within SVG, no `style` attributes; `fill`, `stroke`, `stop-color` and `color` may only be `none`, `currentColor`, `url(#…)` or `var(--…)`.
 - **HTML verdict problems.** In `#rules`, each card needs a valid `data-verdict`, an element of class `evidence` and a nonempty `span.rule-id`. Violated cards need a valid `data-origin`. Only cards with a valid verdict and status count when checking the order by verdict, then status. In `#summary`, `.callout.bad` must appear if and only if a card is violated. In `#risks`, each violated card needs an `article.risk` with an element of both classes `chip` and `bad`. Each at-risk card needs an `article.risk` of any level. In both cases the risk's text must contain the rule ID as a whole word.
 - **PR problems.** The helper checks the PR section rules and rejects the same unfilled placeholder syntax as in HTML. It skips inline code and fenced code when checking for HTML.
   In `## What must stay true`, every line starting with `- ` outside code fences must start with `- **<Verdict> · <Status>:** `, followed by a non-whitespace character. Use the labels in [PR section](#pr-section). In `print_check`, the counts per verdict must match between the HTML cards and the PR bullets. If they differ, a `PR What must stay true …` problem names both counts.
@@ -279,13 +291,13 @@ The helper prints `problem: <description>` and `warning: <description>` lines. N
   ```
 
   The unquoted-assignment pattern is `^\s*[\w.-]*(<credential name>)[\w.-]*\s*[:=]\s*([^\s"'#]{8,})\s*$`, and the URL-password pattern is `[a-z][a-z0-9+.-]*://[^/\s:@]+:([^@\s/]{4,})@`. Ignore candidates starting with `$`, `<`, `{` or `%`, or containing `REDACTED`. Deduplicate by value, using the first source path. Each candidate found literally in an artifact produces `problem: secret from <source path> appears in <file>: <first 4 characters>…[REDACTED]`. A file containing `PRIVATE KEY-----` is also a problem. The helper never prints a full secret value.
-- **Warnings.** In `p`, `li`, `dd` or `td`, a sentence longer than 30 words yields `warning: long sentence in #<section>: "<first 8 words>…"`. It also warns about `p.answer` with more than two sentences, `p.lead` over 60 words or `p.rule-text` over 25 words. It measures text outside `code`, `pre`, `details`, `svg`, `style` and `#sources`, splitting sentences on `[.!?]` followed by whitespace, and words on whitespace. Warnings do not change the exit code.
+- **Warnings.** In `p`, `li`, `dd` or `td`, a sentence longer than 30 words yields `warning: long sentence in #<section>: "<first 8 words>…"`. It also warns about `p.answer` with more than two sentences, `p.lead` over 60 words, `p.rule-text` over 25 words or a `.def` over 20 words. It measures text outside `code`, `pre`, `details`, `svg`, `style`, `.def` and `#sources`, splitting sentences on `[.!?]` followed by whitespace, and words on whitespace. Warnings do not change the exit code.
 
 Use a fresh `check` result after edits. It can reject malformed artifacts and detect known credential patterns, but it does not validate factual claims, catch all secrets or establish visual readability.
 
 ### `text HTML`
 
-Prints the outline for the outside reader. It omits `style` and `svg` contents and replaces each `figure.diagram` with `[diagram] <figcaption text>`. Headings `h1`, `h2` and `h3` become `# `, `## ` and `### `; list items become `- `; table cells are separated by ` | `; definition pairs become `<dt>: <dd>`. A `<details>` summary begins `▸ ` and is followed by the contents. Whitespace is collapsed and paragraphs are separated by blank lines. Exit 0 on success; `error: …` and exit 2 on read error.
+Prints the outline for the outside reader. It omits `style` and `svg` contents and replaces each `figure.diagram` with `[diagram] <figcaption text>`. Headings `h1`, `h2` and `h3` become `# `, `## ` and `### `; list items become `- `; table cells are separated by ` | `; definition pairs become `<dt>: <dd>`; an inline term becomes `<term> [<definition>]`, so the reader sees each definition where a person would hover. A `<details>` summary begins `▸ ` and is followed by the contents. Whitespace is collapsed and paragraphs are separated by blank lines. Exit 0 on success; `error: …` and exit 2 on read error.
 
 ### `serve [--repo DIR] [--ttl SECONDS]`
 
@@ -320,7 +332,7 @@ Use `inputs.plans[0].title` for the title if available. Otherwise use the first 
 Reader verdict: clear | unclear (<n>)
 ```
 
-If there are no unclear passages, `## Unclear` has only `- none`, and the verdict is `clear`. Otherwise the verdict is `unclear (<n>)`, where `<n>` counts its bullets. The reader gives advisory feedback on comprehensibility; it has no independent way to check facts. Compare its `Retelling`, `Rules` and `Settings` with the scope, diff and reports. Also compare the reader's rule verdicts with the cards. A discrepancy means the passage needs rewriting. For each bullet in `Unclear`, rewrite the passage or explain the term in the glossary (`full`) or the sentence (`short`). Make one round of reader-driven edits, then run `check` again; do not send the edited file back for another reading.
+If there are no unclear passages, `## Unclear` has only `- none`, and the verdict is `clear`. Otherwise the verdict is `unclear (<n>)`, where `<n>` counts its bullets. The reader gives advisory feedback on comprehensibility; it has no independent way to check facts. Compare its `Retelling`, `Rules` and `Settings` with the scope, diff and reports. Also compare the reader's rule verdicts with the cards. A discrepancy means the passage needs rewriting. For each bullet in `Unclear`, rewrite the passage or mark the term with an inline definition. Make one round of reader-driven edits, then run `check` again; do not send the edited file back for another reading.
 
 If the outline cannot be read, the subagent tool is unavailable (for example, the command is itself running in a subagent), or the agent errors, use `Reader: not run (<reason>)`. If the agent replies with no `## Verdict` block, make one retry of the original request, adding exactly `Your reply had no ## Verdict section. Answer in the exact format.` If the retry still has no verdict, use `Reader: not run (no verdict)`.
 

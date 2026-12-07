@@ -374,7 +374,6 @@ class OverviewTests(unittest.TestCase):
             "rule status": ("rules", example.replace('data-status="changed" data-verdict="holds"',
                                                      'data-status="maybe" data-verdict="holds"', 1)),
             "diagram": ("what", re.sub(r"<svg\b.*?</svg>", "", example, count=1, flags=re.S)),
-            "glossary": ("glossary", re.sub(r'(<dl class="glossary">).*?(</dl>)', r"\1\2", example, count=1, flags=re.S)),
             "policies": ("policies", re.sub(r'<table class="policy-matrix">.*?</table>', "", example, count=1, flags=re.S)),
             "facts": ("summary", re.sub(r'<div class="fact">.*?</div>', "", example, count=1, flags=re.S)),
         }
@@ -580,9 +579,69 @@ class OverviewTests(unittest.TestCase):
                       r"\1First. Second. Third.</p>", example, count=1, flags=re.S)
         self.assertIn("warning: ", self.check(html))
 
+    def test_check_requires_exactly_one_definition_per_term(self) -> None:
+        definition = '<span class="def" role="tooltip">A temporary block on signing in.</span>'
+        for definitions in ("", definition * 2):
+            with self.subTest(definitions=definitions):
+                term = f'<span class="term" tabindex="0">a term with many words beyond five{definitions}</span>'
+                html = self.example().replace('id="why">', f'id="why"><p>{term}</p>', 1)
+                self.assertEqual(self.check(html, code=1).strip(),
+                                 'problem: #why: .term "a term with many words" needs one nonempty .def')
+
+    def test_check_rejects_an_empty_definition(self) -> None:
+        term = '<span class="term" tabindex="0">lock<span class="def" role="tooltip"> &nbsp; </span></span>'
+        html = self.example().replace('id="why">', f'id="why"><p>{term}</p>', 1)
+        self.assertEqual(self.check(html, code=1).strip(),
+                         'problem: #why: .term "lock" needs one nonempty .def')
+
+    def test_check_requires_a_definition_to_be_a_direct_child_of_a_term(self) -> None:
+        definition = '<span class="def" role="tooltip">A temporary block on signing in.</span>'
+        for markup in (definition, f'<span class="term" tabindex="0">lock{definition}<span>{definition}</span></span>'):
+            with self.subTest(markup=markup):
+                html = self.example().replace('id="summary">', f'id="summary"><p>{markup}</p>', 1)
+                self.assertEqual(self.check(html, code=1).strip(),
+                                 "problem: #summary: .def must sit directly inside a .term")
+
+    def test_check_rejects_a_leftover_glossary_id(self) -> None:
+        for tag in ("section", "div"):
+            with self.subTest(tag=tag):
+                html = self.example().replace('<footer id="sources">',
+                                              f'<{tag} id="glossary"></{tag}><footer id="sources">', 1)
+                self.assertEqual(self.check(html, code=1).strip(),
+                                 "problem: #glossary is replaced by inline .term definitions")
+
+    def test_long_definition_warns_without_failing_check(self) -> None:
+        definition = " ".join(["word"] * 21) + "."
+        term = f'<span class="term" tabindex="0">lock<span class="def" role="tooltip">{definition}</span></span>'
+        html = self.example().replace('id="why">', f'id="why"><details><p>{term}</p></details>', 1)
+        self.assertEqual(self.check(html).splitlines(),
+                         ["warning: .def in #why exceeds 20 words", "check: ok"])
+
+    def test_definitions_do_not_count_toward_answer_readability(self) -> None:
+        definition = (
+            "A temporary block on signing in that gives staff time to confirm who owns an account "
+            "after multiple failed attempts."
+        )
+        term = f'<span class="term" tabindex="0">lock<span class="def" role="tooltip">{definition}</span></span>'
+        answer = (
+            "The customer can see how many tries remain. After several tries the system gives the customer "
+            f"a warning before applying a {term} to the account."
+        )
+        html = re.sub(r'(id="why">.*?<p class="answer">).*?</p>',
+                      rf"\g<1>{answer}</p>", self.example(), count=1, flags=re.S)
+        self.assertEqual(self.check(html).strip(), "check: ok")
+
+    def test_text_formats_inline_definitions(self) -> None:
+        term = '<span class="term" tabindex="0"><em>lock</em><span class="def" role="tooltip">A temporary block on signing in.</span></span>'
+        html = self.example().replace('id="why">', f'id="why"><p>Staff can remove the {term}.</p>', 1)
+        self.html.write_text(html, encoding="utf-8")
+        self.assertIn("Staff can remove the lock [A temporary block on signing in.].",
+                      self.cli("text", self.html).splitlines())
+
     def test_template_and_example_pass_check(self) -> None:
         template = (SKILL / "template.html").read_text(encoding="utf-8")
         full = re.sub(r"\{\{[A-Z0-9_]+\}\}", "x", template)
+        self.assertNotIn("#glossary", full)
         template_pr = """## Summary
 x
 
@@ -609,10 +668,12 @@ x
     def test_text_gives_a_readable_outline(self) -> None:
         outline = self.cli("text", SKILL / "example.html")
         self.assertIn("# Lock an account after failed logins", outline)
+        self.assertNotIn("Terms used", outline)
         self.assertIn("## Which rules must always hold?", outline)
         self.assertIn("Violated Unchanged · code touched R1", outline)
         self.assertIn("Evidence: SEC-001", outline)
         self.assertRegex(outline, r"(?m)^LOGIN_MAX_ATTEMPTS = 5.* \| — \| holds \| —$")
+        self.assertIn("Unlocks the account in the admin panel [The page staff use to manage customer accounts.]", outline)
         self.assertRegex(outline, r"(?m)^\[diagram\]")
         self.assertNotIn("--panel", outline)
         self.assertNotIn("Count failures", outline)

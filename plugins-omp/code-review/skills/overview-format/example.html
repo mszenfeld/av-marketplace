@@ -94,6 +94,10 @@ article.rule[data-verdict="holds"] { border-left-color: var(--ok); }
 .callout { margin: 12px 0 0; padding: 12px 16px; border-radius: var(--r-card); background: var(--accent-well); box-shadow: inset 0 0 0 1px var(--accent-ring); }
 .callout.warn { background: var(--warn-well); box-shadow: inset 0 0 0 1px var(--warn); }
 .callout.bad { background: var(--bad-well); box-shadow: inset 0 0 0 1px var(--bad); }
+.term { position: relative; text-decoration: underline dotted var(--t3); text-decoration-thickness: 1px; text-underline-offset: 3px; cursor: help; }
+.term:focus-visible { outline: 2px solid var(--accent-ring); outline-offset: 1px; border-radius: 3px; }
+.term > .def { display: none; position: absolute; left: 0; top: calc(100% + 6px); z-index: 10; width: max-content; max-width: min(320px, 70vw); padding: 8px 10px; background: var(--raise); color: var(--t1); border: 1px solid var(--l3); border-radius: var(--r-ctl); font: 400 12px/16px var(--sans); letter-spacing: normal; text-transform: none; text-align: left; white-space: normal; }
+.term:is(:hover, :focus, :focus-within) > .def { display: block; }
 table { width: 100%; margin: 8px 0 12px; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { padding: 6px 16px 6px 0; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
 th { color: var(--t3); font-size: 12px; font-weight: 600; border-bottom: 1px solid var(--l2); }
@@ -102,7 +106,7 @@ td .chip { white-space: nowrap; }
 .cmp td.after { background: var(--ok-faint); padding-left: 6px; }
 .where { display: block; color: var(--t3); font: 12px/16px var(--sans); }
 .na, .none, .notes, .who, .action { color: var(--t2); }
-.rule-facts, .glossary { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 4px 12px; margin: 8px 0; }
+.rule-facts { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 4px 12px; margin: 8px 0; }
 dt { color: var(--t3); font: 12px/16px var(--sans); }
 dd { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
 details { margin-top: 8px; background: var(--well); border-radius: var(--r-ctl); padding: 12px; }
@@ -144,6 +148,10 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
   .with-toc { display: block; }
   #toc { display: none; }
   .card, .diagram { break-inside: avoid; }
+  .term { text-decoration: none; }
+  .term > .def { display: inline; position: static; padding: 0; border: 0; background: none; color: var(--t2); font: inherit; }
+  .term > .def::before { content: " ("; }
+  .term > .def::after { content: ")"; }
 }
 </style>
 </head>
@@ -152,14 +160,14 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
   <header id="summary">
     <div class="kicker"><span class="chip muted">SHOP-142</span><span>feature/login-lockout → main</span><time datetime="2026-12-04">2026-12-04</time></div>
     <h1>Lock an account after failed logins</h1>
-    <p class="lead">Today anyone can guess a password without limit. After this change an account locks for 15 minutes after 5 failed attempts, and an administrator can unlock it.</p>
+    <p class="lead">Today anyone can guess a password without limit. After this change, 5 failed attempts trigger a <span class="term" tabindex="0">lock<span class="def" role="tooltip">A temporary block on signing in.</span></span> for 15 minutes. An administrator can unlock the account sooner.</p>
     <div class="facts">
       <div class="fact"><span class="fact-label">Role</span><span class="fact-value">Fix</span><span class="fact-note">Closes SHOP-142</span></div>
-      <div class="fact"><span class="fact-label">Rules</span><span class="fact-value"><span class="dot bad" aria-hidden="true"></span> 1 violated</span><span class="fact-note">2 hold</span></div>
+      <div class="fact"><span class="fact-label"><span class="term" tabindex="0">Rules<span class="def" role="tooltip">Something the software must keep true.</span></span></span><span class="fact-value"><span class="dot bad" aria-hidden="true"></span> 1 violated</span><span class="fact-note">2 hold</span></div>
       <div class="fact"><span class="fact-label">Risk</span><span class="fact-value"><span class="dot bad" aria-hidden="true"></span> High</span><span class="fact-note">A password can reach the logs</span></div>
       <div class="fact"><span class="fact-label">Checked</span><span class="fact-value">Tests and QA pass</span><span class="fact-note">1 open finding</span></div>
     </div>
-    <p class="callout bad">R1 is violated: with debug logging, a failed login writes the typed password to the log (section 3).</p>
+    <p class="callout bad">R1 is violated: with <span class="term" tabindex="0">debug logging<span class="def" role="tooltip">A log level that records extra detail for troubleshooting.</span></span>, a failed login writes the typed password to the log (section 3).</p>
     <p class="callout warn">Before merging: 2 review fixes are not committed yet (section 9).</p>
   </header>
   <div class="layout with-toc">
@@ -176,7 +184,6 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
         <li><a href="#risks"><span class="num">7</span>What can go wrong?</a></li>
         <li><a href="#undo"><span class="num">8</span>How do we undo it?</a></li>
         <li><a href="#before-merge"><span class="num">9</span>What to do before merging?</a></li>
-        <li><a href="#glossary"><span class="num">10</span>Terms used</a></li>
       </ol>
     </nav>
     <div class="content">
@@ -185,7 +192,7 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
         <div class="section-kicker">1 · Why</div>
         <h2>Why this change?</h2>
         <p class="answer">Someone who knows a customer's email can keep guessing their password until they get in.</p>
-        <p>A short lock interrupts repeated guessing. Customers can try again when the lock ends.</p>
+        <p>A short <span class="term" tabindex="0">lock<span class="def" role="tooltip">A temporary block on signing in.</span></span> interrupts repeated guessing. Customers can try again when the lock ends.</p>
       </section>
       <!-- full only -->
       <section id="what">
@@ -235,21 +242,21 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
           <thead><tr><th>Situation</th><th>Before</th><th>After</th></tr></thead>
           <tbody>
             <tr><td>5 wrong passwords in a row</td><td>Can keep guessing</td><td class="after">Account locked for 15 min</td></tr>
-            <tr><td>Customer with a lock</td><td>—</td><td class="after">Sees when the lock ends</td></tr>
-            <tr><td>Administrator</td><td>No tool</td><td class="after">Unlocks the account in the admin panel</td></tr>
+            <tr><td>Customer with a <span class="term" tabindex="0">lock<span class="def" role="tooltip">A temporary block on signing in.</span></span></td><td>—</td><td class="after">Sees when the lock ends</td></tr>
+            <tr><td>Administrator</td><td>No tool</td><td class="after">Unlocks the account in the <span class="term" tabindex="0">admin panel<span class="def" role="tooltip">The page staff use to manage customer accounts.</span></span></td></tr>
           </tbody>
         </table>
       </section>
       <section id="rules">
         <div class="section-kicker">3 · Rules</div>
         <h2>Which rules must always hold?</h2>
-        <p class="answer">One rule is broken: a failed login logs the password at <code>DEBUG</code>. The lock and the administrator's unlock work as tested.</p>
+        <p class="answer">One <span class="term" tabindex="0">rule<span class="def" role="tooltip">Something the software must keep true.</span></span> is broken: a failed login logs the password at <code>DEBUG</code>. The <span class="term" tabindex="0">lock<span class="def" role="tooltip">A temporary block on signing in.</span></span> and the administrator's unlock work as tested.</p>
         <div class="verdicts"><span class="chip bad">1 violated</span><span class="chip ok">2 hold</span></div>
         <article class="rule card" data-status="kept" data-verdict="violated" data-origin="change">
           <div class="rule-head"><span class="chip bad">Violated</span><span class="chip muted">Unchanged · code touched</span><span class="rule-id">R1</span></div>
           <p class="rule-text">A password never reaches the logs.</p>
           <dl class="rule-facts">
-            <dt>Evidence</dt><dd class="evidence">SEC-001 (verified, open): with <code>LOG_LEVEL = DEBUG</code>, the new failed-login message in <code>shop/login.py:58</code> includes the typed password. <code>test_password_never_logged</code> passes but runs only at the default <code>INFO</code> level.</dd>
+            <dt>Evidence</dt><dd class="evidence">SEC-001 (verified, open): with <span class="term" tabindex="0">debug logging<span class="def" role="tooltip">A log level that records extra detail for troubleshooting.</span></span> (<code>LOG_LEVEL = DEBUG</code>), the new failed-login message in <code>shop/login.py:58</code> includes the typed password. <code>test_password_never_logged</code> passes but runs only at the default <code>INFO</code> level.</dd>
             <dt>Why it's here</dt><dd>The change adds a log message for failed logins.</dd>
             <dt>Guarded by</dt><dd><code>redact_password()</code> and <code>test_password_never_logged</code> (INFO only)</dd>
             <dt>Depends on</dt><dd><code>LOG_LEVEL</code></dd>
@@ -279,14 +286,14 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
       <section id="policies">
         <div class="section-kicker">4 · Settings</div>
         <h2>Which settings change these rules?</h2>
-        <p class="answer">Debug logging exposes the typed password. An operator can also turn the lock off or make it shorter.</p>
+        <p class="answer"><span class="term" tabindex="0">Debug logging<span class="def" role="tooltip">A log level that records extra detail for troubleshooting.</span></span> exposes the typed password. An operator can also turn the <span class="term" tabindex="0">lock<span class="def" role="tooltip">A temporary block on signing in.</span></span> off or make it shorter.</p>
         <table class="policy-matrix">
-          <thead><tr><th>Setting value</th><th>R1 No passwords</th><th>R2 Lock</th><th>R3 Unlock</th></tr></thead>
+          <thead><tr><th><span class="term" tabindex="0">Setting<span class="def" role="tooltip">A value an operator can change without rewriting the software.</span></span> value</th><th>R1 No passwords</th><th>R2 Lock</th><th>R3 Unlock</th></tr></thead>
           <tbody>
             <tr><td class="setting"><code>LOGIN_MAX_ATTEMPTS = 5</code> <span class="where">Login settings · default</span></td><td><span class="na">—</span></td><td><span class="chip ok">holds</span></td><td><span class="na">—</span></td></tr>
             <tr><td class="setting"><code>LOGIN_MAX_ATTEMPTS = 0</code> <span class="where">Login settings</span></td><td><span class="na">—</span></td><td><span class="chip bad">off</span></td><td><span class="na">—</span></td></tr>
             <tr><td class="setting"><code>LOCKOUT_MINUTES = 1</code> <span class="where">Login settings · default is 15</span></td><td><span class="na">—</span></td><td><span class="chip warn">weaker</span></td><td><span class="na">—</span></td></tr>
-            <tr><td class="setting">Role <code>admin</code> granted <span class="where">Admin panel · customers do not have this role</span></td><td><span class="na">—</span></td><td><span class="na">—</span></td><td><span class="chip ok">holds</span></td></tr>
+            <tr><td class="setting">Role <code>admin</code> granted <span class="where"><span class="term" tabindex="0">Admin panel<span class="def" role="tooltip">The page staff use to manage customer accounts.</span></span> · customers do not have this role</span></td><td><span class="na">—</span></td><td><span class="na">—</span></td><td><span class="chip ok">holds</span></td></tr>
             <tr><td class="setting"><code>LOG_LEVEL = INFO</code> <span class="where">Logging settings · default</span></td><td><span class="chip ok">holds</span></td><td><span class="na">—</span></td><td><span class="na">—</span></td></tr>
             <tr><td class="setting"><code>LOG_LEVEL = DEBUG</code> <span class="where">Logging settings</span></td><td><span class="chip bad">off</span></td><td><span class="na">—</span></td><td><span class="na">—</span></td></tr>
           </tbody>
@@ -303,7 +310,7 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
       <section id="changes">
         <div class="section-kicker">5 · Changes</div>
         <h2>What exactly was modified?</h2>
-        <p class="answer">The login form now tells a customer when to try again, and the admin panel has an unlock button.</p>
+        <p class="answer">The login form now tells a customer when to try again, and the <span class="term" tabindex="0">admin panel<span class="def" role="tooltip">The page staff use to manage customer accounts.</span></span> has an unlock button.</p>
         <article class="change card">
           <h3>Login checks</h3>
           <p>Customers used to see the same message for every wrong password. Now a locked customer sees when they can try again.</p>
@@ -319,7 +326,7 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
         </article>
         <article class="change card">
           <h3>Admin panel</h3>
-          <p>Administrators used to have no way to unlock an account. They can now remove the lock from the customer's account page.</p>
+          <p>Administrators used to have no way to unlock an account. They can now remove the <span class="term" tabindex="0">lock<span class="def" role="tooltip">A temporary block on signing in.</span></span> from the customer's account page.</p>
           <p class="who">Administrators can help a customer without waiting for the lock to expire.</p>
           <details><summary>Admin files and code</summary>
             <table class="files">
@@ -342,7 +349,7 @@ account.clear_lock()</code></pre>
       <section id="evidence">
         <div class="section-kicker">6 · Evidence</div>
         <h2>How do we know it works?</h2>
-        <p class="answer">Tests and QA confirmed the lock and the administrator's unlock. The password test passed at <code>INFO</code>, but review found a leak at <code>DEBUG</code>.</p>
+        <p class="answer">Tests and QA confirmed the <span class="term" tabindex="0">lock<span class="def" role="tooltip">A temporary block on signing in.</span></span> and the administrator's unlock. The password test passed at <code>INFO</code>, but review found a leak at <code>DEBUG</code>.</p>
         <table class="evidence">
           <thead><tr><th>Check</th><th>What it proves</th><th>Result</th></tr></thead>
           <tbody>
@@ -361,7 +368,7 @@ Review fixes: uncommitted (2 fixed, 1 open)</pre></details>
       <section id="risks">
         <div class="section-kicker">7 · Risks</div>
         <h2>What can go wrong?</h2>
-        <p class="answer">Debug logging exposes passwords and must be fixed before merge. The lock can be switched off, and two review fixes still need to be committed.</p>
+        <p class="answer"><span class="term" tabindex="0">Debug logging<span class="def" role="tooltip">A log level that records extra detail for troubleshooting.</span></span> exposes passwords and must be fixed before merge. The <span class="term" tabindex="0">lock<span class="def" role="tooltip">A temporary block on signing in.</span></span> can be switched off, and two review fixes still need to be committed.</p>
         <article class="risk card"><span class="chip bad">High</span><p>R1 is violated (SEC-001): at <code>DEBUG</code>, a failed login logs the typed password.</p><p class="action">Remove the password from the new log message in <code>shop/login.py:58</code> and run <code>test_password_never_logged</code> at <code>DEBUG</code> too.</p></article>
         <article class="risk card"><span class="chip warn">Medium</span><p><code>LOGIN_MAX_ATTEMPTS = 0</code> silently switches the lock off (R2).</p><p class="action">Confirm the value is 5 before release.</p></article>
         <article class="risk card"><span class="chip warn">Medium</span><p>2 review fixes are not committed. A merge now could leave them out.</p><p class="action">Commit both fixes and rerun the login and admin tests.</p></article>
@@ -370,10 +377,10 @@ Review fixes: uncommitted (2 fixed, 1 open)</pre></details>
       <section id="undo">
         <div class="section-kicker">8 · Undo</div>
         <h2>How do we undo it?</h2>
-        <p class="answer">Remove active locks before rolling back so customers do not have to wait to sign in again.</p>
+        <p class="answer">Remove active <span class="term" tabindex="0">locks<span class="def" role="tooltip">A temporary block on signing in.</span></span> before rolling back so customers do not have to wait to sign in again.</p>
         <ol class="steps">
           <li>Temporarily set <code>LOGIN_MAX_ATTEMPTS = 0</code> to stop new locks.</li>
-          <li>Clear active locks in the admin panel.</li>
+          <li>Clear active locks in the <span class="term" tabindex="0">admin panel<span class="def" role="tooltip">The page staff use to manage customer accounts.</span></span>.</li>
           <li>Revert the merge with <code>git revert -m 1 &lt;merge-sha&gt;</code> and redeploy.</li>
         </ol>
       </section>
@@ -381,25 +388,13 @@ Review fixes: uncommitted (2 fixed, 1 open)</pre></details>
       <section id="before-merge">
         <div class="section-kicker">9 · Before merge</div>
         <h2>What to do before merging?</h2>
-        <p class="answer">Fix SEC-001, commit the two review fixes, and check the settings in the deployment environment.</p>
+        <p class="answer">Fix SEC-001, commit the two review fixes, and check the <span class="term" tabindex="0">settings<span class="def" role="tooltip">A value an operator can change without rewriting the software.</span></span> in the deployment environment.</p>
         <ul class="checklist">
           <li>Fix SEC-001 so a failed login never logs the password, also at <code>DEBUG</code>.</li>
           <li>Commit the two review fixes.</li>
           <li>Run the login and admin tests once more.</li>
           <li>Confirm that <code>LOGIN_MAX_ATTEMPTS</code> is 5 and <code>LOCKOUT_MINUTES</code> is 15.</li>
         </ul>
-      </section>
-      <!-- full only -->
-      <section id="glossary">
-        <div class="section-kicker">10 · Glossary</div>
-        <h2>Terms used</h2>
-        <p class="answer">A lock pauses login attempts. It does not delete the account.</p>
-        <dl class="glossary">
-          <dt>Rule</dt><dd>Something the software must keep true.</dd>
-          <dt>Setting</dt><dd>A value an operator can change without rewriting the software.</dd>
-          <dt>Lock</dt><dd>A temporary block on signing in.</dd>
-          <dt>Admin panel</dt><dd>The page staff use to manage customer accounts.</dd>
-        </dl>
       </section>
     </div>
   </div>

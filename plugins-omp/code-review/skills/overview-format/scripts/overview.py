@@ -22,6 +22,7 @@ from datetime import date
 from functools import partial
 from html.parser import HTMLParser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from itertools import chain
 from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import unquote, urlsplit
@@ -32,7 +33,7 @@ IGNORE_TEXT = "# Created by /code-review:overview: change overviews stay local a
 SHORT_MAX_FILES = 3
 SHORT_MAX_LINES = 50
 FULL_IDS = ("summary", "toc", "why", "what", "rules", "policies", "changes", "evidence", "risks", "undo",
-            "before-merge", "glossary", "sources")
+            "before-merge", "sources")
 SHORT_IDS = ("summary", "rules", "policies", "changes", "evidence", "risks", "undo", "sources")
 STATUS_ORDER = ("removed", "weakened", "changed", "new", "kept")
 RULE_STATUSES = frozenset(STATUS_ORDER)
@@ -44,6 +45,7 @@ PR_RULE_BULLET = re.compile(r"- \*\*(Violated|At risk|Unverified|Holds) · (New|
 MAX_SENTENCE_WORDS = 30
 MAX_LEAD_WORDS = 60
 MAX_RULE_WORDS = 25
+MAX_DEF_WORDS = 20
 MAX_FILE_BYTES = 5 * 1024 * 1024
 AREAS = ("code", "tests", "docs", "config")
 TEST_DIRS = frozenset(("test", "tests", "__tests__", "spec", "specs", "e2e"))
@@ -596,9 +598,11 @@ class Element:
     def has(self, tag: str = "", css_class: str = "") -> bool:
         return next(self.elements(tag, css_class), None) is not None
 
-    def text(self, skip: frozenset[str] = frozenset()) -> str:
-        return "".join(child if isinstance(child, str) else child.text(skip)
-                       for child in self.children if isinstance(child, str) or child.tag not in skip)
+    def text(self, skip: frozenset[str] = frozenset(), *, skip_class: str = "") -> str:
+        return "".join(child if isinstance(child, str) else child.text(skip, skip_class=skip_class)
+                       for child in self.children
+                       if isinstance(child, str) or (child.tag not in skip
+                                                    and (not skip_class or not child.has_class(skip_class))))
 
 
 class OverviewHTML(HTMLParser):
@@ -814,10 +818,39 @@ def check_html(root: Element, html: str, mode: str) -> list[str]:
     policies = sections.get("policies")
     if policies is not None and not (policies.has("table", "policy-matrix") or policies.has("p", "none")):
         problems.append("#policies needs table.policy-matrix or p.none")
-    glossary = sections.get("glossary")
-    if mode == "full" and glossary is not None and not any(dl.has("dt") for dl in glossary.elements("dl", "glossary")):
-        problems.append("#glossary needs at least one dt in dl.glossary")
     return problems
+
+
+def check_terms(root: Element) -> tuple[list[str], list[str]]:
+    problems: list[str] = []
+    warnings: list[str] = []
+
+    def visit(element: Element, section: str, parent_is_term: bool) -> None:
+        identifier = element.attrs.get("id", "")
+        if identifier in FULL_IDS:
+            section = f"#{identifier}"
+        elif identifier == "glossary":
+            problems.append("#glossary is replaced by inline .term definitions")
+
+        is_term = element.has_class("term")
+        if is_term:
+            definitions = [child for child in element.children
+                           if isinstance(child, Element) and child.has_class("def")]
+            if len(definitions) != 1 or not definitions[0].text().strip():
+                label = " ".join(element.text(skip_class="def").split(maxsplit=5)[:5])
+                problems.append(f'{section}: .term "{label}" needs one nonempty .def')
+        if element.has_class("def"):
+            if not parent_is_term:
+                problems.append(f"{section}: .def must sit directly inside a .term")
+            if len(element.text().split()) > MAX_DEF_WORDS:
+                warnings.append(f".def in {section} exceeds {MAX_DEF_WORDS} words")
+
+        for child in element.children:
+            if isinstance(child, Element):
+                visit(child, section, is_term)
+
+    visit(root, "document", False)
+    return problems, warnings
 
 
 def hide_inline_code(line: str) -> str:
@@ -885,12 +918,12 @@ def check_pr(markdown: str) -> tuple[list[str], Counter[str]]:
 
 
 def readability_warnings(element: Element, section: str = "document") -> Iterator[str]:
-    if element.tag in PROSE_SKIP or element.attrs.get("id") == "sources":
+    if element.tag in PROSE_SKIP or element.has_class("def") or element.attrs.get("id") == "sources":
         return
     if element.attrs.get("id") in FULL_IDS:
         section = element.attrs["id"]
     if element.tag in ("p", "li", "dd", "td"):
-        text = normalize(element.text(PROSE_SKIP))
+        text = normalize(element.text(PROSE_SKIP, skip_class="def"))
         sentences = [sentence for sentence in re.split(r"(?<=[.!?])\s+", text) if sentence]
         for sentence in sentences:
             words = sentence.split()
@@ -974,7 +1007,8 @@ def print_check(repo: Path, args: argparse.Namespace) -> int:
     root = parse_html(html)
     candidates = secret_candidates(repo, base, paths)
     pr_problems, pr_counts = check_pr(markdown)
-    problems = check_html(root, html, args.mode) + pr_problems
+    term_problems, term_warnings = check_terms(root)
+    problems = check_html(root, html, args.mode) + term_problems + pr_problems
     html_counts = rule_verdicts(root)
     if html_counts != pr_counts:
         html_totals = {verdict: html_counts[verdict] for verdict in RULE_VERDICTS}
@@ -994,7 +1028,7 @@ def print_check(repo: Path, args: argparse.Namespace) -> int:
 
     for problem in problems:
         emit(f"problem: {problem}")
-    for warning in readability_warnings(root):
+    for warning in chain(readability_warnings(root), term_warnings):
         emit(f"warning: {warning}")
     if not problems:
         print("check: ok")
@@ -1013,29 +1047,44 @@ def print_check(repo: Path, args: argparse.Namespace) -> int:
     return 1
 
 
+def outline_text(element: Element) -> str:
+    parts = []
+    is_term = element.has_class("term")
+    for child in element.children:
+        if isinstance(child, str):
+            parts.append(child)
+        elif child.tag not in OUTLINE_SKIP:
+            if is_term and child.has_class("def"):
+                parts.append(f" [{normalize(child.text(OUTLINE_SKIP))}]")
+            else:
+                parts.append(outline_text(child))
+
+    return "".join(parts)
+
+
 def outline_lines(element: Element) -> Iterator[str]:
     tag = element.tag
     if tag in OUTLINE_SKIP:
         return
     if tag == "figure" and element.has_class("diagram"):
         caption = next(element.elements("figcaption"), None)
-        yield "[diagram]" + (" " + normalize(caption.text(OUTLINE_SKIP)) if caption is not None else "")
+        yield "[diagram]" + (" " + normalize(outline_text(caption)) if caption is not None else "")
         return
     if tag == "tr":
-        yield " | ".join(normalize(cell.text(OUTLINE_SKIP)) for cell in element.children
+        yield " | ".join(normalize(outline_text(cell)) for cell in element.children
                          if isinstance(cell, Element) and cell.tag in ("th", "td"))
         return
     if tag == "dl":
         term = ""
         for child in element.children:
             if isinstance(child, Element) and child.tag == "dt":
-                term = normalize(child.text(OUTLINE_SKIP))
+                term = normalize(outline_text(child))
             elif isinstance(child, Element) and child.tag == "dd":
-                yield f"{term}: {normalize(child.text(OUTLINE_SKIP))}"
+                yield f"{term}: {normalize(outline_text(child))}"
         return
     prefixes = {"h1": "# ", "h2": "## ", "h3": "### ", "li": "- ", "summary": "▸ "}
     if tag in prefixes or tag in ("p", "pre", "figcaption"):
-        text = normalize(element.text(OUTLINE_SKIP))
+        text = normalize(outline_text(element))
         if text:
             yield prefixes.get(tag, "") + text
         return
@@ -1045,7 +1094,7 @@ def outline_lines(element: Element) -> Iterator[str]:
         if isinstance(child, str):
             inline.append(child)
         elif child.tag in ("a", "b", "code", "em", "small", "span", "strong"):
-            inline.append(child.text(OUTLINE_SKIP))
+            inline.append(outline_text(child))
         else:
             text = normalize(" ".join(inline))
             if text:
