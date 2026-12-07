@@ -7,7 +7,7 @@ import { join } from "node:path";
 import * as zod from "@oh-my-pi/omptype/zod";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import approvedPlanPrompt from "@oh-my-pi/pi-coding-agent/prompts/system/plan-mode-approved" with { type: "text" };
-import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { PLAN_MODE_CONTEXT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import deliveryExtension from "../../delivery/extensions/delivery";
 import planReviewExtension, { MAX_ROUNDS, PLAN_CHECK_CHANNEL } from "../extensions/plan-review";
@@ -588,7 +588,7 @@ test.each([
 test("in a plan-mode session without a mode_change entry (--plan-yolo), the review procedure joins OMP's plan-mode instructions", async () => {
 	const sessionManager = ctx.sessionManager as unknown as { getBranch: () => unknown[] };
 	sessionManager.getBranch = () => [];
-	const planMode = { role: "custom", customType: "plan-mode-context", content: "Plan mode active.", display: false, timestamp: 1 };
+	const planMode = { role: "custom", customType: PLAN_MODE_CONTEXT_MESSAGE_TYPE, content: "Plan mode active.", display: false, timestamp: 1 };
 	const user = { role: "user", content: "Plan the change.", timestamp: 2 };
 	const result = (await contextHook([planMode, user])) as { messages: { content: unknown }[] };
 	expect(result.messages[0].content).toStartWith("Plan mode active.\n\n# Plan review\n");
@@ -597,6 +597,23 @@ test("in a plan-mode session without a mode_change entry (--plan-yolo), the revi
 	expect(parts.messages[0].content).toEqual([{ type: "text", text: "Plan mode active." }, { type: "text", text: expect.stringMatching(/^# Plan review\n/) }]);
 	expect(await contextHook([user])).toBeUndefined();
 	expect(await startAgent("Plan the change.")).toBeUndefined();
+});
+
+test("plan-mode instructions a plan approval follows get no review procedure; a later planning cycle's get it", async () => {
+	// OMP before 19.2.0 keeps plan-mode instructions in the context after approval.
+	const planMode = { role: "custom", customType: PLAN_MODE_CONTEXT_MESSAGE_TYPE, content: "Plan mode active.", display: false, timestamp: 1 };
+	const user = { role: "user", content: "Plan the change.", timestamp: 2 };
+	const prompt = approvedPlanPrompt.replaceAll("{{planFilePath}}", "local://feature-plan.md").replace("{{planContent}}", "# Feature plan");
+	const approval = { role: "user", content: [{ type: "text", text: prompt }], timestamp: 3 };
+	expect(await contextHook([planMode, user, approval])).toBeUndefined();
+	// OMP's interactive approval sends the same prompt as a synthetic developer message.
+	expect(await contextHook([planMode, user, { ...approval, role: "developer", synthetic: true }])).toBeUndefined();
+	const replan = { ...planMode, timestamp: 4 };
+	const next = { role: "user", content: "Plan the next request.", timestamp: 5 };
+	const result = (await contextHook([planMode, user, { ...approval, content: prompt }, replan, next])) as { messages: { content: unknown }[] };
+	expect(result.messages.slice(0, 3)).toEqual([planMode, user, { ...approval, content: prompt }]);
+	expect(result.messages[3].content).toStartWith("Plan mode active.\n\n# Plan review\n");
+	expect(result.messages[4]).toEqual(next);
 });
 
 test("a title that names no plan file is checked against the plan `propose` falls back to", async () => {

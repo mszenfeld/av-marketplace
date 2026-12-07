@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import approvedPlanPrompt from "@oh-my-pi/pi-coding-agent/prompts/system/plan-mode-approved" with { type: "text" };
+import { PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import deliveryExtension from "../extensions/delivery";
 
@@ -172,7 +173,7 @@ test("a bash command that runs propose in a form the check cannot read is blocke
 });
 
 test("in a git repository the task format joins OMP's plan-mode instructions, also without a mode_change entry", async () => {
-	const planMode = { role: "custom", customType: "plan-mode-context", content: "Plan mode active.", display: false, timestamp: 1 };
+	const planMode = { role: "custom", customType: PLAN_MODE_CONTEXT_MESSAGE_TYPE, content: "Plan mode active.", display: false, timestamp: 1 };
 	const user = { role: "user", content: "Plan the change.", timestamp: 2 };
 	const result = (await callHook("context", { messages: [planMode, user] })) as { messages: { content: unknown }[] };
 	expect(result.messages[0].content).toStartWith("Plan mode active.\n\n# Delivery plans\n");
@@ -180,6 +181,30 @@ test("in a git repository the task format joins OMP's plan-mode instructions, al
 	expect(await callHook("context", { messages: [user] })).toBeUndefined();
 	rmSync(join(root, ".git"), { recursive: true });
 	expect(await callHook("context", { messages: [planMode, user] })).toBeUndefined();
+});
+
+test("plan-mode instructions a plan approval follows get no task format and no git call; a later planning cycle's get it", async () => {
+	const commands: string[][] = [];
+	const realExec = execute;
+	execute = async (command, args, options) => {
+		commands.push([command, ...args]);
+		return realExec(command, args, options);
+	};
+	// OMP before 19.2.0 keeps plan-mode instructions in the context after approval.
+	const planMode = { role: "custom", customType: PLAN_MODE_CONTEXT_MESSAGE_TYPE, content: "Plan mode active.", display: false, timestamp: 1 };
+	const user = { role: "user", content: "Plan the change.", timestamp: 2 };
+	const prompt = approvedPlanPrompt.replaceAll("{{planFilePath}}", "local://feature-plan.md").replace("{{planContent}}", validPlan);
+	const approval = { role: "user", content: [{ type: "text", text: prompt }], timestamp: 3 };
+	expect(await callHook("context", { messages: [planMode, user, approval] })).toBeUndefined();
+	// OMP's interactive approval sends the same prompt as a synthetic developer message.
+	expect(await callHook("context", { messages: [planMode, user, { ...approval, role: "developer", synthetic: true }] })).toBeUndefined();
+	expect(commands).toEqual([]);
+	const replan = { ...planMode, timestamp: 4 };
+	const next = { role: "user", content: "Plan the next request.", timestamp: 5 };
+	const result = (await callHook("context", { messages: [planMode, user, { ...approval, content: prompt }, replan, next] })) as { messages: { content: unknown }[] };
+	expect(result.messages.slice(0, 3)).toEqual([planMode, user, { ...approval, content: prompt }]);
+	expect(result.messages[3].content).toStartWith("Plan mode active.\n\n# Delivery plans\n");
+	expect(result.messages[4]).toEqual(next);
 });
 
 test("propose warns when the plan file is missing or the router fails, but allows the proposal", async () => {

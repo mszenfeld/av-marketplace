@@ -23,8 +23,9 @@ const APPROVED_PLAN_PREFIX = "Plan approved.";
 const PLAN_TAG_START = '<plan path="';
 const PLAN_TAG_END = '">';
 // customType of the message that carries OMP's plan-mode instructions. OMP adds it to the model's context on every
-// plan-mode turn, also in a `--plan-yolo` session, which records no `mode_change` entry. Inlined because the compiled
-// omp binary serves extensions only the code modules of @oh-my-pi/*.
+// plan-mode turn, also in a `--plan-yolo` session, which records no `mode_change` entry. Inlined because OMP 19.0.x
+// exports no constant for it; tests/delivery.test.ts builds its messages from OMP's PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+// so a rename fails those tests.
 const PLAN_MODE_CONTEXT = "plan-mode-context";
 
 const PLAN_FORMAT = `# Delivery plans
@@ -150,11 +151,23 @@ function shellCommands(command: string): (string | null)[][] {
 
 type ContextMessage = ContextEvent["messages"][number];
 
-/** `messages` with `text` appended to each of OMP's plan-mode instruction messages; undefined when they hold none. */
+/** True for OMP's plan approval prompt: the user prompt of a run after approval, or the synthetic developer message of an interactive approval. */
+function isPlanApproval(message: ContextMessage): boolean {
+	if (message.role !== "user" && message.role !== "developer") return false;
+	const { content } = message;
+	const text = typeof content === "string" ? content : content.find(part => part.type === "text")?.text;
+	return text?.startsWith(APPROVED_PLAN_PREFIX) ?? false;
+}
+
+/**
+ * `messages` with `text` appended to each of OMP's plan-mode instruction messages that no plan approval follows;
+ * undefined when they hold none. OMP before 19.2.0 keeps the instructions of an approved plan in the context.
+ */
 function withPlanModeText(messages: ContextMessage[], text: string): ContextMessage[] | undefined {
+	const approval = messages.findLastIndex(isPlanApproval);
 	let found = false;
-	const result = messages.map(message => {
-		if (message.role !== "custom" || message.customType !== PLAN_MODE_CONTEXT) return message;
+	const result = messages.map((message, index) => {
+		if (index < approval || message.role !== "custom" || message.customType !== PLAN_MODE_CONTEXT) return message;
 		found = true;
 		const { content } = message;
 		return { ...message, content: typeof content === "string" ? `${content}\n\n${text}` : [...content, { type: "text" as const, text }] };
