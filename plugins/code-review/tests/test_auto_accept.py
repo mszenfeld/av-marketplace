@@ -23,6 +23,7 @@ BASE = "version = 1\n[code-review]\n"
 KEY = "code-review.auto_accept_min_confidence"
 GATE_KEY = "code-review.auto_accept_gate"
 AFTER_KEY = "code-review.after_review"
+OVERVIEW_KEY = "code-review.overview_after_review"
 
 
 class AutoAcceptTests(unittest.TestCase):
@@ -76,21 +77,21 @@ class AutoAcceptTests(unittest.TestCase):
     def test_missing_file_uses_disabled_policy(self) -> None:
         report = self.report(self.cli("config"))
         self.assertEqual(report["state"], "missing-file")
-        self.assertEqual(report["policy"], {"auto_accept_min_confidence": None, "auto_accept_gate": "analyst", "after_review": "ask"})
+        self.assertEqual(report["policy"], {"auto_accept_min_confidence": None, "auto_accept_gate": "analyst", "after_review": "ask", "overview_after_review": True})
         self.assertEqual(report["trust"], "not-required")
 
     def test_missing_table_uses_disabled_policy(self) -> None:
         self.put("version = 1\n")
         report = self.report(self.cli("config"))
         self.assertEqual(report["state"], "missing-table")
-        self.assertEqual(report["policy"], {"auto_accept_min_confidence": None, "auto_accept_gate": "analyst", "after_review": "ask"})
+        self.assertEqual(report["policy"], {"auto_accept_min_confidence": None, "auto_accept_gate": "analyst", "after_review": "ask", "overview_after_review": True})
         self.assertEqual(report["trust"], "not-required")
 
     def test_empty_table_does_not_need_trust(self) -> None:
         self.put(BASE)
         report = self.report(self.cli("config"))
         self.assertEqual(report["state"], "ok")
-        self.assertEqual(report["policy"], {"auto_accept_min_confidence": None, "auto_accept_gate": "analyst", "after_review": "ask"})
+        self.assertEqual(report["policy"], {"auto_accept_min_confidence": None, "auto_accept_gate": "analyst", "after_review": "ask", "overview_after_review": True})
         self.assertEqual(report["trust_subset"], {})
         self.assertEqual(report["trust"], "not-required")
 
@@ -98,7 +99,7 @@ class AutoAcceptTests(unittest.TestCase):
         self.put(BASE + "auto_accept_min_confidence = 90\n")
         report = self.report(self.cli("config"))
         self.assertEqual(report["state"], "ok")
-        self.assertEqual(report["policy"], {"auto_accept_min_confidence": 90, "auto_accept_gate": "analyst", "after_review": "ask"})
+        self.assertEqual(report["policy"], {"auto_accept_min_confidence": 90, "auto_accept_gate": "analyst", "after_review": "ask", "overview_after_review": True})
         self.assertEqual(report["trust"], "new")
         self.assertEqual(report["trust_subset"], {KEY: 90})
         approved_hash = cast(str, report["trust_hash"])
@@ -144,7 +145,7 @@ class AutoAcceptTests(unittest.TestCase):
                 self.put(BASE + f"auto_accept_min_confidence = {value}\n")
                 report = self.report(self.cli("config"))
                 self.assertEqual(report["state"], "ok")
-                self.assertEqual(report["policy"], {"auto_accept_min_confidence": value, "auto_accept_gate": "analyst", "after_review": "ask"})
+                self.assertEqual(report["policy"], {"auto_accept_min_confidence": value, "auto_accept_gate": "analyst", "after_review": "ask", "overview_after_review": True})
                 self.assertEqual(report["trust_subset"], {KEY: value})
 
     def test_unknown_plugin_key_is_invalid(self) -> None:
@@ -185,7 +186,7 @@ class AutoAcceptTests(unittest.TestCase):
         self.put("[code-review]\nauto_accept_min_confidence = 95\n", ".av/local.toml")
         report = self.report(self.cli("config"))
         self.assertEqual(report["state"], "ok")
-        self.assertEqual(report["policy"], {"auto_accept_min_confidence": 95, "auto_accept_gate": "analyst", "after_review": "ask"})
+        self.assertEqual(report["policy"], {"auto_accept_min_confidence": 95, "auto_accept_gate": "analyst", "after_review": "ask", "overview_after_review": True})
         self.assertEqual(cast(dict[str, str], report["provenance"])[KEY], ".av/local.toml")
 
     def test_local_override_cannot_supply_shared_plugin_presence(self) -> None:
@@ -197,7 +198,7 @@ class AutoAcceptTests(unittest.TestCase):
                 )
                 report = self.report(self.cli("config"))
                 self.assertEqual(report["state"], "missing-file")
-                self.assertEqual(report["policy"], {"auto_accept_min_confidence": None, "auto_accept_gate": "analyst", "after_review": "ask"})
+                self.assertEqual(report["policy"], {"auto_accept_min_confidence": None, "auto_accept_gate": "analyst", "after_review": "ask", "overview_after_review": True})
                 self.assertEqual(report["trust_subset"], {})
                 self.assertEqual(report["trust"], "not-required")
 
@@ -205,14 +206,14 @@ class AutoAcceptTests(unittest.TestCase):
         self.put("version = 1\n")
         report = self.report(self.cli("config"))
         self.assertEqual(report["state"], "missing-table")
-        self.assertEqual(report["policy"], {"auto_accept_min_confidence": None, "auto_accept_gate": "analyst", "after_review": "ask"})
+        self.assertEqual(report["policy"], {"auto_accept_min_confidence": None, "auto_accept_gate": "analyst", "after_review": "ask", "overview_after_review": True})
         self.assertEqual(report["trust_subset"], {})
         self.assertEqual(report["trust"], "not-required")
 
         self.put('version = 1\n[env.values]\nGREETING = "env:AV_GREETING"\n')
         report = self.report(self.cli("config"))
         self.assertEqual(report["state"], "missing-table")
-        self.assertEqual(report["policy"], {"auto_accept_min_confidence": None, "auto_accept_gate": "analyst", "after_review": "ask"})
+        self.assertEqual(report["policy"], {"auto_accept_min_confidence": None, "auto_accept_gate": "analyst", "after_review": "ask", "overview_after_review": True})
         self.assertEqual(report["trust_subset"], {"env.values.GREETING": "env:AV_GREETING"})
         self.assertEqual(report["trust"], "new")
 
@@ -224,6 +225,7 @@ class AutoAcceptTests(unittest.TestCase):
         self.assertEqual(report["policy"], {
             "auto_accept_min_confidence": 90, "auto_accept_gate": "analyst",
             "after_review": "ask",
+            "overview_after_review": True,
         })
         self.assertEqual(report["trust"], "not-required")
         self.assertEqual(report["trust_subset"], {})
@@ -236,6 +238,7 @@ class AutoAcceptTests(unittest.TestCase):
         self.assertEqual(report["policy"], {
             "auto_accept_min_confidence": 90, "auto_accept_gate": "decision-model",
             "after_review": "ask",
+            "overview_after_review": True,
         })
         self.assertEqual(report["trust"], "not-required")
         self.assertEqual(report["trust_subset"], {})
@@ -255,6 +258,7 @@ class AutoAcceptTests(unittest.TestCase):
                 self.assertEqual(report["policy"], {
                     "auto_accept_min_confidence": 90, "auto_accept_gate": gate,
                     "after_review": "ask",
+                    "overview_after_review": True,
                 })
                 self.assertEqual(report["trust_subset"], subset)
                 self.assertEqual(report["trust"], trust)
@@ -268,6 +272,7 @@ class AutoAcceptTests(unittest.TestCase):
         self.assertEqual(report["policy"], {
             "auto_accept_min_confidence": None, "auto_accept_gate": "analyst",
             "after_review": "ask",
+            "overview_after_review": True,
         })
         self.assertEqual(report["trust"], "not-required")
         self.assertEqual(report["trust_subset"], {})
@@ -277,6 +282,7 @@ class AutoAcceptTests(unittest.TestCase):
         self.assertEqual(report["policy"], {
             "auto_accept_min_confidence": 95, "auto_accept_gate": "analyst",
             "after_review": "ask",
+            "overview_after_review": True,
         })
         self.assertEqual(report["trust_subset"], {KEY: 95})
         self.assertEqual(report["trust"], "new")
@@ -293,6 +299,7 @@ class AutoAcceptTests(unittest.TestCase):
         self.assertEqual(report["policy"], {
             "auto_accept_min_confidence": 95, "auto_accept_gate": "decision-model",
             "after_review": "ask",
+            "overview_after_review": True,
         })
         self.assertEqual(report["trust_subset"], {KEY: 95, GATE_KEY: "decision-model"})
         self.assertEqual(report["trust"], "new")
@@ -313,6 +320,7 @@ class AutoAcceptTests(unittest.TestCase):
                 self.assertEqual(report["policy"], {
                     "auto_accept_min_confidence": None, "auto_accept_gate": "analyst",
                     "after_review": "ask",
+                    "overview_after_review": True,
                 })
                 self.assertEqual(report["trust_subset"], {})
                 self.assertEqual(report["trust"], "not-required")
@@ -354,6 +362,27 @@ class AutoAcceptTests(unittest.TestCase):
                 )
                 self.assertNotIn("policy", report)
                 self.assertEqual(report["trust_subset"], {})
+
+    def test_overview_after_review_is_a_boolean_from_either_file_and_never_pinned(self) -> None:
+        for repository, user in ((BASE + "overview_after_review = false\n", None),
+                                 ("version = 1\n", BASE + "overview_after_review = false\n")):
+            with self.subTest(user_file=user is not None):
+                self.put(repository)
+                if user is not None:
+                    self.put_user(user)
+                report = self.report(self.cli("config"))
+                self.assertEqual(report["state"], "ok")
+                self.assertIs(cast(dict[str, object], report["policy"])["overview_after_review"], False)
+                self.assertEqual(report["trust_subset"], {})
+        for value in ('"false"', "0"):
+            with self.subTest(value=value):
+                self.put(BASE + f"overview_after_review = {value}\n")
+                report = self.report(self.cli("config"), 2)
+                self.assertIn(
+                    {"file": ".av/config.toml", "key": OVERVIEW_KEY, "error": "expected true or false"},
+                    cast(list[dict[str, str]], report["errors"]),
+                )
+                self.assertNotIn("policy", report)
 
     def test_repository_fix_all_is_pinned_but_other_actions_are_not(self) -> None:
         self.put(BASE + 'after_review = "fix-all"\n')
@@ -458,6 +487,7 @@ class AutoAcceptTests(unittest.TestCase):
         self.assertEqual(reloaded.report()["policy"], {
             "auto_accept_min_confidence": 90, "auto_accept_gate": "decision-model",
             "after_review": "ask",
+            "overview_after_review": True,
         })
         self.put_user(BASE + "foo = 1\n")
         with self.assertRaisesRegex(InvalidConfig, "invalid config cannot be trusted"):
@@ -496,7 +526,7 @@ class AutoAcceptTests(unittest.TestCase):
         nested = self.repo / "nested"
         nested.mkdir()
         report = self.report(self.raw_cli("config", cwd=nested))
-        self.assertEqual(report["policy"], {"auto_accept_min_confidence": 90, "auto_accept_gate": "analyst", "after_review": "ask"})
+        self.assertEqual(report["policy"], {"auto_accept_min_confidence": 90, "auto_accept_gate": "analyst", "after_review": "ask", "overview_after_review": True})
 
     def test_repository_outside_git_needs_explicit_root(self) -> None:
         self.assertEqual(

@@ -2,7 +2,7 @@
 
 Security, architecture, and code quality analysis for your codebase.
 
-**Version:** 2.8.0
+**Version:** 2.9.0
 
 ## Commands
 
@@ -23,7 +23,7 @@ Run a comprehensive code review covering security, performance, architecture, an
 
 The review launches parallel analysis agents (security + code quality, and optionally documentation) and combines their findings into a unified report. Each issue gets a unique category-based ID (e.g., `SEC-001`, `PERF-002`, `ARCH-001`, `MAINT-003`, `DOC-001`) and includes severity level, file location, explanation, and remediation with code examples.
 
-**After the review.** The report of a non-empty scope is always saved to `docs/reviews/` (see [Save Review to File](#save-review-to-file)), then `after_review` picks what follows: by default, a question offering to fix everything with `/fix-all`, choose from `/fix-report`'s checklist, or stop (see [Configuration](#configuration)).
+**After the review.** The report of a non-empty scope is always saved to `docs/reviews/` (see [Save Review to File](#save-review-to-file)), then `after_review` picks what follows: by default, a question offering to fix everything with `/fix-all`, choose from `/fix-report`'s checklist, or stop (see [Configuration](#configuration)). Once that is done, the review writes a [change overview](#overview) of the same scope, with its report as evidence and any review fixes marked uncommitted, unless `overview_after_review = false`. A review of the whole repository gets none, and Delivery writes its own after the post-review action.
 
 **Scope.** `/review` reviews changes. A git range ending in `HEAD` in the description (`<rev>..HEAD` or `<rev>...HEAD`, as Delivery passes) sets the base; otherwise the base is the merge-base of `HEAD` and the default branch. Git resolves the literal `refs/remotes/origin/HEAD`, falling back to the fixed names `main` then `master` when that ref is unavailable; the symbolic ref's target name is never pasted into shell source. The changes are `git diff <base>` — commits since the base plus uncommitted edits — and untracked files, minus review artifacts under `docs/plans/`, `docs/reviews/`, `docs/testing/` and `docs/superpowers/` (the secret scan still covers those). Every auditor, the cross-verifier and the challenger receive the base and the changed files; findings outside the changed files survive only when they name the changed line that causes them, and the rest are listed under "Out of scope (scope check)". The review covers the whole repository only with no base or when the description says `whole repository`. A base with no changes is an empty scope: nothing is reviewed, no report is written, and the review prints `Review not saved: nothing to review`. The report starts with a `Review scope:` line, then a `Findings:` count line.
 
@@ -205,6 +205,62 @@ Each issue includes a `**Source:**` field linking back to the original PR commen
 On feedback-origin issues the `**OWASP:**` and `**CWE:**` fields are optional — they are included only when the agent can confidently infer them from the reviewer's comment, and omitted otherwise.
 
 **Reject classification** — comments marked as "Reject" are handled as before: reasoning shown in the report, optional draft responses published to GitHub via Phase 6.
+
+### `/overview`
+
+```text
+/overview
+/overview <base>..HEAD
+```
+
+In OMP, use `/code-review:overview`, with the same optional range.
+
+The overview is for a reviewer who knows only the task title and a short description of the feature. It answers three questions:
+
+1. What changes for the people who use or maintain the project?
+2. Which rules must always hold, and how does the change affect them?
+3. Which settings weaken, disable or otherwise change those rules?
+
+A **rule** (invariant) must hold regardless of inputs or settings. For example, passwords must never appear in logs. A **setting** (policy) is something a person can change without editing code, such as a configuration key, environment variable, feature flag, command-line flag, role, permission or default. Named constants that set a limit, duration or threshold also count. For example, `lockout_minutes` could control how long an account stays locked.
+
+Each rule has a status and a verdict. The status says what the change did to the rule. The verdict says whether the code still satisfies it. A rule is marked `Violated` only when a failing check, a verified open finding, or a concrete counterexample shows it fails. If the same behavior already broke the rule before the change, the overview marks it as pre-existing.
+
+Violations appear in a callout on the first screen and come first among the rule cards. Each violation gets a High risk, so the Risk tile also shows High. The PR bullets put violated rules first and include their evidence.
+
+**Output.** The command writes a self-contained HTML overview and a Markdown section to paste into the PR description. They go in `docs/reviews/overviews/` as `<YYYY-MM-DD>-<branch-slug>-overview.html` and `<YYYY-MM-DD>-<branch-slug>-pr.md`. If either name is taken, the same suffix (`-2`, `-3`, …) is added to the stem of both names. The helper creates a `.gitignore` with `*` if none exists, so it ignores itself as well as both artifacts. It leaves an existing `.gitignore` alone and writes neither artifact unless Git ignores both paths. Nothing is committed. `/fix-all`, `/fix-report`, `/fix` and `/analyze-feedback` still select code review reports directly from `docs/reviews/`. Besides running on its own, the command runs at the end of every `/review` of a branch (see [`/review`](#review)) and in Delivery's step 8.
+
+**Scope.** Like `/review`'s change scope, an explicit `<rev>..HEAD` or `<rev>...HEAD` sets the base. Without a usable range, the command uses the merge base with the default branch. The overview includes commits since the base, uncommitted edits and untracked files, but leaves out artifacts under `docs/plans/`, `docs/reviews/`, `docs/testing/` and `docs/superpowers/`.
+
+**Inputs.** Supply `Plan: <path>`, `Review report: <path>` or `QA report: <path>` on separate lines. The command ignores a value that is neither `none` nor a path matching `^[A-Za-z0-9._/-]+$`, such as one containing a space or a non-ASCII character, as though its line were absent, and prints `<label> <value> ignored: not a path matching ^[A-Za-z0-9._/-]+$` for it. Without those lines, plans come from `Delivery-Plan:` commit trailers and changed Markdown files directly under `docs/plans/`, excluding deletions. The QA report comes from the latest `Delivery-QA:` trailer or the newest changed report under `docs/testing/reports/`. For the review report, the command selects the newest saved review in `docs/reviews/` matching either `/review`'s branch slug (which keeps characters such as `_` and `.`) or the overview's output slug. Use `none` for a report to disable its discovery.
+
+**Modes.** The command uses `short` when at most 3 files are in scope and there are at most 50 added and deleted lines combined. Otherwise it uses `full`.
+
+| Mode | HTML sections, in order |
+|---|---|
+| `short` | `summary`, `rules`, `policies`, `changes`, `evidence`, `risks`, `undo`, `sources` |
+| `full` | `summary`, `toc`, `why`, `what`, `rules`, `policies`, `changes`, `evidence`, `risks`, `undo`, `before-merge`, `sources` |
+
+**Appearance and language.** The HTML uses Tern design tokens for both light and dark themes. In `full`, the figure follows what changes for people. A change on a screen gets a mockup, or a screenshot when the evidence already has one. A change in the steps people or data go through gets a before-and-after flow, and a change nobody notices gets a map of the changed parts. A change that only alters values gets no figure, because the comparison table shows it. There is no glossary section. Each technical term is underlined where it first appears in a section, and hovering over it or focusing it with the keyboard shows a one-sentence definition. This works without JavaScript, and in print the definition follows the term in parentheses. The prose follows the language of the conversation, or the plan's language when the description has a `Plan:` line, as the description Delivery passes always does. The PR section is always in English and has exactly five level-two headings in this order: `Summary`, `What must stay true`, `Risk`, `Verification`, `How to revert`.
+
+**Checks.** Before writing either file, the command masks every secret value to its first four characters followed by `…[REDACTED]`. The helper's `check` validates both formats, catches known secret values copied from the change, and warns about readability issues such as long sentences. Warnings alone do not reject the overview. The `overview-reader` agent sees only the title, feature description and extracted overview text. It retells the change and flags unclear passages; the command checks that retelling against its evidence and revises the text if needed.
+
+**Rendering and cost.** One model session writes both files and normally dispatches one outside reader. The render check takes screenshots of the page in light and dark and of each figure. In Claude Code it uses a temporary local HTTP server because Playwright MCP blocks `file://` navigation by default. In OMP the browser opens the HTML file directly. If no browser is available, the command can still produce both files and reports `Render: not checked (<reason>)`.
+
+#### Lines for automation
+
+On success the command ends with these five lines. Paths are relative to the repository root; the command prints one outcome per line.
+
+```text
+Overview: <html path> (<short|full>)
+PR section: <pr.md path>
+Rules: <a> violated, <b> at risk, <c> unverified, <d> hold
+Reader: clear | fixed <n> places | not run (<reason>)
+Render: checked (light and dark) | partially checked (<reason>) | not checked (<reason>)
+```
+
+If no rule is touched, the third line is `Rules: none touched`.
+
+If the command produces no artifacts, the only result line is `Overview: not created (<reason>)`. Delivery prints `Overview: skipped (<reason>)` when it skips the step.
 
 <a id="untrusted-provenance"></a>
 ### Untrusted Provenance
@@ -417,6 +473,14 @@ After saving the report, the review runs the post-review action selected by `aft
 
 ## Skills
 
+### Overview Format
+
+**Skill:** `overview-format`
+
+Guides `/overview` in writing for a reader who has no context beyond the task title and feature description. It explains how to identify rules and settings, use the HTML template and filled example, choose between a flow, a screen mockup, a screenshot and no figure, draw them in the Tern style, and structure the PR description section.
+
+The skill ships `overview.py`: `scope` gathers changes and inputs, `paths` chooses git-ignored filenames, `check` validates both artifacts, `text` extracts the overview for the outside reader, and `serve` starts a temporary local HTTP server for the Claude Code render check.
+
 ### Developer Plugins Integration
 
 **Skill:** `developer-plugins-integration`
@@ -502,11 +566,11 @@ scripts themselves are the canonical implementation.
 
 ## Configuration
 
-Code Review owns the `[code-review]` table in [`.av/config.toml`](../configuration.md), and its three keys may also be set in your user configuration file. `after_review` chooses what `/code-review:review` does after saving its report, while the auto-accept keys apply to the shared decision gate used by `/fix-all` and `/fix-report`; they do not change a finding's `needs-decision` classification.
+Code Review owns the `[code-review]` table in [`.av/config.toml`](../configuration.md), and its four keys may also be set in your user configuration file. `after_review` chooses what `/code-review:review` does after saving its report and `overview_after_review` whether it then writes a change overview, while the auto-accept keys apply to the shared decision gate used by `/fix-all` and `/fix-report`; they do not change a finding's `needs-decision` classification.
 
 Settings come from three files, later ones winning:
 
-1. **Your user configuration file**, `${XDG_CONFIG_HOME:-~/.config}/av/config.toml`, shown as `~/.config/av/config.toml`. It describes you rather than the repository: it needs `version = 1`, its `[code-review]` table may hold only the three keys below, `[env]` is never allowed there, and it works in a repository that has no `.av/` directory. Its values are **never trust-pinned**, so they apply in every repository and worktree. A repository whose `.av/config.toml` holds trust-pinned `[env]` settings (value sources, service commands, non-loopback targets) still asks the trust question once per worktree, because Code Review pins that shared subset too.
+1. **Your user configuration file**, `${XDG_CONFIG_HOME:-~/.config}/av/config.toml`, shown as `~/.config/av/config.toml`. It describes you rather than the repository: it needs `version = 1`, its `[code-review]` table may hold only the four keys below, `[env]` is never allowed there, and it works in a repository that has no `.av/` directory. Its values are **never trust-pinned**, so they apply in every repository and worktree. A repository whose `.av/config.toml` holds trust-pinned `[env]` settings (value sources, service commands, non-loopback targets) still asks the trust question once per worktree, because Code Review pins that shared subset too.
 2. **`.av/config.toml`**, the repository's shared file.
 3. **`.av/local.toml`**, your git-ignored local override.
 
@@ -515,6 +579,7 @@ Settings come from three files, later ones winning:
 | `auto_accept_min_confidence` | Unset — every `needs-decision` finding is asked | Integer **70–100**, or `false`. Below 70, the analyst's rubric means a judgment call, which is never auto-accepted. An eligible `**Category:** Documentation` finding is fixed without a question when the analyst's `Confidence` and an independent second opinion agree on the alternative and both reach this threshold. `false` turns auto-accept off: a repository sets it in `.av/config.toml` to veto a user-file value, and `.av/local.toml` may override that veto. A number set in `.av/config.toml` or `.av/local.toml` is trust-pinned per worktree: the first run after setting or changing it asks you to trust the settings. |
 | `auto_accept_gate` | `"analyst"` | Where the second opinion comes from. `"analyst"` — a second analyst in confirm mode. `"decision-model"` — in OMP, the decision model on the `judge` role first, then a second analyst wherever it does not agree; Claude Code has no decision model, so it prints `Decision model unavailable here: second opinions come from a second analyst.` and uses the analyst. `"decision-model"` set in `.av/config.toml` or `.av/local.toml` is trust-pinned per worktree; `"analyst"` is not. |
 | `after_review` | `"ask"` | What `/code-review:review` does after saving its report, and Delivery after committing its final review. `"ask"` asks: `Fix all` (`/fix-all`), `Choose from a checklist` (`/fix-report`) or `Nothing now`. `"fix-all"` runs `/fix-all --yes <report>`: the auto-fixable findings are fixed without the confirmation question, and the final summary opens with "Set out to fix" — the full pre-flight issue table, counts and applicable Composites block — before the results; composites are kept without the dissolve question, and the needs-decision offer is still asked when it applies. `"fix-report"` opens `/fix-report`'s checklist on the report. `"none"` prints the fix commands. Nothing runs when the review found no issues. `"fix-all"` set in `.av/config.toml` or `.av/local.toml` is trust-pinned per worktree: the first review after setting it asks you to trust the settings, and any answer but `Trust and use it` falls back to the question. The other values are not pinned. An invalid value falls back to `"ask"` with a message. |
+| `overview_after_review` | `true` | Whether `/code-review:review` writes a [change overview](#overview) of its scope after the post-review action. `false` skips it and prints `Overview: skipped (overview_after_review = false in <file>)`; `/code-review:overview` still runs on request, and Delivery's own overview step does not read this key. An invalid configuration keeps the default. Never trust-pinned: both values run only what `/code-review:overview` runs on its own. |
 
 One trust approval covers every pinned `[code-review]` setting, so both trust questions — the review's and the decision stage's — name auto-accept and `after_review = "fix-all"` whenever both are on. In Claude Code, a command's pre-approved tools last the whole turn, so while `/fix-all` or `/fix-report` runs after `/review` hands its report over, `/review`'s own pre-approvals stay active too; the decision stage still asks before any check outside its read-only boundary. No command pre-approves the engine call that records the approval, so in Claude Code's default permission mode, unless another permission rule allows it, `Trust and use it` is followed by Claude Code's own permission prompt for that call; denying it leaves the settings untrusted for the run.
 
@@ -575,7 +640,7 @@ A repository that wants the question back sets `after_review = "ask"` in `.av/co
 
 A `.av/local.toml` override counts only when `.av/config.toml` or your user configuration file carries `[code-review]`. Trust is stored against this worktree's real path and covers the shared `[env]` sensitive subset, plus the threshold, a `"decision-model"` gate and `after_review = "fix-all"` when they come from `.av/config.toml` or `.av/local.toml`; values from your user configuration file are never pinned. Choosing `Not now` at the trust question, or being unable to ask it, leaves auto-accept off for the run; a session without its own ask tool never relays it, so auto-accept stays off there too (see [Decision Stage](#decision-stage)). A missing file, table or key keeps the default question-per-finding behavior; invalid configuration in any of the three files leaves auto-accept off with a message instead of stopping the decision stage. The engine needs **Python 3.11+**; if it is unavailable, auto-accept stays off and `after_review` falls back to `"ask"`, each with a message.
 
-For a `missing-file` or `missing-table` state, the engine reports `policy.auto_accept_min_confidence` as `null`, `policy.auto_accept_gate` as `"analyst"` and `policy.after_review` as `"ask"`, and excludes all three keys from `trust_subset`, even if `.av/local.toml` supplies a value.
+For a `missing-file` or `missing-table` state, the engine reports `policy.auto_accept_min_confidence` as `null`, `policy.auto_accept_gate` as `"analyst"`, `policy.after_review` as `"ask"` and `policy.overview_after_review` as `true`, and excludes all four keys from `trust_subset`, even if `.av/local.toml` supplies a value.
 
 A recorded automatic decision is replayed only while auto-accept is on in this run — set in your user configuration file, or set in the repository and trusted here — and the threshold is at or below both recorded confidence scores. Otherwise it is retired with a final `revoked` entry and the finding is asked instead. Documentation paths are re-checked before every automatic dispatch, including replay, so a changed directory symlink can revoke a decision even when its content pin still matches. If a prior dispatch was interrupted, verification runs first whatever the policy: a pass records the outcome without dispatching again; a failure is recorded before the replay or revocation rule is applied.
 
@@ -583,6 +648,8 @@ Each auto-accepted finding is listed under **Auto-accepted** in the run summary,
 
 <a id="upgrade-notes"></a>
 ## Upgrade Notes
+
+**`code-review` 2.9.0 adds `/overview`.** The command uses the new `overview-format` skill and `overview-reader` agent to write a local change overview and a PR description section. `/review` now ends with a Step 8 that runs it on the reviewed scope, after the post-review action; set `overview_after_review = false` in `[code-review]` to skip that. The fix commands are unchanged. Delivery 0.12.0 runs the command after the post-review action and skips the review's own Step 8. With an older Code Review plugin, Delivery prints `Overview: skipped (…)`.
 
 **`code-review` 2.8.0 keeps every composite with one answer.** `/fix-all` and `/fix-report` now ask first whether to keep all composites or dissolve some, and list the composites to dissolve only after `Dissolve some`, three per page with a `None of these` option. Keeping them used to mean submitting an empty multi-select, which Claude Code reports as no answer, so the run dissolved every composite instead. `/fix-all --yes`, and with it `after_review = "fix-all"` and the review's `Fix all` answer, no longer asks: every composite is fixed as one unit and **Set out to fix** says `Dissolve question: skipped (--yes); all composites kept for this run`. To veto a grouping before it is fixed, run `/fix-all` without `--yes`, or `/fix-report`. An empty, dismissed or typed answer still dissolves every composite for the run.
 

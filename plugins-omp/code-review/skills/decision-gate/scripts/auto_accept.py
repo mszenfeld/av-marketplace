@@ -35,7 +35,8 @@ GATE = "auto_accept_gate"
 GATES = ("analyst", "decision-model")
 AFTER_REVIEW = "after_review"
 ACTIONS = ("ask", "fix-all", "fix-report", "none")
-USER_KEYS = {AUTO_ACCEPT, GATE, AFTER_REVIEW}
+OVERVIEW = "overview_after_review"
+USER_KEYS = {AUTO_ACCEPT, GATE, AFTER_REVIEW, OVERVIEW}
 FLOOR = 70
 VALUE_SOURCE_KEYS = re.compile(
     r"env\.(?:secrets|values)\.[A-Za-z_][A-Za-z0-9_]*|env\.stores\.[A-Za-z_][A-Za-z0-9_]*\.password"
@@ -110,6 +111,9 @@ class AutoAcceptConfig:
         if AFTER_REVIEW in table and table[AFTER_REVIEW] not in ACTIONS:
             self.shared.error(f"{TABLE}.{AFTER_REVIEW}", 'expected "ask", "fix-all", "fix-report" or "none"')
 
+        if OVERVIEW in table and type(table[OVERVIEW]) is not bool:
+            self.shared.error(f"{TABLE}.{OVERVIEW}", "expected true or false")
+
     def report(self) -> dict[str, object]:
         """Return JSON-safe policy metadata without resolving value sources."""
 
@@ -129,6 +133,7 @@ class AutoAcceptConfig:
                 AUTO_ACCEPT: threshold if type(threshold) is int else None,
                 GATE: self.table.get(GATE, "analyst") if self.state == "ok" else "analyst",
                 AFTER_REVIEW: self.table.get(AFTER_REVIEW, "ask") if self.state == "ok" else "ask",
+                OVERVIEW: self.table.get(OVERVIEW, True) if self.state == "ok" else True,
             }
 
         return report
