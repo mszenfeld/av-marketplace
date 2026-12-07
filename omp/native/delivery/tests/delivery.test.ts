@@ -8,7 +8,7 @@ import approvedPlanPrompt from "@oh-my-pi/pi-coding-agent/prompts/system/plan-mo
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import deliveryExtension from "../extensions/delivery";
 
-type Hook = (event: { toolName?: string; input?: unknown; prompt?: string; systemPrompt?: string[] }, ctx: ExtensionContext) => Promise<unknown>;
+type Hook = (event: { toolName?: string; input?: unknown; prompt?: string; systemPrompt?: string[]; messages?: unknown[] }, ctx: ExtensionContext) => Promise<unknown>;
 
 // The interpreter behind `python3`, resolved once: version-manager shims add a long start-up to every call.
 const PYTHON = Bun.spawnSync(["python3", "-c", "import sys; print(sys.executable)"]).stdout.toString().trim();
@@ -79,7 +79,7 @@ async function callHook(name: string, event: Parameters<Hook>[0]): Promise<unkno
 	return hook(event, ctx);
 }
 
-test("propose blocks an unroutable plan, as a tool or as a bash command", async () => {
+test("propose blocks an unroutable plan, as a tool, a bash command or a write to xd://propose", async () => {
 	writeFileSync(join(artifacts, "local", "feature-plan.md"), invalidPlan);
 	const result = await callHook("tool_call", { toolName: "propose", input: { title: "feature" } }) as { block: boolean; reason: string };
 	expect(result.block).toBe(true);
@@ -88,11 +88,19 @@ test("propose blocks an unroutable plan, as a tool or as a bash command", async 
 	const command = await callHook("tool_call", { toolName: "bash", input: { command: "cd repo && propose 'feature'" } }) as { block: boolean; reason: string };
 	expect(command.block).toBe(true);
 	expect(command.reason).toContain("Task 1");
+	const writes = [{ path: "xd://propose", content: "feature\n" }, { path: "[xd://propose#1A2B]", content: "feature" }];
+	for (const input of writes) {
+		const result = await callHook("tool_call", { toolName: "write", input }) as { block: boolean; reason: string };
+		expect(result.block).toBe(true);
+		expect(result.reason).toContain("Task 1");
+	}
 
 	writeFileSync(join(artifacts, "local", "feature-plan.md"), validPlan);
 	expect(await callHook("tool_call", { toolName: "propose", input: { title: "feature.md" } })).toBeUndefined();
 	expect(await callHook("tool_call", { toolName: "bash", input: { command: "propose --title=feature" } })).toBeUndefined();
 	expect(await callHook("tool_call", { toolName: "bash", input: { command: "propose --title feature" } })).toBeUndefined();
+	for (const input of writes)
+		expect(await callHook("tool_call", { toolName: "write", input })).toBeUndefined();
 });
 
 test("Plan Review's shared check synchronously registers the router result for a local plan", async () => {
@@ -155,7 +163,23 @@ test("a bash command that runs propose in a form the check cannot read is blocke
 	}
 	for (const command of ["echo 'propose feature'", "git log --grep propose", "ls"])
 		expect(await callHook("tool_call", { toolName: "bash", input: { command } })).toBeUndefined();
+	const write = await callHook("tool_call", { toolName: "write", input: { path: "xd://propose" } }) as { block: boolean; reason: string };
+	expect(write.block).toBe(true);
+	expect(write.reason).toContain("run `propose <slug>` as a command of its own");
+	expect(await callHook("tool_call", { toolName: "write", input: { path: "README.md", content: "feature" } })).toBeUndefined();
+	expect(await callHook("tool_call", { toolName: "write", input: { path: "xd://plan_review", content: '{"title": "feature"}' } })).toBeUndefined();
 	expect(notifications).toEqual([]);
+});
+
+test("in a git repository the task format joins OMP's plan-mode instructions, also without a mode_change entry", async () => {
+	const planMode = { role: "custom", customType: "plan-mode-context", content: "Plan mode active.", display: false, timestamp: 1 };
+	const user = { role: "user", content: "Plan the change.", timestamp: 2 };
+	const result = (await callHook("context", { messages: [planMode, user] })) as { messages: { content: unknown }[] };
+	expect(result.messages[0].content).toStartWith("Plan mode active.\n\n# Delivery plans\n");
+	expect(result.messages[1]).toEqual(user);
+	expect(await callHook("context", { messages: [user] })).toBeUndefined();
+	rmSync(join(root, ".git"), { recursive: true });
+	expect(await callHook("context", { messages: [planMode, user] })).toBeUndefined();
 });
 
 test("propose warns when the plan file is missing or the router fails, but allows the proposal", async () => {
