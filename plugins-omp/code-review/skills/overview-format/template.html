@@ -132,8 +132,9 @@ pre code { padding: 0; background: none; }
 .steps li::marker { color: var(--t3); }
 .risk .chip { margin-bottom: 6px; }
 footer { margin-top: 40px; padding-top: 12px; border-top: 1px solid var(--l2); color: var(--t3); font-size: 12px; }
-.diagram { margin: 0 0 12px; }
-.diagram svg { display: block; height: auto; font-family: var(--sans); }
+.diagram, .mockup, .shot { margin: 0 0 12px; }
+.diagram svg, .mockup svg { display: block; height: auto; font-family: var(--sans); }
+.shot img { display: block; max-width: 100%; height: auto; border: 1px solid var(--l2); border-radius: var(--r-ctl); }
 figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
 .lane { fill: var(--well); rx: 10; }
 .lane-label, .t-label { font-size: 11px; fill: var(--t3); }
@@ -144,6 +145,8 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
 .box.removed { fill: var(--bad-soft); stroke: var(--bad); stroke-dasharray: 4 3; }
 .box.ext { fill: none; stroke: var(--t4); stroke-dasharray: 4 3; }
 .group { fill: none; stroke: var(--l3); stroke-dasharray: 4 3; }
+.screen { fill: var(--card); stroke: var(--l4); }
+.blk { fill: var(--l2); }
 .edge { fill: none; stroke: var(--t3); stroke-width: 1.4; }
 .edge.hot { stroke: var(--accent); stroke-width: 2; }
 .arrow-head { fill: var(--t3); } .arrow-head.hot { fill: var(--accent); }
@@ -155,7 +158,7 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
   main.sheet { margin: 0; padding: 0; border: 0; }
   .with-toc { display: block; }
   #toc { display: none; }
-  .card, .diagram { break-inside: avoid; }
+  .card, .diagram, .mockup, .shot { break-inside: avoid; }
   .term { text-decoration: none; }
   .term > .def { display: inline; position: static; transform: none; max-width: none; padding: 0; border: 0; background: none; color: var(--t2); font: inherit; }
   .term > .def::before { content: " ("; }
@@ -215,7 +218,9 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
         <div class="section-kicker">{{WHAT_NUM}} · {{WHAT_KICKER}}</div>
         <h2>{{WHAT_HEADING}}</h2>
         <p class="answer">{{WHAT_ANSWER}}</p>
-        <!-- Adjust the boxes and arrows to the actual flow. Repeat the comparison row up to six times. -->
+        <!-- Pick the figure as the skill's "Choosing the figure" says: this flow, a figure.mockup or figure.shot
+             of the screen, a map of changed parts, or none when only values change.
+             Adjust the boxes and arrows to the actual flow. Repeat the comparison row up to six times. -->
         <figure class="diagram">
           <svg viewBox="0 0 760 236" width="100%" role="img" aria-label="{{WHAT_DIAGRAM_LABEL}}">
             <defs>

@@ -374,6 +374,9 @@ class OverviewTests(unittest.TestCase):
             "rule status": ("rules", example.replace('data-status="changed" data-verdict="holds"',
                                                      'data-status="maybe" data-verdict="holds"', 1)),
             "diagram": ("what", re.sub(r"<svg\b.*?</svg>", "", example, count=1, flags=re.S)),
+            "figure kind": ("what", example.replace('<figure class="diagram">', "<figure>", 1)),
+            "figure caption": ("changes", re.sub(r'(<figure class="mockup">.*?)<figcaption>.*?</figcaption>', r"\1",
+                                                 example, count=1, flags=re.S)),
             "policies": ("policies", re.sub(r'<table class="policy-matrix">.*?</table>', "", example, count=1, flags=re.S)),
             "facts": ("summary", re.sub(r'<div class="fact">.*?</div>', "", example, count=1, flags=re.S)),
         }
@@ -381,6 +384,18 @@ class OverviewTests(unittest.TestCase):
             with self.subTest(defect=defect):
                 self.assertNotEqual(html, example)
                 self.assertRegex(self.check(html, code=1), rf"(?m)^problem: .*{section}")
+
+    def test_check_accepts_a_full_overview_without_a_figure_in_what(self) -> None:
+        html = re.sub(r'<figure class="diagram">.*?</figure>', "", self.example(), count=1, flags=re.S)
+        self.assertEqual(self.check(html).strip(), "check: ok")
+
+    def test_check_requires_alt_text_on_a_screenshot(self) -> None:
+        for alt, code, expected in (("", 1, "problem: #what figure.shot needs an img with alt text"),
+                                    (' alt="The login form with the lock message"', 0, "check: ok")):
+            with self.subTest(alt=alt):
+                shot = f'<figure class="shot"><img src="data:image/png;base64,iVBORw0KGgo="{alt}><figcaption>x</figcaption></figure>'
+                html = re.sub(r'<figure class="diagram">.*?</figure>', shot, self.example(), count=1, flags=re.S)
+                self.assertIn(expected, self.check(html, code=code))
 
     def test_check_requires_a_valid_rule_verdict(self) -> None:
         for attribute in ("", ' data-verdict="maybe"'):
@@ -675,6 +690,7 @@ x
         self.assertRegex(outline, r"(?m)^LOGIN_MAX_ATTEMPTS = 5.* \| — \| holds \| —$")
         self.assertIn("Unlocks the account in the admin panel [The page staff use to manage customer accounts.]", outline)
         self.assertRegex(outline, r"(?m)^\[diagram\]")
+        self.assertRegex(outline, r"(?m)^\[mockup\] Mockup of the login form")
         self.assertNotIn("--panel", outline)
         self.assertNotIn("Count failures", outline)
 

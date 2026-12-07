@@ -83,7 +83,7 @@ Use `scope.mode` without overriding it. `short` means `totals.files <= 3` and `t
 | `full` | `summary`, `toc`, `why`, `what`, `rules`, `policies`, `changes`, `evidence`, `risks`, `undo`, `before-merge`, `sources` |
 | `short` | `summary`, `rules`, `policies`, `changes`, `evidence`, `risks`, `undo`, `sources` |
 
-In `short`, omit `toc`, `why`, `what` and `before-merge`. Both modes explain terms with inline definitions. Diagrams are allowed but not required in `short`.
+In `short`, omit `toc`, `why`, `what` and `before-merge`. Both modes explain terms with inline definitions. Figures are allowed but not required in `short`.
 
 ## Role of the change
 
@@ -99,7 +99,7 @@ Use `<html lang="<prose language code>" data-overview-mode="short|full">`. Put `
   - The Risk tile shows the highest level in `#risks`. Any violated rule makes it High.
 - **`#toc`**: In `full`, link to the numbered sections in order using their IDs and localized headings.
 - **`#why` — “Why this change?”** Explain the problem and why the change addresses it.
-- **`#what` — “What changes for people?”** In `full`, include a `figure.diagram` with `<svg>` and `figcaption`. Show before and after in two labeled lanes, with steps as boxes and new or changed steps highlighted. If no flow changes, use a map of changed parts with a new/changed/unchanged legend instead. Add a `table.cmp` for situation / before / after, with at most six body rows.
+- **`#what` — “What changes for people?”** In `full`, add the figure that [Choosing the figure](#choosing-the-figure) picks, or none when only values change. Add a `table.cmp` for situation / before / after, with at most six body rows.
 - **`#rules` — “Which rules must always hold?”** Use `article.rule` cards or a `p.none`. After `p.answer`, you may add `div.verdicts` with a chip and count for each verdict present, in verdict order.
   - Each card has `data-status="new|changed|weakened|removed|kept"` and `data-verdict="violated|at-risk|unverified|holds"`. Violated cards also need `data-origin="change|pre-existing|unknown"`.
   - Sort by verdict (`violated`, `at-risk`, `unverified`, `holds`), then by status (`removed`, `weakened`, `changed`, `new`, `kept`). Number IDs (`R1`, `R2`, …) in card order. Use the same IDs in all languages and in `#policies`, `#evidence` and `#risks`.
@@ -129,7 +129,7 @@ Mark a technical term where it appears in prose. Do not collect terms in a separ
 - Leave terms unmarked inside `code`, `pre`, `svg`, `<details>` (its summary and body), headings, `.section-kicker`, the `.kicker` line, `#toc` and `#sources`. If a section uses a term only in those places, that section gets no mark for it.
 - The definition appears on hover and on keyboard focus, and a tap focuses it on touch screens. It is plain CSS; scripts stay forbidden. In print, the definition follows the term in parentheses.
 
-## Look and diagrams
+## Look and figures
 
 Start with a copy of the `template` returned by `paths`. Replace every `{{…}}` placeholder. In `short`, remove the elements marked `<!-- full only -->` and remove `with-toc` from the layout. Set `data-overview-mode` to the chosen mode. Escape quoted evidence as text rather than copying markup into the artifact. Keep all styles in the file; do not include scripts, event handlers, remote fonts or other external resources.
 
@@ -187,12 +187,43 @@ Use the template's components as follows:
 - `ul.checklist` → before-merge actions, no bullets and `☐` at each item. `ol.steps` → ordered undo steps with numbers in `--t3`.
 - `@media print` → hide `nav#toc` and remove the page background.
 
-In `full`, the diagram in `#what` is mandatory. Use before and after when the order of steps, a decision, or the route data takes has changed. Otherwise use a map of changed parts with a new/changed/unchanged legend. Use at most seven boxes per lane and keep labels in plain language. Use code names only as secondary `.t-mono` captions. Add a second diagram, such as a component map in `#changes`, only when it helps explain the change.
+### Choosing the figure
+
+A figure shows what a person sees or goes through. Pick it from what `p.answer` in `#what` says changes. Never turn a change into boxes and arrows only because the section has room for a figure.
+
+| What changes for people | Figure |
+|---|---|
+| Something appears, moves or disappears on a screen, and where it sits or how it looks matters: a label, message, button, panel or layout in an app, a page, a game, an email or a terminal | The screen: a screenshot from the evidence, otherwise a mockup |
+| What people or data go through: a step is added, removed or reordered, a new decision splits the path, or a message or record goes somewhere new | A before and after flow |
+| Only the result of the same steps: a limit, a link, a text, a status code | None; the `table.cmp` rows with real inputs show it |
+| Nothing a person notices, but parts of the system change | A map of changed parts with a new/changed/unchanged legend |
+
+A new internal step that only changes a value, such as one that turns `http://` into `https://`, is not a new step for people. Use at most one figure in `#what`. When the answer names two kinds of change, draw the one it leads with; the other may get a figure in its `#changes` card. Add any other figure, such as a component map in `#changes`, only when it helps explain the change.
+
+### Flows and maps
+
+Make a flow or a map a `figure.diagram` with an `<svg>` and a `figcaption`. Show before and after in two labeled lanes, with steps as boxes and new or changed steps highlighted. Use at most seven boxes per lane and keep labels in plain language. Use code names only as secondary `.t-mono` captions.
 
 - `.lane` and `.lane-label` → a lane surface in `--well` with a radius of 10, and an 11px uppercase label in `--t3`.
 - `.box` → an unchanged step (`--card` / `--l3`). `.box.new` → a new step (`--ok-soft` / `--ok`); `.box.changed` → a changed step (`--warn-soft` / `--warn`); `.box.removed` → a removed step (`--bad-soft` / dashed `--bad`); `.box.ext` → an external step (no fill, dashed `--t4`); `.group` → a group outline (dashed `--l3`).
 - `.edge` and `.arrow-head` → an ordinary connection in `--t3`, with stroke width 1.4. `.edge.hot` and `.arrow-head.hot` → an emphasized `--accent` connection with stroke width 2. Use one normal marker and one hot marker per figure, and give each marker a unique document-wide `id`.
 - `.t-title` → 13px at 600 in `--t1` for the main label; `.t-sub` → 12px in `--t2` for added context; `.t-mono` → 12px mono for code captions; `.t-label` → 11px `--t3` for edge labels. Use `var(--sans)` for SVG text unless it is mono.
+
+### Mockups
+
+A mockup is a simplified drawing of the changed screen, not a design. Make it a `figure.mockup` with an `<svg>` and a `figcaption` that calls it a mockup.
+
+- Draw before and after side by side, each about 360 units wide in the screen's proportions, under a `.lane-label`. Draw only after when the screen is new.
+- `.screen` → the screen's frame (`--card` / `--l4`). `.blk` → content the reader need not read (`--l2`, no stroke).
+- Give the element the change touches its real text. Add only the landmarks a reader needs to find it, such as a title, a form field or the console.
+- Mark that element with `.box.new`, `.box.changed` or `.box.removed`, as in a flow.
+- Take positions, texts and sizes from the code, the task or QA. Leave out what they do not say rather than guess.
+
+### Screenshots
+
+Use a screenshot only when the evidence already holds an image of the changed screen after the change, such as a file a QA report cites or one attached to the task. Do not run the project to take one. QA saves screenshots of failed checks only; such a picture is evidence for a rule, not the state after the change. Embed the file as `<figure class="shot"><img src="data:image/png;base64,…" alt="…"><figcaption>…</figcaption></figure>`. The alt text says what the picture shows; the caption names the file and says where to look. `.shot img` → a block at most 100% wide with a 1px `--l2` border and `--r-ctl`.
+
+### SVG technique
 
 Use a 760-unit-wide `viewBox`, `width="100%"` and class-based styles for SVG. For a rough text budget, allow 6.6 px per character at 12px, 7.6 px at 13px and 600, and 7.2 px for 12px mono. A box fits `(width − 24) / character width` characters per line; split longer labels across lines. Reserve a gap at least as wide as each arrow label. Never run one across a box edge.
 
@@ -274,7 +305,7 @@ It chooses the stem `<YYYY-MM-DD>-<slug>` and the names `<stem>-overview.html` a
 
 The helper prints `problem: <description>` and `warning: <description>` lines. No problems means exit 0 and a final `check: ok` line. Problems mean exit 1. With `--final`, both paths must be regular files directly under the repository's `docs/reviews/overviews/`, ignored by Git and named as a matching pair from `paths`. Both paths are validated before either is read. If the check finds problems, it deletes both files and prints `deleted: <html> <pr>` with repository-relative paths. An invocation or read error prints `error: <description>` and exits 2.
 
-- **HTML problems.** The HTML parser checks the mode, required IDs and their first-occurrence order, `h1`, `p.lead` and four `.fact` tiles in `#summary`, `p.answer` in each content section, `<svg>` in `#what` for `full`, a rule card with a valid `data-status` and `p.rule-text` or `p.none` in `#rules`, and a `table.policy-matrix` or `p.none` in `#policies`. Every `.term` needs exactly one nonempty `.def` child, every `.def` must sit directly inside a `.term`, and an element with `id="glossary"` is a problem. It rejects unfilled placeholders such as `{{TITLE}}`; literal `{{` in quoted code is allowed unless it forms a placeholder. No `script`, `link`, `iframe`, `object`, `embed` or `base`. Use only `data:` or `#` in `src`, `href` and `xlink:href` on `img`, `image`, `source` and `use`. No `@import` or `url(` with `http:`, `https:` or `//` in `<style>`. Within SVG, no `style` attributes; `fill`, `stroke`, `stop-color` and `color` may only be `none`, `currentColor`, `url(#…)` or `var(--…)`.
+- **HTML problems.** The HTML parser checks the mode, required IDs and their first-occurrence order, `h1`, `p.lead` and four `.fact` tiles in `#summary`, `p.answer` in each content section, `table.cmp` in `#what` for `full`, a rule card with a valid `data-status` and `p.rule-text` or `p.none` in `#rules`, and a `table.policy-matrix` or `p.none` in `#policies`. Every `figure` needs exactly one of the classes `diagram`, `mockup` or `shot` and a nonempty `figcaption`; `diagram` and `mockup` contain an `<svg>`, `shot` an `img` with alt text. Every `.term` needs exactly one nonempty `.def` child, every `.def` must sit directly inside a `.term`, and an element with `id="glossary"` is a problem. It rejects unfilled placeholders such as `{{TITLE}}`; literal `{{` in quoted code is allowed unless it forms a placeholder. No `script`, `link`, `iframe`, `object`, `embed` or `base`. Use only `data:` or `#` in `src`, `href` and `xlink:href` on `img`, `image`, `source` and `use`. No `@import` or `url(` with `http:`, `https:` or `//` in `<style>`. Within SVG, no `style` attributes; `fill`, `stroke`, `stop-color` and `color` may only be `none`, `currentColor`, `url(#…)` or `var(--…)`.
 - **HTML verdict problems.** In `#rules`, each card needs a valid `data-verdict`, an element of class `evidence` and a nonempty `span.rule-id`. Violated cards need a valid `data-origin`. Only cards with a valid verdict and status count when checking the order by verdict, then status. In `#summary`, `.callout.bad` must appear if and only if a card is violated. In `#risks`, each violated card needs an `article.risk` with an element of both classes `chip` and `bad`. Each at-risk card needs an `article.risk` of any level. In both cases the risk's text must contain the rule ID as a whole word.
 - **PR problems.** The helper checks the PR section rules and rejects the same unfilled placeholder syntax as in HTML. It skips inline code and fenced code when checking for HTML.
   In `## What must stay true`, every line starting with `- ` outside code fences must start with `- **<Verdict> · <Status>:** `, followed by a non-whitespace character. Use the labels in [PR section](#pr-section). In `print_check`, the counts per verdict must match between the HTML cards and the PR bullets. If they differ, a `PR What must stay true …` problem names both counts.
@@ -298,7 +329,7 @@ Use a fresh `check` result after edits. It can reject malformed artifacts and de
 
 ### `text HTML`
 
-Prints the outline for the outside reader. It omits `style` and `svg` contents and replaces each `figure.diagram` with `[diagram] <figcaption text>`. Headings `h1`, `h2` and `h3` become `# `, `## ` and `### `; list items become `- `; table cells are separated by ` | `; definition pairs become `<dt>: <dd>`; an inline term becomes `<term> [<definition>]`, so the reader sees each definition where a person would hover. A `<details>` summary begins `▸ ` and is followed by the contents. Whitespace is collapsed and paragraphs are separated by blank lines. Exit 0 on success; `error: …` and exit 2 on read error.
+Prints the outline for the outside reader. It omits `style` and `svg` contents and replaces each `figure.diagram`, `figure.mockup` and `figure.shot` with `[diagram]`, `[mockup]` or `[screenshot]` followed by its figcaption text. Headings `h1`, `h2` and `h3` become `# `, `## ` and `### `; list items become `- `; table cells are separated by ` | `; definition pairs become `<dt>: <dd>`; an inline term becomes `<term> [<definition>]`, so the reader sees each definition where a person would hover. A `<details>` summary begins `▸ ` and is followed by the contents. Whitespace is collapsed and paragraphs are separated by blank lines. Exit 0 on success; `error: …` and exit 2 on read error.
 
 ### `serve [--repo DIR] [--ttl SECONDS]`
 
@@ -341,9 +372,9 @@ If the outline cannot be read, the subagent tool is unavailable (for example, th
 
 Only open the generated HTML after a successful `check`. Use the browser's layout values, screenshots and console errors to judge rendering. These observations cover the chosen viewport and themes, not other viewports or the project's behavior.
 
-**Claude Code:** Run `serve` from the repository root and use the returned `url`. Call `browser_resize(width: 1280, height: 800)` and `browser_navigate(url: <url><html filename>)`. Call `browser_emulate_media(colorScheme: "light")`, `browser_evaluate(function: LAYOUT_CHECK)` and `browser_take_screenshot()`. Repeat with `browser_emulate_media(colorScheme: "dark")`, then take a screenshot of each figure using `browser_take_screenshot(target: "#what figure")` and a distinct selector for each other `figure.diagram`. Call `browser_console_messages(level: "error")`. At the end, reset `browser_emulate_media(colorScheme: null)` if available. The server stops on its own after the TTL.
+**Claude Code:** Run `serve` from the repository root and use the returned `url`. Call `browser_resize(width: 1280, height: 800)` and `browser_navigate(url: <url><html filename>)`. Call `browser_emulate_media(colorScheme: "light")`, `browser_evaluate(function: LAYOUT_CHECK)` and `browser_take_screenshot()`. Repeat with `browser_emulate_media(colorScheme: "dark")`, then take a screenshot of each `figure` using `browser_take_screenshot(target: <selector>)` with a distinct selector for each, such as `#what figure`. Call `browser_console_messages(level: "error")`. At the end, reset `browser_emulate_media(colorScheme: null)` if available. The server stops on its own after the TTL.
 
-**OMP:** Use a JavaScript cell in `eval`. Open `const tab = await browser.open({ name: "overview", url: "file://" + encodeURI("<html_abs>"), app: "own", viewport: { width: 1280, height: 800 } })`, inserting `paths.html_abs` as string data. Run `await tab.emulate({ colorScheme: "light" })`, `await tab.evaluate(LAYOUT_CHECK)` and `await tab.screenshot()`. Repeat with `await tab.emulate({ colorScheme: "dark" })`, then capture each figure using `await tab.screenshot({ selector: "#what figure" })` and a distinct selector for each other `figure.diagram`. Inspect `(await tab.errors()).entries`. Use `await tab.close()` when done.
+**OMP:** Use a JavaScript cell in `eval`. Open `const tab = await browser.open({ name: "overview", url: "file://" + encodeURI("<html_abs>"), app: "own", viewport: { width: 1280, height: 800 } })`, inserting `paths.html_abs` as string data. Run `await tab.emulate({ colorScheme: "light" })`, `await tab.evaluate(LAYOUT_CHECK)` and `await tab.screenshot()`. Repeat with `await tab.emulate({ colorScheme: "dark" })`, then capture each `figure` using `await tab.screenshot({ selector: <selector> })` with a distinct selector for each, such as `"#what figure"`. Inspect `(await tab.errors()).entries`. Use `await tab.close()` when done.
 
 Use the following function as `LAYOUT_CHECK`:
 

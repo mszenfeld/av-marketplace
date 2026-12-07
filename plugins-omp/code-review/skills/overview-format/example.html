@@ -132,8 +132,9 @@ pre code { padding: 0; background: none; }
 .steps li::marker { color: var(--t3); }
 .risk .chip { margin-bottom: 6px; }
 footer { margin-top: 40px; padding-top: 12px; border-top: 1px solid var(--l2); color: var(--t3); font-size: 12px; }
-.diagram { margin: 0 0 12px; }
-.diagram svg { display: block; height: auto; font-family: var(--sans); }
+.diagram, .mockup, .shot { margin: 0 0 12px; }
+.diagram svg, .mockup svg { display: block; height: auto; font-family: var(--sans); }
+.shot img { display: block; max-width: 100%; height: auto; border: 1px solid var(--l2); border-radius: var(--r-ctl); }
 figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
 .lane { fill: var(--well); rx: 10; }
 .lane-label, .t-label { font-size: 11px; fill: var(--t3); }
@@ -144,6 +145,8 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
 .box.removed { fill: var(--bad-soft); stroke: var(--bad); stroke-dasharray: 4 3; }
 .box.ext { fill: none; stroke: var(--t4); stroke-dasharray: 4 3; }
 .group { fill: none; stroke: var(--l3); stroke-dasharray: 4 3; }
+.screen { fill: var(--card); stroke: var(--l4); }
+.blk { fill: var(--l2); }
 .edge { fill: none; stroke: var(--t3); stroke-width: 1.4; }
 .edge.hot { stroke: var(--accent); stroke-width: 2; }
 .arrow-head { fill: var(--t3); } .arrow-head.hot { fill: var(--accent); }
@@ -155,7 +158,7 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
   main.sheet { margin: 0; padding: 0; border: 0; }
   .with-toc { display: block; }
   #toc { display: none; }
-  .card, .diagram { break-inside: avoid; }
+  .card, .diagram, .mockup, .shot { break-inside: avoid; }
   .term { text-decoration: none; }
   .term > .def { display: inline; position: static; transform: none; max-width: none; padding: 0; border: 0; background: none; color: var(--t2); font: inherit; }
   .term > .def::before { content: " ("; }
@@ -323,6 +326,33 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
           <h3>Login checks</h3>
           <p>Customers used to see the same message for every wrong password. Now a locked customer sees when they can try again.</p>
           <p class="who">Customers see the change after five failed attempts.</p>
+          <figure class="mockup">
+            <svg viewBox="0 0 760 224" width="100%" role="img" aria-label="Mockup: the login form before and after, with the new lock message.">
+              <text class="lane-label" x="8" y="18">BEFORE</text>
+              <rect class="screen" x="8" y="28" width="360" height="190" rx="8"/>
+              <text class="t-title" x="32" y="58">Sign in</text>
+              <rect class="blk" x="32" y="72" width="312" height="28" rx="4"/>
+              <text class="t-sub" x="42" y="90">anna@example.com</text>
+              <rect class="blk" x="32" y="108" width="312" height="28" rx="4"/>
+              <text class="t-sub" x="42" y="126">••••••••</text>
+              <rect class="box" x="32" y="144" width="312" height="26" rx="6"/>
+              <text class="t-sub" x="44" y="161">Wrong email or password.</text>
+              <rect class="blk" x="32" y="180" width="96" height="26" rx="6"/>
+              <text class="t-sub" x="80" y="197" text-anchor="middle">Sign in</text>
+              <text class="lane-label" x="392" y="18">AFTER</text>
+              <rect class="screen" x="392" y="28" width="360" height="190" rx="8"/>
+              <text class="t-title" x="416" y="58">Sign in</text>
+              <rect class="blk" x="416" y="72" width="312" height="28" rx="4"/>
+              <text class="t-sub" x="426" y="90">anna@example.com</text>
+              <rect class="blk" x="416" y="108" width="312" height="28" rx="4"/>
+              <text class="t-sub" x="426" y="126">••••••••</text>
+              <rect class="box changed" x="416" y="144" width="312" height="26" rx="6"/>
+              <text class="t-sub" x="428" y="161">Too many attempts. Try again at 14:35.</text>
+              <rect class="blk" x="416" y="180" width="96" height="26" rx="6"/>
+              <text class="t-sub" x="464" y="197" text-anchor="middle">Sign in</text>
+            </svg>
+            <figcaption>Mockup of the login form after five wrong passwords in a row: the message now says when the customer can try again.</figcaption>
+          </figure>
           <details><summary>Login files and code</summary>
             <table class="files">
               <thead><tr><th>Path</th><th>Status</th><th>+</th><th>−</th></tr></thead>

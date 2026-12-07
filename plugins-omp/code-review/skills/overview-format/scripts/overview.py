@@ -102,6 +102,8 @@ CSP_META = (
 )
 PROSE_SKIP = frozenset(("code", "pre", "details", "svg", "style"))
 OUTLINE_SKIP = frozenset(("head", "style", "svg", "script"))
+# Each figure class and its label in the outline; shot holds an img, the others an SVG.
+FIGURES = {"diagram": "[diagram]", "mockup": "[mockup]", "shot": "[screenshot]"}
 PLACEHOLDER = re.compile(r"\{\{[A-Z0-9_]+\}\}")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 HEADING = re.compile(r" {0,3}(#{1,2})(?:[ \t]+(.*)|$)")
@@ -805,11 +807,11 @@ def check_html(root: Element, html: str, mode: str) -> list[str]:
                 and sum(1 for _ in facts.elements(css_class="fact")) == 4):
             problems.append("#summary needs h1, p.lead and four .facts .fact tiles")
     what = sections.get("what")
-    if mode == "full" and what is not None:
-        if not any(figure.has("svg") for figure in what.elements("figure", "diagram")):
-            problems.append("#what needs figure.diagram containing an SVG")
-        if not what.has("table", "cmp"):
-            problems.append("#what needs table.cmp")
+    if mode == "full" and what is not None and not what.has("table", "cmp"):
+        problems.append("#what needs table.cmp")
+    for identifier, section in sections.items():
+        for figure in section.elements("figure"):
+            problems.extend(figure_problems(figure, identifier))
     rules = sections.get("rules")
     cards = list(rules.elements("article", "rule")) if rules is not None else []
     if rules is not None and not cards and not rules.has("p", "none"):
@@ -818,6 +820,23 @@ def check_html(root: Element, html: str, mode: str) -> list[str]:
     policies = sections.get("policies")
     if policies is not None and not (policies.has("table", "policy-matrix") or policies.has("p", "none")):
         problems.append("#policies needs table.policy-matrix or p.none")
+    return problems
+
+
+def figure_problems(figure: Element, section: str) -> list[str]:
+    kinds = [kind for kind in FIGURES if figure.has_class(kind)]
+    if len(kinds) != 1:
+        return [f"#{section} figure needs exactly one class of diagram, mockup or shot"]
+    kind = kinds[0]
+    problems = []
+    if kind == "shot":
+        if not any(image.attrs.get("alt", "").strip() for image in figure.elements("img")):
+            problems.append(f"#{section} figure.shot needs an img with alt text")
+    elif not figure.has("svg"):
+        problems.append(f"#{section} figure.{kind} needs an SVG")
+    caption = next(figure.elements("figcaption"), None)
+    if caption is None or not caption.text().strip():
+        problems.append(f"#{section} figure.{kind} needs a nonempty figcaption")
     return problems
 
 
@@ -1066,9 +1085,9 @@ def outline_lines(element: Element) -> Iterator[str]:
     tag = element.tag
     if tag in OUTLINE_SKIP:
         return
-    if tag == "figure" and element.has_class("diagram"):
+    if tag == "figure" and (kind := next((kind for kind in FIGURES if element.has_class(kind)), None)) is not None:
         caption = next(element.elements("figcaption"), None)
-        yield "[diagram]" + (" " + normalize(outline_text(caption)) if caption is not None else "")
+        yield FIGURES[kind] + (" " + normalize(outline_text(caption)) if caption is not None else "")
         return
     if tag == "tr":
         yield " | ".join(normalize(outline_text(cell)) for cell in element.children
