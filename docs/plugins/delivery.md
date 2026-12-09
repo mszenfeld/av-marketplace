@@ -88,6 +88,8 @@ The first H1 outside code fences must be `# Debug: <title>`. A plan with task he
 
 Use `**Scope:** analysis` for a diagnosis-only request. The scope line and all four section headings must be outside code fences. Each section must have content before the next H1 or H2 outside code fences.
 
+Debug plan checks accept both LF and CRLF line endings, including for inline plans submitted through Claude Code's ExitPlanMode.
+
 Plan mode blocks an invalid debug plan with `Delivery debug plan check failed for <plan>:` and lists the problems. It checks scope first and the sections in the order shown above. The messages for `## Problem` also apply to the other sections, with their heading in place of `## Problem`:
 
 ```text
@@ -101,9 +103,9 @@ On approval, Delivery prints `Delivery: debug plan — starting the debug run.` 
 ### Debug run
 
 1. **Start.** Open a report from the plan or the problem description. With a plan, copy its sourced research, open hypotheses and planned reproduction. Treat any open Plan Review findings as hypotheses or unknowns. Read and cite any earlier reports named in the request or plan. A direct description that asks for new or changed behavior ends as `needs-plan` with `Not a defect: …` in Handoff.
-2. **Evidence.** Quote the error and stack trace with their sources. Check recent code, dependency and configuration changes, trace the wrong value or state back to its source, and compare with working code. For failures that cross components, gather evidence at each boundary. Keep observations, possible causes and unknowns in separate sections.
-3. **Reproduction.** Run the planned check first if the plan gives one. Use the starting commit without experimental edits. A reproduction must exit non-zero for the reported fault and 0 when it is absent; capture the command, exit code, commit and decisive output. If it passes despite the report, vary one condition at a time and record each attempt. Reproduce only locally or in a test environment, without production, real customer data or destructive operations. If reproduction fails to show the defect, record `not-reproduced` and what is missing. Continue only with hypotheses that other evidence can test.
-4. **Hypotheses.** Test one cause at a time with the smallest experiment that can refute it. Record the raw output and cite its Evidence IDs. Confirm a cause only if the result distinguishes it from the alternatives. The strongest result is a minimal change that makes the reproduction pass, with the original failure returning after the change is undone. Undo experimental changes before the next hypothesis. See [Stops and budgets](#stops-and-budgets).
+2. **Evidence.** Quote relevant lines from errors and stack traces after redacting sensitive data, and cite their sources. Check recent code, dependency and configuration changes, trace the wrong value or state back to its source, and compare with working code. For failures that cross components, gather evidence at each boundary. Keep observations, possible causes and unknowns in separate sections.
+3. **Reproduction.** Run the planned check first if the plan gives one. Use the starting commit without experimental edits. A reproduction must exit non-zero for the reported fault and 0 when it is absent; record the exit code, commit, and redacted command and output. If it passes despite the report, vary one condition at a time and record each attempt. Record environment variable names, not values. Reproduce only locally or in a test environment, without production, real customer data or destructive operations. If reproduction fails to show the defect, record `not-reproduced` and what is missing. Continue only with hypotheses that other evidence can test.
+4. **Hypotheses.** Test one cause at a time with the smallest experiment that can refute it. Record the redacted result and cite its Evidence IDs. Confirm a cause only if the result distinguishes it from the alternatives. The strongest result is a minimal change that makes the reproduction pass, with the original failure returning after the change is undone. Undo experimental changes before the next hypothesis. See [Stops and budgets](#stops-and-budgets).
 5. **Decision.** Cite the confirmed hypothesis and evidence in Root cause. If the change needs a [broader plan](#back-to-planning), fill Handoff and proceed to step 6. Otherwise, write a single fix task and its Verification, set `diagnosed` and check the report before asking: `Root cause: <one line>. Fix: Task 1 "<title>" (<files>). What now?`
    - `Fix it` goes to step 7. It is offered only when the report passes the check and is the only change Git status shows.
    - `End with the analysis` goes to step 6 as `diagnosed`. Delivery takes this path if it cannot ask.
@@ -115,7 +117,9 @@ On approval, Delivery prints `Delivery: debug plan — starting the debug run.` 
 
 ### Report
 
-`debug_report.py start` creates `docs/debugging/<YYYY-MM-DD>-<title slug>.md`, with `-2`, `-3` and so on if the name is taken. Keep each heading even if its section is not needed for the outcome.
+`debug_report.py start . --scope <fix|analysis> --title-file <path>` runs from the repository root. It reads the redacted, single-line UTF-8 title from a temporary file outside the repository so the title never becomes shell source. It creates `docs/debugging/<YYYY-MM-DD>-<title slug>.md`, with `-2`, `-3` and so on if the name is taken. Keep each heading even if its section is not needed for the outcome.
+
+Before writing any report content, replace credentials, tokens, keys, cookies, `Authorization` header values, connection-string passwords and personal data with `<redacted>`. This includes the title, text copied from requests or plans, commands, logs and verification results. Record only environment variable names, never their values.
 
 ```text
 # Debug report: <title>
@@ -149,9 +153,9 @@ On approval, Delivery prints `Delivery: debug plan — starting the debug run.` 
 ## Result
 ```
 
-- Evidence: `- E<n>: <observation> [source: <command, path:line, log or request>]`. Use unique IDs. Put supporting output in indented lines or fenced blocks under its item.
-- Reproduction: `**Status:**` is `reproduced`, `not-reproduced` or `not-attempted`. For `reproduced`, put the command in backticks in `**Command:**` and record `**Before fix:** exit <non-zero> at <commit>` (a 7–40 character lowercase hexadecimal SHA; the run uses the first 12 characters).
-- Hypotheses: Each `### H<n>: <cause>` block has `**Status:**` (`open`, `confirmed` or `rejected`) and `**Test:**`. A confirmed or rejected hypothesis also needs `**Result:**` with the raw result and `**Evidence:**` with a comma-separated list of existing `E<n>` IDs.
+- Evidence: `- E<n>: <observation> [source: <command, path:line, log or request>]`. Keep brackets in the source; the last `]` on the line closes it. Use unique IDs. Put redacted output in indented lines or fenced blocks under its item.
+- Reproduction: `**Status:**` is `reproduced`, `not-reproduced` or `not-attempted`. For `reproduced`, put the redacted command in backticks in `**Command:**` and record `**Before fix:** exit <non-zero> at <commit>` (a 7–40 character lowercase hexadecimal SHA; the run uses the first 12 characters).
+- Hypotheses: Each `### H<n>: <cause>` block has `**Status:**` (`open`, `confirmed` or `rejected`) and `**Test:**`. A confirmed or rejected hypothesis also needs `**Result:**` with the redacted result and `**Evidence:**` with a comma-separated list of existing `E<n>` IDs.
 - Unknowns: List missing facts as `- <text>`. A single `- none` (case-insensitive) means there are no unknowns.
 - Fix and Verification: In Fix, use a Delivery task with `### Task 1: …`, `**Commit:**` and `**Files:**`. In Verification, use `- Regression test: …` (optional), `- Reported case: …` and `- Affected checks: …`.
 - Result: `**Delivery:**` records the branch, commit range, QA result and review report path (or `none`), or `stopped: <reason>` if Task 1 was not committed. The other fields accept these beginnings:
@@ -160,6 +164,8 @@ On approval, Delivery prints `Delivery: debug plan — starting the debug run.` 
   - `**Affected checks:**` `pass`, `fail`, `not run: <why>`
 
 `debug_report.py check` requires a valid Scope and final Outcome, every skeleton section, a non-empty Problem, at least one valid Evidence item with no duplicate IDs, valid Reproduction and Hypotheses fields, and an existing Evidence item for each cited ID. Unknowns needs at least one item and cannot be `none` if the problem was `not-reproduced`. The three fix outcomes require all four Result fields, with a non-empty reason after `none:`, `not run:` or `not verified:`.
+
+The check also looks for common secret patterns across the entire report, including fenced output. It names suspect lines without printing their contents and exits 1. This is a safeguard for common patterns; it does not replace redaction.
 
 | Outcome | Meaning | Additional checks |
 |---|---|---|
@@ -172,17 +178,17 @@ On approval, Delivery prints `Delivery: debug plan — starting the debug run.` 
 
 ### Fixing through Delivery
 
-`Fix it` passes the existing `docs/debugging/` report to regular Delivery as a plan with one task. Delivery [commits it as the plan](#branch-and-plan-location) before routing the task. The implementing agent writes a regression test that fails for the same reason as the reproduction, then fixes the cause. The task reviewer checks the fix before the task commit.
+`Fix it` passes the existing `docs/debugging/` report to regular Delivery as a plan with one task. The report must pass the check before hand-off, because Delivery [commits it as the plan](#branch-and-plan-location) before routing the task. The implementing agent writes a regression test that fails for the same reason as the reproduction, then fixes the cause. The task reviewer checks the fix before the task commit.
 
 Delivery's independent Verification runs the three checks listed in the plan: `Regression test`, `Reported case` (the original reproduction now exits 0) and `Affected checks` (tests for the touched modules). When an automated regression test cannot express the defect, omit its file and check and put `**Regression test:** none: <why>` in the task. If the reported case can only be checked by hand, give its steps in Verification and mark it `manual`. Delivery then runs its usual QA for testable changes, code review and change overview.
 
-The debug run fills Result from Delivery's `Verification:` lines. A manual regression or affected check becomes `not run: <evidence>` and a manual reported-case check becomes `not verified: <evidence>`. It checks the report and commits only that path as `docs: record debug outcome <slug>`. Review fixes that Delivery left uncommitted stay uncommitted.
+The debug run fills Result from Delivery's `Verification:` lines. A manual regression or affected check becomes `not run: <evidence>` and a manual reported-case check becomes `not verified: <evidence>`. It checks the report again before committing only that path as `docs: record debug outcome <slug>`. If possible secrets remain or the check did not run successfully, it leaves the update unstaged and uncommitted. Review fixes that Delivery left uncommitted stay uncommitted.
 
 ### Ending without a fix
 
 Delivery checks the report after restoring its temporary changes. It commits only the report as `docs: add debug report <slug>`. On `main` or `master` it creates `debug/<slug>`, adding `-2`, `-3` and so on if needed. On another branch it stays there. If `.gitignore` excludes the report or HEAD is detached, it leaves the report uncommitted and says why.
 
-If report problems remain after three check invocations, Delivery still commits the report when possible as a record of the run and marks the check failure in the closing line.
+If possible secrets remain or the check did not run successfully after three invocations, Delivery does not stage or commit the report. If the check ran and only other report problems remain, Delivery still commits the report when possible as a record of the run. Both cases mark the check failure in the closing line.
 
 ### Back to planning
 

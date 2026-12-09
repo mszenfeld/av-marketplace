@@ -345,6 +345,13 @@ class PlanModeTest(HookTest):
         self.assertIn("`delivery:debugging`", text)
         self.assertIn(f"args `{path}`", text)
 
+    def test_a_complete_inline_crlf_debug_plan_allows_exit_plan_mode(self) -> None:
+        self.assertEqual(self.hook({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "ExitPlanMode",
+            "tool_input": {"plan": DEBUG_PLAN.replace("\n", "\r\n")},
+        }), {})
+
     def test_an_incomplete_debug_plan_blocks_exit_plan_mode(self) -> None:
         path = self.plan_file(DEBUG_PLAN_WITHOUT_REPRODUCTION)
         decision, reason = self.decision(self.exit_plan_mode("PreToolUse", path))

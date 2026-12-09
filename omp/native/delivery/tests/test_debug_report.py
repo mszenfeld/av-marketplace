@@ -60,7 +60,14 @@ class DebugReportTest(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
 
     def cli(self, *args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([sys.executable, str(ENGINE), *args], capture_output=True, text=True)
+        return subprocess.run(
+            [sys.executable, str(ENGINE), *args], cwd=self.repo, capture_output=True, text=True,
+        )
+
+    def title_file(self, title: str) -> str:
+        path = self.repo.parent / "report's title.txt"
+        path.write_text(title, encoding="utf-8")
+        return str(path)
 
     def state(self, report: Path) -> Path:
         return self.repo / self.git("rev-parse", "--git-path", "av-debug") / f"{report.stem}.json"
@@ -132,8 +139,18 @@ class DebugReportTest(unittest.TestCase):
         self.assertIn(f"**Started:** {TODAY} at {self.head[:12]} on main\n", text)
         self.assertEqual(self.git("status", "--short", "--untracked-files=all"), f"?? {report.as_posix()}")
 
+    def test_start_collapses_multiline_title_before_writing_skeleton(self) -> None:
+        result = start(self.repo, "fix", "Crash\n## Evidence", today=TODAY)
+        report = Path(result["report"])
+        text = (self.repo / report).read_text(encoding="utf-8")
+        self.assertEqual(text.splitlines()[0], "# Debug report: Crash ## Evidence")
+        validation = check(self.repo, report)
+        self.assertEqual(validation["outcome"], "pending")
+        self.assertIn("Outcome is pending: set the final outcome.", validation["problems"])
+        self.assertNotIn("Scope must be 'fix' or 'analysis'.", validation["problems"])
+
     def test_cli_analysis_and_duplicate_report_name(self) -> None:
-        first = self.cli("start", str(self.repo), "--scope", "analysis", TITLE)
+        first = self.cli("start", ".", "--scope", "analysis", "--title-file", self.title_file(TITLE))
         self.assertEqual(first.returncode, 0, first.stderr)
         report = Path(json.loads(first.stdout)["report"])
         self.assertIn("**Scope:** analysis", (self.repo / report).read_text(encoding="utf-8"))
@@ -141,6 +158,29 @@ class DebugReportTest(unittest.TestCase):
         self.assertEqual(second["report"], report.with_name(f"{report.stem}-2.md").as_posix())
         self.assertEqual(second["slug"], "invoice-total-is-a-cent-low-2")
         self.assertIs(second["clean"], False)
+
+    def test_cli_preserves_punctuation_in_the_title_file(self) -> None:
+        title = "KeyError: 'user_id' on $HOME (draft); needs review"
+        process = self.cli("start", ".", "--scope", "fix", "--title-file", self.title_file(title + "\n"))
+        self.assertEqual(process.returncode, 0, process.stderr)
+        result = json.loads(process.stdout)
+        self.assertIs(result["clean"], True)
+        report = (self.repo / result["report"]).read_text(encoding="utf-8")
+        self.assertEqual(report.splitlines()[0], f"# Debug report: {title}")
+
+    def test_cli_treats_help_option_in_title_file_as_title(self) -> None:
+        process = self.cli("start", ".", "--scope", "fix", "--title-file", self.title_file("--help\n"))
+        self.assertEqual(process.returncode, 0, process.stderr)
+        report = self.repo / json.loads(process.stdout)["report"]
+        self.assertEqual(report.read_text(encoding="utf-8").splitlines()[0], "# Debug report: --help")
+
+    def test_cli_rejects_empty_or_multiline_title_files_before_creating_a_report(self) -> None:
+        for title in ("", " \t\n", "First line\nSecond line\n"):
+            with self.subTest(title=title):
+                result = self.cli("start", ".", "--scope", "fix", "--title-file", self.title_file(title))
+                self.assertEqual(result.returncode, 2, result)
+                self.assertIn("one non-empty line", result.stderr)
+        self.assertFalse((self.repo / "docs" / "debugging").exists())
 
     def test_slug_uses_fallback_and_trims_after_limit(self) -> None:
         for title, expected in (("!!!", "problem"), ("A" * 59 + " / Z", "a" * 59)):
@@ -155,8 +195,10 @@ class DebugReportTest(unittest.TestCase):
         (self.repo / "outside.md").symlink_to(outside)
         (self.repo / "invalid.md").write_bytes(b"\xff")
         for args, message in (
-            (("start", str(self.repo.parent), "--scope", "fix", TITLE), "Debugging needs a git repository:"),
-            (("start", str(self.repo), "--scope", "other", TITLE), "invalid choice"),
+            (("start", str(self.repo.parent), "--scope", "fix", "--title-file", self.title_file(TITLE)),
+             "Debugging needs a git repository:"),
+            (("start", ".", "--scope", "other", "--title-file", self.title_file(TITLE)), "invalid choice"),
+            (("start", ".", "--scope", "fix", TITLE), "--title-file"),
             (("check", str(self.repo), "../outside.md"), "Report must be inside the repository:"),
             (("check", str(self.repo), "outside.md"), "Report must be inside the repository:"),
             (("check", str(self.repo), "missing.md"), "Report"),
@@ -171,7 +213,7 @@ class DebugReportTest(unittest.TestCase):
     def test_start_requires_a_commit(self) -> None:
         empty = self.repo.parent / "empty"
         subprocess.run(["git", "init", "-q", str(empty)], check=True)
-        result = self.cli("start", str(empty), "--scope", "fix", TITLE)
+        result = self.cli("start", str(empty), "--scope", "fix", "--title-file", self.title_file(TITLE))
         self.assertEqual(result.returncode, 2, result)
         self.assertEqual(result.stderr.strip(), "Debugging needs a commit to start from.")
 
@@ -199,6 +241,57 @@ class DebugReportTest(unittest.TestCase):
         self.assertEqual(result["outcome"], "pending")
         self.assertIn("Outcome is pending: set the final outcome.", result["problems"])
         self.assertIn("Evidence has no items.", result["problems"])
+
+    def test_cli_check_blocks_secrets_even_in_fenced_output(self) -> None:
+        report = self.report("diagnosed")
+        unsafe_lines = (
+            "Authorization: Bearer synthetic-bearer",
+            '"password": "synthetic-password"',
+            "SERVICE_API_KEY=synthetic-key",
+            "AWS_SECRET_ACCESS_KEY=synthetic-key",
+            "Set-Cookie: session=synthetic-session",
+            "postgresql://app:synthetic-password@db/test",
+            "redis://:synthetic-password@cache",
+            "AKIA" + "0" * 16,
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+        )
+        self.change(report, ("## Evidence\n", "## Evidence\n\n```text\n" + "\n".join(unsafe_lines) + "\n```\n"))
+        lines = (self.repo / report).read_text(encoding="utf-8").splitlines()
+        process = self.cli("check", str(self.repo), report.as_posix())
+        self.assertEqual(process.returncode, 1)
+        self.assertEqual(process.stderr, "")
+        self.assertEqual(json.loads(process.stdout), {
+            "outcome": "",
+            "redaction_required": True,
+            "problems": [
+                f"Line {lines.index(line) + 1} looks like a secret: replace the value with <redacted>."
+                for line in unsafe_lines
+            ],
+        })
+
+    def test_cli_check_accepts_redacted_values_and_environment_names(self) -> None:
+        report = self.report("diagnosed")
+        safe_lines = (
+            "Authorization:  <redacted>",
+            '"password": "<redacted>"',
+            "SERVICE_API_KEY",
+            "DB_PASSWORD=<redacted>",
+            "Set-Cookie: <redacted>",
+            "postgresql://app:<redacted>@db/test",
+            "postgresql://db/test",
+        )
+        self.change(report, ("## Evidence\n", "## Evidence\n\n```text\n" + "\n".join(safe_lines) + "\n```\n"))
+        process = self.cli("check", str(self.repo), report.as_posix())
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertEqual(json.loads(process.stdout), {"outcome": "diagnosed", "problems": []})
+
+    def test_check_blocks_secrets_added_to_the_fix_result(self) -> None:
+        report = self.report("fixed")
+        self.change(report, ("pass invoices suite", "pass invoices suite; token=synthetic-token"))
+        lines = (self.repo / report).read_text(encoding="utf-8").splitlines()
+        self.assertEqual(check(self.repo, report)["problems"], [
+            f"Line {len(lines)} looks like a secret: replace the value with <redacted>.",
+        ])
 
     def test_completed_outcomes(self) -> None:
         for outcome in ("fixed", "fixed-unverified", "fix-failed", "diagnosed", "unresolved", "needs-plan"):
@@ -427,6 +520,13 @@ class DebugReportTest(unittest.TestCase):
             "Outcome needs-plan needs a non-empty '## Handoff'.",
             "Outcome needs-plan cannot have '### Task' headings.",
         ])
+
+    def test_evidence_accepts_source_command_with_list_literal(self) -> None:
+        report = self.report("diagnosed")
+        command = 'python3 -c "assert invoice_total([(1, 5)]) == 5"'
+        self.change(report, ("[source: request]", f"[source: {command}]"),
+                    ("`python -m unittest`", f"`{command}`"))
+        self.assertEqual(check(self.repo, report)["problems"], [])
 
     def test_invalid_evidence_duplicate_and_unknown_reference(self) -> None:
         report = self.report("diagnosed")

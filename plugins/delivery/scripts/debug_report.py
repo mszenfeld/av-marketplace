@@ -51,12 +51,19 @@ SKELETON = """# Debug report: {title}
 SECTION_HEADING = re.compile(r"^(#{1,2}) (.*)$", re.MULTILINE)
 REQUIRED_SECTIONS = tuple(m[2] for m in SECTION_HEADING.finditer(SKELETON) if m[1] == "##")
 FIELD = re.compile(r"^\*\*(?P<name>[^*]+):\*\*[ \t]*(?P<value>.*)$", re.MULTILINE)
-EVIDENCE_ITEM = re.compile(r"^- (E\d+): (.+) \[source: ([^\]]+)\]\s*$")
+EVIDENCE_ITEM = re.compile(r"^- (E\d+): (.+?) \[source: (.+)\]\s*$")
 EVIDENCE_ID = re.compile(r"E\d+")
 BEFORE_FIX = re.compile(r"^exit (-?\d+) at ([0-9a-f]{7,40})\b")
 COMMAND = re.compile(r"`[ \t]*[^`\s][^`]*`")
 HYPOTHESIS = re.compile(r"### (H\d+):[ \t]*\S.*$")
 HYPOTHESIS_ID = re.compile(r"\bH\d+\b")
+SECRET_PATTERN = re.compile(
+    r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"|://[^/\s:@]*:(?!<redacted>@)[^/\s@]+@"
+    r"|(?i:\b(?:[a-z0-9]+[_-])*"
+    r"(?:authorization|password|passwd|secret(?:[_-](?:access[_-])?key)?|token|(?:api|private)[_-]?key|cookie))"
+    r"""["'`*]*[ \t]*[:=][ \t*]*["'`]?(?!<redacted>(?:$|[\s"'`,;}\])]))[^\s"'`,;*}\])]"""
+)
 SCOPES = ("fix", "analysis")
 FIX_OUTCOMES = {"fixed", "fixed-unverified", "fix-failed"}
 NO_FIX_OUTCOMES = {"diagnosed", "unresolved", "needs-plan"}
@@ -146,6 +153,7 @@ def start(repo: Path, scope: str, title: str, today: date | None = None) -> dict
     head = _head(repo)
     branch = _git_line(repo, "branch", "--show-current")
     today = today or date.today()
+    title = " ".join(title.split())
     name = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60].rstrip("-") or "problem"
     stem = f"{today.isoformat()}-{name}"
     directory = _inside_repo(repo, Path("docs/debugging"))
@@ -382,6 +390,15 @@ def check(repo: Path, report: Path) -> dict:
     except (OSError, UnicodeDecodeError) as error:
         raise ValueError(f"Report could not be read: {report}: {error}") from error
 
+    # Scan before parsing: fenced logs can contain secrets, and validation may quote report text.
+    secret_problems = [
+        f"Line {number} looks like a secret: replace the value with <redacted>."
+        for number, line in enumerate(text.split("\n"), 1)
+        if SECRET_PATTERN.search(line)
+    ]
+    if secret_problems:
+        return {"outcome": "", "problems": secret_problems, "redaction_required": True}
+
     visible = _without_fences(text)
     header, sections, nonempty = _sections(text, visible)
     fields = _fields(header)
@@ -441,7 +458,7 @@ def main(argv: list[str]) -> int:
     start_parser = commands.add_parser("start")
     start_parser.add_argument("repo", type=Path)
     start_parser.add_argument("--scope", choices=SCOPES, required=True)
-    start_parser.add_argument("title")
+    start_parser.add_argument("--title-file", type=Path, required=True, help="UTF-8 file with the redacted title")
     check_parser = commands.add_parser("check")
     check_parser.add_argument("repo", type=Path)
     check_parser.add_argument("report", type=Path)
@@ -449,7 +466,10 @@ def main(argv: list[str]) -> int:
 
     try:
         if args.command == "start":
-            result = start(args.repo, args.scope, args.title)
+            lines = args.title_file.read_text(encoding="utf-8").splitlines()
+            if len(lines) != 1 or not lines[0].strip():
+                raise ValueError("Title file must contain one non-empty line.")
+            result = start(args.repo, args.scope, lines[0])
         else:
             result = check(args.repo, args.report)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
@@ -457,7 +477,7 @@ def main(argv: list[str]) -> int:
         return 2
 
     print(json.dumps(result))
-    return 0
+    return 1 if result.get("redaction_required") else 0
 
 
 if __name__ == "__main__":

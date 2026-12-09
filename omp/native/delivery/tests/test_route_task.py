@@ -503,11 +503,12 @@ unknown
 class DebugPlanTest(RoutingFixture):
     def test_complete_debug_plan_passes_check(self) -> None:
         for scope in ("fix", "analysis"):
-            with self.subTest(scope=scope):
-                plan = DEBUG_PLAN.replace("**Scope:** fix", f"**Scope:** {scope}")
-                result = check(self.root, plan)
-                self.assertIs(result["debug"], True)
-                self.assertEqual(result, {"tasks": 0, "problems": [], "no_files": [], "debug": True})
+            for newline in ("\n", "\r\n"):
+                with self.subTest(scope=scope, newline=newline):
+                    plan = DEBUG_PLAN.replace("**Scope:** fix", f"**Scope:** {scope}").replace("\n", newline)
+                    result = check(self.root, plan)
+                    self.assertIs(result["debug"], True)
+                    self.assertEqual(result, {"tasks": 0, "problems": [], "no_files": [], "debug": True})
 
     def test_missing_scope_and_section_and_empty_section_are_reported_in_order(self) -> None:
         plan = DEBUG_PLAN.replace("**Scope:** fix", "").replace(
@@ -525,6 +526,12 @@ class DebugPlanTest(RoutingFixture):
         cli = self.run_router("check", str(self.root), "invalid-debug-plan.md")
         self.assertEqual(cli.returncode, 0, cli.stderr)
         self.assertEqual(json.loads(cli.stdout), result)
+
+    def test_whitespace_only_section_is_empty_with_crlf(self) -> None:
+        plan = DEBUG_PLAN.replace("## Reproduction\nunknown\n", "## Reproduction\n \t\n")
+        self.assertEqual(check(self.root, plan.replace("\n", "\r\n"))["problems"], [
+            "Debug plan: the '## Reproduction' section is empty.",
+        ])
 
     def test_debug_title_with_valid_task_is_a_task_plan(self) -> None:
         plan = """# Debug: x
