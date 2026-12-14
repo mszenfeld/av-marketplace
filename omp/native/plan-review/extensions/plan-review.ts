@@ -7,18 +7,18 @@
  *   with read-only tools over the plan file, and returns its findings to the agent.
  * - While the reviewer runs, the tool reports its round and elapsed time every PROGRESS_INTERVAL_MS.
  * - `propose` (the tool, the command in `bash`, or a `write` of the slug to `xd://propose`): blocked until a review
- *   found no blockers in the current plan text, the review could not run for that text, its run was aborted with OMP's
- *   user-interrupt reason (Esc, leaving plan mode, an RPC or ACP cancel, or an extension's ctx.abort()). A run that
- *   fails or times out counts as one of MAX_ROUNDS runs; after them only the last round's reviewed text, with its
- *   findings section, reaches approval.
- * - Open findings: a review without blockers writes its concerns, and a last round with blockers its blockers and
- *   concerns, to a `## Open review findings` section at the end of the plan file, which the approval dialog shows.
- *   Every review attempt first removes that section; the recorded hash covers the file with the new section. Only a
- *   plan file whose real path lies in the session's `local://` directory is written, and never one edited while the
- *   reviewer ran.
- * - After the last round, plan_review runs no reviewer: it restores the reviewed text and lists later changes as
- *   unreviewed `[edit]` findings for the user to decide on at approval.
- * - State: each plan file's rounds, hash, outcome and reviewed text are saved in `plan-review-state.json` in the session's
+ *   found no blockers in the current plan text, its run was aborted with OMP's user-interrupt reason (Esc, leaving
+ *   plan mode, an RPC or ACP cancel, or an extension's ctx.abort()), or MAX_ROUNDS rounds are used. A run that fails
+ *   or times out uses its round and keeps `propose` blocked like a review with blockers; after the rounds only the
+ *   last round's text, with its findings section, reaches approval.
+ * - Open findings: a review without blockers writes its concerns, a last round with blockers its blockers and
+ *   concerns, and a last round that could not run an `[unreviewed]` item, to a `## Open review findings` section at
+ *   the end of the plan file, which the approval dialog shows. Every review attempt first removes that section; the
+ *   recorded hash covers the file with the new section. Only a plan file whose real path lies in the session's
+ *   `local://` directory is written, and never one edited while the reviewer ran.
+ * - After the last round, plan_review runs no reviewer: it restores the text from the last round and lists later
+ *   changes as unreviewed `[edit]` findings for the user to decide on at approval.
+ * - State: each plan file's rounds, hash, outcome and text are saved in `plan-review-state.json` in the session's
  *   artifacts directory, so restarting OMP and resuming the session does not reset its rounds. Approval ends that plan's
  *   review cycle and clears its state; reusing the file starts fresh rounds. A session without a session file keeps this
  *   state only in the process.
@@ -118,7 +118,7 @@ type ReviewRecord = {
 
 const PLAN_REVIEW_PROMPT = `# Plan review
 
-This session has the plan-review plugin: a reviewer model checks every plan before it goes to approval. When the plan file is ready, run \`plan_review <slug>\` with the slug you will submit to \`propose\`. Only blockers request another round. When a review reports a blocker, resolve every blocker and concern it reports in the plan file, or state in the plan why a finding does not apply, then run the review again. A review without blockers approves the plan: if it reports concerns, the plugin lists them in a \`${OPEN_FINDINGS_HEADING}\` section at the end of the plan file, where the user decides on them in the approval dialog. Propose the plan without revising it for those concerns, and never write or edit that section yourself. \`propose\` is blocked until a review finds no blockers in the current plan text or ${MAX_ROUNDS} review rounds are used; when the last round still finds blockers, the plugin lists its blockers and concerns in the same section. After the last round, \`propose\` accepts only the text that round reviewed, so do not edit the plan after it. If you do, run \`plan_review <slug>\` again: no reviewer runs; the plugin restores the reviewed text and lists your edits in that section, unreviewed. If the user cancels a running review (Esc), do not review that unchanged plan text again unless the user asks: run \`propose <slug>\` when the user wants the plan proposed, and that text goes to approval unreviewed. Until the rounds are used, review the plan again after any edit. Here \`propose\` means however your plan-mode instructions submit the slug for approval: the \`propose\` tool, a \`propose <slug>\` command, or a \`write\` of the slug to \`xd://propose\`; the plugin checks each of them.`;
+This session has the plan-review plugin: a reviewer model checks every plan before it goes to approval. When the plan file is ready, run \`plan_review <slug>\` with the slug you will submit to \`propose\`. Only blockers, or a review round that could not run, request another round. When a review reports a blocker, resolve every blocker and concern it reports in the plan file, or state in the plan why a finding does not apply, then run the review again. A review without blockers approves the plan: if it reports concerns, the plugin lists them in a \`${OPEN_FINDINGS_HEADING}\` section at the end of the plan file, where the user decides on them in the approval dialog. Propose the plan without revising it for those concerns, and never write or edit that section yourself. \`propose\` is blocked until a review finds no blockers in the current plan text or ${MAX_ROUNDS} review rounds are used; when the last round still finds blockers, the plugin lists its blockers and concerns in the same section. When the last round cannot run, the plugin marks the plan unreviewed in that section. After the last round, \`propose\` accepts only the text from that round, so do not edit the plan after it. If you do, run \`plan_review <slug>\` again: no reviewer runs; the plugin restores the text from the last round and lists your edits in that section, unreviewed. If the user cancels a running review (Esc), do not review that unchanged plan text again unless the user asks: run \`propose <slug>\` when the user wants the plan proposed, and that text goes to approval unreviewed. Until the rounds are used, review the plan again after any edit. Here \`propose\` means however your plan-mode instructions submit the slug for approval: the \`propose\` tool, a \`propose <slug>\` command, or a \`write\` of the slug to \`xd://propose\`; the plugin checks each of them.`;
 
 const REVIEWER_PROMPT = `You review an implementation plan before a human approves it. The plan is quoted below; the repository is the current directory.
 
@@ -276,8 +276,11 @@ function sha256(text: string): string {
 
 /** One finding as a list item; line breaks inside the reviewer's text are folded so the item stays one line. */
 function formatFinding({ severity, location, issue, fix }: Finding): string {
-	const item = `- [${severity}]${location ? ` ${location}:` : ""} ${issue}${fix ? ` Fix: ${fix}` : ""}`;
-	return item.split(/[\r\n\u2028\u2029]/).map(line => line.trim()).filter(Boolean).join(" ");
+	return oneLine(`- [${severity}]${location ? ` ${location}:` : ""} ${issue}${fix ? ` Fix: ${fix}` : ""}`);
+}
+
+function oneLine(text: string): string {
+	return text.split(/[\r\n\u2028\u2029]/).map(line => line.trim()).filter(Boolean).join(" ");
 }
 
 /** Track the fence enclosing a line, using the same rules when removing and appending findings. */
@@ -323,7 +326,36 @@ function withOpenFindings(body: string, block: string): string {
 	return `${closed}\n\n${OPEN_FINDINGS_HEADING}\n\n${block}\n`;
 }
 
-const EDITS_INTRO = `The planner changed the plan after Plan Review's last round (${MAX_ROUNDS} of ${MAX_ROUNDS}). The plan-review plugin restored the text that round reviewed and lists those changes here, unreviewed: decide on them when you approve the plan.`;
+type Annotation = { written: boolean; changed: boolean; failure: string | undefined; snapshot: string };
+
+/**
+ * Append `block` only to a session-local plan file that still holds `body` at the same real path.
+ * The snapshot is the annotated text after a write or a concurrent change (for later restoration),
+ * or `body` when the file is outside the session's local directory or the write fails.
+ */
+async function annotate(writable: string | undefined, body: string, block: string): Promise<Annotation> {
+	if (!writable) return { written: false, changed: false, failure: undefined, snapshot: body };
+	const annotated = withOpenFindings(body, block);
+	if (!(await stillHolds(writable, body))) return { written: false, changed: true, failure: undefined, snapshot: annotated };
+	try {
+		await Bun.write(writable, annotated);
+		return { written: true, changed: false, failure: undefined, snapshot: annotated };
+	} catch (error) {
+		return { written: false, changed: false, failure: String(error), snapshot: body };
+	}
+}
+
+const EDITS_INTRO = `The planner changed the plan after Plan Review's last round (${MAX_ROUNDS} of ${MAX_ROUNDS}). The plan-review plugin restored the text from the last round and lists those changes here, unreviewed: decide on them when you approve the plan.`;
+
+/** The open findings intro of a last round that could not run. */
+function unreviewedIntro(round: number): string {
+	return `Plan Review could not run in its last round (${round} of ${MAX_ROUNDS}). That round returned no usable review: decide on the plan when you approve it. The plan-review plugin wrote this section; any later review of the plan replaces it.`;
+}
+
+/** `reason` is a plugin-defined summary, never a raw failure diagnostic. */
+function unreviewedItem(round: number, reason: string): string {
+	return oneLine(`- [unreviewed] Plan: Plan Review could not run in round ${round} of ${MAX_ROUNDS}, so that round returned no usable review. Reason: ${reason}`);
+}
 
 /** Format native line-diff runs as one Delivery finding per contiguous change, outside fenced example headings. */
 function planEdits(before: string, after: string): string[] {
@@ -667,7 +699,7 @@ export default function planReviewExtension(pi: ExtensionAPI): void {
 		name: "plan_review",
 		label: "Plan Review",
 		description:
-			"Review a plan-mode plan with the advisor-role model before proposing it. Pass the slug you will submit to `propose`; returns blockers, concerns and nits. Only blockers keep `propose` blocked; the concerns of a review without blockers go to approval in the plan file. After the last round it runs no reviewer: it restores the text that round reviewed and lists any later edit in the plan file.",
+			"Review a plan-mode plan with the advisor-role model before proposing it. Pass the slug you will submit to `propose`; returns blockers, concerns and nits. Only blockers, or a round whose reviewer could not run, keep `propose` blocked; the concerns of a review without blockers go to approval in the plan file. After the last round it runs no reviewer: it restores the text from that round and lists any later edit in the plan file.",
 		parameters: pi.zod.object({
 			title: pi.zod.string().describe("Plan slug, the same text you submit to `propose`"),
 		}),
@@ -725,8 +757,8 @@ export default function planReviewExtension(pi: ExtensionAPI): void {
 								record.proposeSha256 = hash;
 								return textResult(
 									edits.length > 0
-										? `All ${MAX_ROUNDS} plan review rounds for ${plan.url} are used, and the plan changed after the last one. The plugin restored the text that round reviewed and listed your ${edits.length} later ${edits.length === 1 ? "edit" : "edits"} in the "${OPEN_FINDINGS_HEADING}" section at the end of ${plan.url}, unreviewed; the user decides on them in the approval dialog. Do not edit the plan again. Run \`propose ${slugWord}\`.`
-										: `All ${MAX_ROUNDS} plan review rounds for ${plan.url} are used, and only its "${OPEN_FINDINGS_HEADING}" section changed after the last one; only the plugin writes that section. The plugin restored the text that round reviewed. Do not edit the plan again. Run \`propose ${slugWord}\`.`,
+										? `All ${MAX_ROUNDS} plan review rounds for ${plan.url} are used, and the plan changed after the last one. The plugin restored the text from the last round and listed your ${edits.length} later ${edits.length === 1 ? "edit" : "edits"} in the "${OPEN_FINDINGS_HEADING}" section at the end of ${plan.url}, unreviewed; the user decides on them in the approval dialog. Do not edit the plan again. Run \`propose ${slugWord}\`.`
+										: `All ${MAX_ROUNDS} plan review rounds for ${plan.url} are used, and only its "${OPEN_FINDINGS_HEADING}" section changed after the last one; only the plugin writes that section. The plugin restored the text from the last round. Do not edit the plan again. Run \`propose ${slugWord}\`.`,
 									{ url: plan.url, rounds, edits: edits.length, restored: true },
 								);
 							}
@@ -735,7 +767,7 @@ export default function planReviewExtension(pi: ExtensionAPI): void {
 						}
 					}
 					return textResult(
-						`All ${MAX_ROUNDS} plan review rounds for ${plan.url} are used, and the plan changed after the last one. ${reason}, so undo these edits in ${plan.url} until it holds the text that round reviewed, then run \`propose ${slugWord}\`; tell the user about any edit you still want:\n\n${edits.join("\n")}`,
+						`All ${MAX_ROUNDS} plan review rounds for ${plan.url} are used, and the plan changed after the last one. ${reason}, so undo these edits in ${plan.url} until it holds the text from the last round, then run \`propose ${slugWord}\`; tell the user about any edit you still want:\n\n${edits.join("\n")}`,
 						{ url: plan.url, rounds, edits: edits.length, restored: false },
 					);
 				}
@@ -765,14 +797,31 @@ export default function planReviewExtension(pi: ExtensionAPI): void {
 					);
 				}
 				record.round = round;
-				const unavailable = async (reason: string) => {
-					await storeReview(plan.url, { hash, outcome: "unavailable", rounds: round, text: body }, ctx);
+				const unavailable = async (reason: string, diagnostic = reason) => {
 					record.outcome = "unavailable";
-					record.reason = reason;
-					record.proposeSha256 = hash;
-					ctx.ui.notify(`Plan review could not run (round ${round} of ${MAX_ROUNDS}); the plan goes to approval unreviewed.\n${reason}`, "warning");
+					record.reason = diagnostic;
+					if (round < MAX_ROUNDS) {
+						await storeReview(plan.url, { hash, outcome: "unavailable", rounds: round, text: body }, ctx);
+						record.proposeSha256 = hash;
+						ctx.ui.notify(`Plan review could not run (round ${round} of ${MAX_ROUNDS}); the plan needs another review round.\n${diagnostic}`, "warning");
+						return textResult(
+							`Plan review could not run (round ${round} of ${MAX_ROUNDS}). Run \`plan_review ${slugWord}\` again: \`propose\` stays blocked until a review finds no blockers in the plan or all ${MAX_ROUNDS} rounds are used.\n${diagnostic}`,
+							{ url: plan.url, round, outcome: "unavailable" },
+						);
+					}
+					const item = unreviewedItem(round, reason);
+					const { written, changed, failure, snapshot } = await annotate(writable, body, `${unreviewedIntro(round)}\n\n${item}`);
+					const gateHash = sha256(snapshot);
+					await storeReview(plan.url, { hash: gateHash, outcome: "unavailable", rounds: round, text: snapshot }, ctx);
+					record.proposeSha256 = changed ? null : gateHash;
+					ctx.ui.notify(`Plan review could not run in its last round (${round} of ${MAX_ROUNDS}); the plan goes to approval unreviewed.\n${diagnostic}`, "warning");
+					const next = written
+						? `The plugin marked the plan unreviewed in the "${OPEN_FINDINGS_HEADING}" section at the end of ${plan.url}, where the user decides on it in the approval dialog. Do not edit ${plan.url} any more; after an edit, run \`plan_review ${slugWord}\`, which runs no reviewer, restores this text and lists your edit in that section. Run \`propose ${slugWord}\`.`
+						: changed
+							? `${plan.url} changed while the review ran, so the plugin did not mark it unreviewed, and all ${MAX_ROUNDS} review rounds are used. Run \`plan_review ${slugWord}\`: no reviewer runs; the plugin restores the text from the last round, marked unreviewed, and lists your edit in the "${OPEN_FINDINGS_HEADING}" section. Then run \`propose ${slugWord}\`.`
+							: `${plan.url} does not mark the plan unreviewed: ${failure === undefined ? "the plugin writes only plan files stored in this session's local:// directory" : `the plugin could not write it (${failure})`}. Tell the user that the last round returned no usable review, then run \`propose ${slugWord}\`. Do not edit ${plan.url} any more.`;
 					return textResult(
-						`Plan review could not run (round ${round} of ${MAX_ROUNDS}); run \`propose ${slugWord}\`, the plan goes to approval unreviewed.\n${reason}`,
+						`Plan review could not run (round ${round} of ${MAX_ROUNDS}), the last round; the plan goes to approval unreviewed.\n${reason}\n\n${item}\n\n${next}`,
 						{ url: plan.url, round, outcome: "unavailable" },
 					);
 				};
@@ -813,7 +862,7 @@ export default function planReviewExtension(pi: ExtensionAPI): void {
 					});
 				} catch (error) {
 					if (signal?.aborted) throw await cancelled();
-					return await unavailable(`${String(error)}.`);
+					return await unavailable("the reviewer process could not run.", `${String(error)}.`);
 				} finally {
 					clearInterval(heartbeat);
 				}
@@ -825,11 +874,14 @@ export default function planReviewExtension(pi: ExtensionAPI): void {
 				}
 				if (signal?.aborted) throw await cancelled();
 				if (result.killed) return await unavailable(`the reviewer did not finish within ${REVIEW_TIMEOUT_MS / 60_000} minutes.`);
-				if (result.code !== 0) return await unavailable(`the reviewer exited with code ${result.code}: ${result.stderr.trim().slice(-500)}`);
-				if (!answer) return await unavailable(`the reviewer's output has no final answer: ${result.stdout.trim().slice(-500)}`);
+				if (result.code !== 0) {
+					const exit = `the reviewer exited with code ${result.code}`;
+					return await unavailable(`${exit}.`, `${exit}: ${result.stderr.trim().slice(-500)}`);
+				}
+				if (!answer) return await unavailable("the reviewer's output has no final answer.", `the reviewer's output has no final answer: ${result.stdout.trim().slice(-500)}`);
 				const { reviewer, text } = answer;
 				const findings = parseFindings(text);
-				if (!findings) return await unavailable(`${reviewer}'s answer is not the expected JSON: ${text.trim().slice(0, 500)}`);
+				if (!findings) return await unavailable("the reviewer's answer is not the expected JSON.", `${reviewer}'s answer is not the expected JSON: ${text.trim().slice(0, 500)}`);
 				record.findings = findings;
 
 				const blocked = findings.some(finding => finding.severity === "blocker");
@@ -838,32 +890,18 @@ export default function planReviewExtension(pi: ExtensionAPI): void {
 				const last = round >= MAX_ROUNDS;
 				const lastRound = blocked && last;
 				const open = lastRound ? findings.filter(finding => finding.severity !== "nit") : outcome === "approve-with-concerns" ? concerns : [];
-				let reviewed = body;
-				let listed = false;
-				let changed = false;
-				let annotated: string | undefined;
-				let unlisted = "the plugin writes open findings only into plan files stored in this session's local:// directory";
-				if (open.length > 0 && writable) {
-					const by = `Plan Review (${reviewer}, round ${round} of ${MAX_ROUNDS})`;
-					const intro = lastRound
-						? `${by} still found blockers in its last round. These findings remain open: decide on them when you approve the plan. The plan-review plugin wrote this section; any later review of the plan replaces it.`
-						: `${by} found no blockers. These concerns remain open and do not block approval: decide on them when you approve the plan. The plan-review plugin wrote this section; any later review of the plan replaces it.`;
-					annotated = withOpenFindings(body, `${intro}\n\n${open.map(formatFinding).join("\n")}`);
-					// The review can run for minutes: never overwrite an edit made meanwhile, nor write through a swapped-in symlink.
-					if (await stillHolds(writable, body)) {
-						try {
-							await Bun.write(writable, annotated);
-							reviewed = annotated;
-							listed = true;
-						} catch (error) {
-							unlisted = `the plugin could not write them (${String(error)})`;
-						}
-					} else {
-						changed = true;
-					}
-				}
-				// Keep the canonical snapshot's hash usable for byte-exact restoration after a concurrent edit.
-				const snapshot = changed ? (annotated ?? body) : reviewed;
+				const by = `Plan Review (${reviewer}, round ${round} of ${MAX_ROUNDS})`;
+				const intro = lastRound
+					? `${by} still found blockers in its last round. These findings remain open: decide on them when you approve the plan. The plan-review plugin wrote this section; any later review of the plan replaces it.`
+					: `${by} found no blockers. These concerns remain open and do not block approval: decide on them when you approve the plan. The plan-review plugin wrote this section; any later review of the plan replaces it.`;
+				const { written: listed, changed, failure, snapshot } =
+					open.length > 0
+						? await annotate(writable, body, `${intro}\n\n${open.map(formatFinding).join("\n")}`)
+						: { written: false, changed: false, failure: undefined, snapshot: body };
+				const unlisted =
+					failure === undefined
+						? "the plugin writes open findings only into plan files stored in this session's local:// directory"
+						: `the plugin could not write them (${failure})`;
 				const gateHash = sha256(snapshot);
 				await storeReview(plan.url, { hash: gateHash, outcome, rounds: round, text: snapshot }, ctx);
 				record.outcome = outcome;
@@ -934,23 +972,30 @@ export default function planReviewExtension(pi: ExtensionAPI): void {
 		const hash = sha256(plan.content);
 		const review = (await sessionReviews(ctx)).get(plan.url);
 		const used = review !== undefined && review.rounds >= MAX_ROUNDS;
-		if (review?.hash === hash && review.outcome !== "revise") return undefined;
+		if (review?.hash === hash && review.outcome !== "revise" && review.outcome !== "unavailable") return undefined;
 		if (review?.hash === hash && used) {
-			ctx.ui.notify(`Plan review: the last of the ${MAX_ROUNDS} review rounds still found blockers; the plan goes to approval with them open.`, "warning");
+			ctx.ui.notify(
+				review.outcome === "unavailable"
+					? `Plan review: the last of the ${MAX_ROUNDS} review rounds could not run; the plan goes to approval unreviewed.`
+					: `Plan review: the last of the ${MAX_ROUNDS} review rounds still found blockers; the plan goes to approval with them open.`,
+				"warning",
+			);
 			return undefined;
 		}
 		const slugWord = commandWord(plan.slug);
 		if (used)
 			return {
 				block: true,
-				reason: `All ${MAX_ROUNDS} review rounds of ${plan.url} are used and the plan changed after the last one, so its current text has no review. Run \`plan_review ${slugWord}\`: no reviewer runs; the plugin restores the text that round reviewed and lists your later edits in the "${OPEN_FINDINGS_HEADING}" section. Then run \`propose ${slugWord}\` again.`,
+				reason: `All ${MAX_ROUNDS} review rounds of ${plan.url} are used and the plan changed after the last one, so its current text has no review. Run \`plan_review ${slugWord}\`: no reviewer runs; the plugin restores the text from the last round and lists your later edits in the "${OPEN_FINDINGS_HEADING}" section. Then run \`propose ${slugWord}\` again.`,
 			};
 		const next = `run \`plan_review ${slugWord}\``;
 		return {
 			block: true,
 			reason:
 				review?.hash === hash
-					? `Plan review requested changes (round ${review.rounds} of ${MAX_ROUNDS}) and the plan has not changed since. Resolve every blocker and concern in the plan file, or state in the plan why one does not apply, then ${next} again.`
+					? review.outcome === "unavailable"
+						? `Plan review could not run (round ${review.rounds} of ${MAX_ROUNDS}) and returned no usable review: ${next} again, then run \`propose ${slugWord}\` again.`
+						: `Plan review requested changes (round ${review.rounds} of ${MAX_ROUNDS}) and the plan has not changed since. Resolve every blocker and concern in the plan file, or state in the plan why one does not apply, then ${next} again.`
 					: `${review ? "The plan changed since its last review." : "This plan has not been reviewed."} Before proposing it, ${next} and follow its result, then run \`propose ${slugWord}\` again.`,
 		};
 	});
