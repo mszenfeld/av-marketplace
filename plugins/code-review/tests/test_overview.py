@@ -715,6 +715,40 @@ x
                     self.assertEqual(error.exception.code, 404)
 
     @unittest.skipUnless(hasattr(os, "fork"), "serve requires fork")
+    def test_serve_keeps_playwright_output_out_of_git(self) -> None:
+        self.put("docs/reviews/overviews/a.html", "<h1>Local page</h1>\n")
+        server = json.loads(self.cli("serve", "--repo", self.repo, "--ttl", "120"))
+        self.addCleanup(os.kill, server["pid"], signal.SIGTERM)
+        self.assertEqual(server["browser_output"], {"dir": ".playwright-mcp", "ignored": True})
+        self.put(".playwright-mcp/page-1.yml", "- heading\n")
+        self.put(".playwright-mcp/element-1.png", "png\n")
+        status = self.git("status", "--porcelain", "--untracked-files=all")
+        self.assertNotIn(".playwright-mcp", status)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "serve requires fork")
+    def test_serve_ignores_new_playwright_files_beside_tracked_ones(self) -> None:
+        self.put(".playwright-mcp/console-1.log", "committed by accident\n")
+        self.commit("Track a browser log")
+        self.put("docs/reviews/overviews/a.html", "<h1>Local page</h1>\n")
+        server = json.loads(self.cli("serve", "--repo", self.repo, "--ttl", "120"))
+        self.addCleanup(os.kill, server["pid"], signal.SIGTERM)
+        self.assertEqual(server["browser_output"], {"dir": ".playwright-mcp", "ignored": True})
+        self.put(".playwright-mcp/page-1.png", "png\n")
+        self.assertNotIn(".playwright-mcp", self.git("status", "--porcelain", "--untracked-files=all"))
+        self.assertEqual(self.git("ls-files", ".playwright-mcp"), ".playwright-mcp/console-1.log")
+
+    @unittest.skipUnless(hasattr(os, "fork"), "serve requires fork")
+    def test_serve_keeps_an_existing_playwright_gitignore(self) -> None:
+        rules = "*.log\n"
+        self.put(".playwright-mcp/.gitignore", rules)
+        self.commit("Ignore browser logs only")
+        self.put("docs/reviews/overviews/a.html", "<h1>Local page</h1>\n")
+        server = json.loads(self.cli("serve", "--repo", self.repo, "--ttl", "120"))
+        self.addCleanup(os.kill, server["pid"], signal.SIGTERM)
+        self.assertEqual(server["browser_output"], {"dir": ".playwright-mcp", "ignored": False})
+        self.assertEqual((self.repo / ".playwright-mcp/.gitignore").read_text(encoding="utf-8"), rules)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "serve requires fork")
     def test_serve_requires_one_loopback_host_with_its_port(self) -> None:
         self.put("docs/reviews/overviews/a.html", "<h1>Local page</h1>\n")
         server = json.loads(self.cli("serve", "--repo", self.repo, "--ttl", "120"))

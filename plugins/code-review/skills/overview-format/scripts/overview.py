@@ -30,6 +30,11 @@ from urllib.parse import unquote, urlsplit
 ARTIFACT_DIRS = ("docs/plans/", "docs/reviews/", "docs/testing/", "docs/superpowers/")
 OUTPUT_DIR = Path("docs/reviews/overviews")
 IGNORE_TEXT = "# Created by /code-review:overview: change overviews stay local and are never committed.\n*\n"
+# Playwright MCP's default output directory: it saves screenshots and page snapshots there.
+BROWSER_OUTPUT_DIR = Path(".playwright-mcp")
+BROWSER_IGNORE_TEXT = (
+    "# Created by /code-review:overview: the render check's screenshots and page snapshots stay local.\n*\n"
+)
 SHORT_MAX_FILES = 3
 SHORT_MAX_LINES = 50
 FULL_IDS = ("summary", "toc", "why", "what", "rules", "policies", "changes", "evidence", "risks", "undo",
@@ -1160,6 +1165,30 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         return None
 
 
+def ignore_browser_output(repo: Path) -> bool:
+    """Give Playwright MCP's output directory its own .gitignore unless it has one.
+
+    Files git already tracks there stay tracked. Returns whether git ignores the files the browser writes there.
+    """
+    def ignored() -> bool:
+        probe = (BROWSER_OUTPUT_DIR / "page.png").as_posix()
+        return subprocess.run(["git", "check-ignore", "-q", "--", probe],
+                              cwd=repo, capture_output=True, check=False).returncode == 0
+
+    if ignored():
+        return True
+    directory = repo / BROWSER_OUTPUT_DIR
+    if not os.path.lexists(directory):
+        directory.mkdir()
+    if directory.is_dir() and not directory.is_symlink():
+        try:
+            with (directory / ".gitignore").open("x", encoding="utf-8") as ignore:
+                ignore.write(BROWSER_IGNORE_TEXT)
+        except FileExistsError:
+            pass
+    return ignored()
+
+
 def serve(repo: Path, ttl: int) -> dict[str, object]:
     if not hasattr(os, "fork"):
         raise OverviewError("serve requires os.fork")
@@ -1168,6 +1197,7 @@ def serve(repo: Path, ttl: int) -> dict[str, object]:
         raise OverviewError(f"serve requires an existing {OUTPUT_DIR}/ directory")
     if not 1 <= ttl <= 3600:
         raise OverviewError("--ttl must be between 1 and 3600 seconds")
+    browser_output = {"dir": BROWSER_OUTPUT_DIR.as_posix(), "ignored": ignore_browser_output(repo)}
 
     handler = partial(PreviewHandler, directory=str(directory))
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
@@ -1205,7 +1235,7 @@ def serve(repo: Path, ttl: int) -> dict[str, object]:
         if not ready:
             os.waitpid(pid, 0)
             raise OverviewError("preview server did not start")
-        return {"url": f"http://127.0.0.1:{server.server_port}/", "pid": pid}
+        return {"url": f"http://127.0.0.1:{server.server_port}/", "pid": pid, "browser_output": browser_output}
 
 
 class Parser(argparse.ArgumentParser):
