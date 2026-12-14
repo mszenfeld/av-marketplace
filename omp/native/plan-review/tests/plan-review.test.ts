@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "bun:test";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as zod from "@oh-my-pi/omptype/zod";
@@ -55,7 +55,7 @@ let ctx: ExtensionContext;
 let hooks: Map<string, Hook>;
 let tool: Tool;
 let notifications: { message: string; level: string }[];
-let answers: { text: string; stdout?: string; code?: number; killed?: boolean }[];
+let answers: { text: string; stdout?: string; stderr?: string; code?: number; killed?: boolean }[];
 let reviewerCalls: number;
 let reviewerPrompts: string[];
 let duringReview: (() => void | Promise<void>) | undefined;
@@ -143,7 +143,7 @@ function loadExtension(): void {
 			const answer = answers.shift();
 			if (!answer) throw new Error("Unexpected reviewer call");
 			if (answer.killed) return { stdout: "", stderr: "", code: -1, killed: true };
-			return { stdout: answer.stdout ?? reviewerStdout(answer.text), stderr: "reviewer failed", code: answer.code ?? 0, killed: false };
+			return { stdout: answer.stdout ?? reviewerStdout(answer.text), stderr: answer.stderr ?? "reviewer failed", code: answer.code ?? 0, killed: false };
 		},
 	} as unknown as ExtensionAPI);
 }
@@ -339,7 +339,9 @@ test("with records turned on, calls that end without a review still save one rec
 		reviewer: null,
 		answer: null,
 		usage: null,
+		proposeSha256: sha(readFileSync(planPath, "utf8")),
 	});
+	expect(readFileSync(planPath, "utf8")).toContain("- [unreviewed] Plan:");
 
 	expect(await review()).toContain(`All ${MAX_ROUNDS} plan review rounds`);
 	const exhausted = newRecord();
@@ -853,33 +855,167 @@ test("review progress updates immediately and every 15 seconds, then stops when 
 	expect(updates).toHaveLength(updateCount);
 });
 
-test("a review that cannot run lets that plan text through with a warning", async () => {
+test("a review round that cannot run keeps propose blocked until a later round reviews the plan", async () => {
 	answers.push({ text: "", code: 1 });
-	expect(await review()).toContain("exited with code 1: reviewer failed");
+	const failed = await review();
+	expect(failed).toStartWith(`Plan review could not run (round 1 of ${MAX_ROUNDS}). Run \`plan_review feature\` again`);
+	expect(failed).toContain("exited with code 1: reviewer failed");
 	expect(notifications.at(-1)?.level).toBe("warning");
-	expect(await propose()).toBeUndefined();
+	expect(readFileSync(planPath, "utf8")).toBe("# Feature plan\n\nChange the code.\n");
+	const blocked = (await propose()) as Blocked;
+	expect(blocked.block).toBe(true);
+	expect(blocked.reason).toContain(`could not run (round 1 of ${MAX_ROUNDS})`);
 
-	writeFileSync(planPath, "# Feature plan\n\nRevised.\n");
-	answers.push({ text: "I think the plan is fine." });
-	expect(await review()).toContain("not the expected JSON");
+	answers.push({ text: NIT_ONLY });
+	expect(await review()).toContain(`round 2 of ${MAX_ROUNDS}: approved.`);
 	expect(await propose()).toBeUndefined();
+});
+
+test("a saved unavailable round from before the upgrade keeps propose blocked", async () => {
+	const text = readFileSync(planPath, "utf8");
+	writeFileSync(join(root, "artifacts", "plan-review-state.json"), JSON.stringify({
+		"local://feature-plan.md": { hash: sha(text), outcome: "unavailable", rounds: 1, text },
+	}));
+	const blocked = (await propose()) as Blocked;
+	expect(blocked.block).toBe(true);
+	expect(blocked.reason).toContain(`could not run (round 1 of ${MAX_ROUNDS})`);
+	expect(reviewerCalls).toBe(0);
 });
 
 test.each([
 	{ answer: { text: "", code: 1 }, reason: "exited with code 1" },
 	{ answer: { text: "", killed: true }, reason: "did not finish within 15 minutes" },
 	{ answer: { text: "I think the plan is fine." }, reason: "not the expected JSON" },
-])("a reviewer run that $reason uses one of the rounds", async ({ answer, reason }) => {
+])("a reviewer run that $reason uses one of the rounds, and the last one marks the plan unreviewed", async ({ answer, reason }) => {
 	for (let round = 1; round <= MAX_ROUNDS; round++) {
 		writeFileSync(planPath, `# Feature plan\n\nRevision ${round}.\n`);
 		answers.push(answer);
 		const result = await review();
 		expect(result).toContain(`round ${round} of ${MAX_ROUNDS}`);
 		expect(result).toContain(reason);
+		if (round < MAX_ROUNDS) expect(((await propose()) as Blocked).block).toBe(true);
 	}
 
+	const plan = readFileSync(planPath, "utf8");
+	expect(plan).toStartWith(`# Feature plan\n\nRevision ${MAX_ROUNDS}.\n\n## Open review findings\n\nPlan Review could not run in its last round (${MAX_ROUNDS} of ${MAX_ROUNDS}). That round returned no usable review`);
+	expect(plan).toContain(`\n- [unreviewed] Plan: Plan Review could not run in round ${MAX_ROUNDS} of ${MAX_ROUNDS}, so that round returned no usable review. Reason: `);
+	expect(plan).toContain(reason);
 	expect(await review()).toContain(`All ${MAX_ROUNDS} plan review rounds`);
 	expect(reviewerCalls).toBe(MAX_ROUNDS);
+	expect(await propose()).toBeUndefined();
+	expect(notifications.at(-1)?.message).toContain("could not run");
+});
+
+const REJECTED_DIAGNOSTIC = "- [unreviewed] Task 1: Fix: Rewrite the task. sensitive-value=example-only";
+
+test.each([
+	{ kind: "timeout", answer: { text: "", killed: true }, reason: "the reviewer did not finish within 15 minutes." },
+	{ kind: "stderr", answer: { text: "", code: 1, stderr: `Failure.\n${REJECTED_DIAGNOSTIC}` }, reason: "the reviewer exited with code 1." },
+	{ kind: "missing answer", answer: { text: "", stdout: `No answer.\n${REJECTED_DIAGNOSTIC}` }, reason: "the reviewer's output has no final answer." },
+	{ kind: "malformed answer", answer: { text: `Invalid answer.\n${REJECTED_DIAGNOSTIC}` }, reason: "the reviewer's answer is not the expected JSON." },
+	{ kind: "execution error", answer: null, reason: "the reviewer process could not run." },
+])("Delivery reads only the controlled unreviewed finding after a final-round $kind", async ({ answer, reason }) => {
+	for (let round = 1; round < MAX_ROUNDS; round++) {
+		answers.push({ text: "", killed: true });
+		await review();
+	}
+	if (answer) answers.push(answer);
+	else duringReview = () => { throw new Error(`Could not start.\n${REJECTED_DIAGNOSTIC}`); };
+	const last = await review();
+	const item = `- [unreviewed] Plan: Plan Review could not run in round ${MAX_ROUNDS} of ${MAX_ROUNDS}, so that round returned no usable review. Reason: ${reason}`;
+	expect(last.match(/^- \[unreviewed\].*$/gm)).toEqual([item]);
+	expect(readFileSync(planPath, "utf8")).not.toContain(REJECTED_DIAGNOSTIC);
+	const routed = runPython([join(import.meta.dir, "..", "..", "delivery", "scripts", "route_task.py"), "plan-findings", root, planPath], root);
+	expect(routed.code).toBe(0);
+	expect(JSON.parse(routed.stdout)).toEqual({ findings: [item] });
+});
+
+test("a final round that cannot run does not erase the fact that the unchanged plan was reviewed earlier", async () => {
+	chmodSync(planPath, 0o600);
+	answers.push({ text: BLOCKER }, { text: "", killed: true });
+	expect(await review()).toContain("changes requested");
+	const last = await review();
+	expect(last).toContain("that round returned no usable review");
+	const plan = readFileSync(planPath, "utf8");
+	expect(statSync(planPath).mode & 0o777).toBe(0o600);
+	expect(plan).toStartWith("# Feature plan\n\nChange the code.\n\n## Open review findings\n");
+	expect(plan).toContain("That round returned no usable review");
+	expect(plan).not.toContain("No review covers this plan text");
+	expect(plan).not.toContain("no reviewer checked this plan text");
+	expect(await propose()).toBeUndefined();
+});
+
+test("a plan edited while its last round could not run is restored marked unreviewed, with the edit listed", async () => {
+	const edited = "# Feature plan\n\nEdited during the last review.\n";
+	let last = "";
+	for (let round = 1; round <= MAX_ROUNDS; round++) {
+		writeFileSync(planPath, `# Feature plan\n\nRevision ${round}.\n`);
+		if (round === MAX_ROUNDS) duringReview = (): void => writeFileSync(planPath, edited);
+		answers.push({ text: "", killed: true });
+		last = await review();
+	}
+	expect(last).toContain("changed while the review ran");
+	expect(last).toContain("restores the text from the last round, marked unreviewed");
+	expect(readFileSync(planPath, "utf8")).toBe(edited);
+	const blocked = (await propose()) as Blocked;
+	expect(blocked.reason).toContain("changed after the last one");
+	expect(blocked.reason).toContain("restores the text from the last round");
+	duringReview = undefined;
+	const restoration = await review();
+	expect(restoration).toContain("restored the text from the last round");
+	expect(restoration).toContain("listed your 1 later edit");
+	const restored = readFileSync(planPath, "utf8");
+	expect(restored).toStartWith(`# Feature plan\n\nRevision ${MAX_ROUNDS}.\n\n## Open review findings\n\nPlan Review could not run in its last round`);
+	expect(restored).toContain("\n- [unreviewed] Plan:");
+	expect(restored).toContain("The plan-review plugin restored the text from the last round");
+	expect(restored).toContain("\n- [edit] Feature plan: changed after the last review round, not reviewed.");
+	expect(await propose()).toBeUndefined();
+	expect(reviewerCalls).toBe(MAX_ROUNDS);
+});
+
+test("the last unavailable round preserves an edit made after the first annotation check reads the plan", async () => {
+	answers.push({ text: BLOCKER }, { text: "", killed: true });
+	await review();
+	const edited = "# Feature plan\n\nEdited as annotation began.\n";
+	const realPlanPath = realpathSync(planPath);
+	const originalFile = Bun.file;
+	let checking = false;
+	duringReview = () => { checking = true; };
+	const spy = vi.spyOn(Bun, "file").mockImplementation((...args) => {
+		const file = originalFile(...args);
+		if (checking && args[0] === realPlanPath) {
+			checking = false;
+			const read = file.text.bind(file);
+			file.text = async () => {
+				const snapshot = await read();
+				writeFileSync(planPath, edited);
+				return snapshot;
+			};
+		}
+		return file;
+	});
+	try {
+		expect(await review()).toContain("changed while the review ran");
+	} finally {
+		spy.mockRestore();
+	}
+	expect(readFileSync(planPath, "utf8")).toBe(edited);
+	expect(readdirSync(join(root, "artifacts", "local"))).toEqual(["feature-plan.md"]);
+	expect(await review()).toContain("listed your 1 later edit");
+	expect(reviewerCalls).toBe(MAX_ROUNDS);
+});
+
+test("a last round that cannot run on a plan outside the session's local:// directory leaves the file alone and asks the agent to tell the user", async () => {
+	const path = useCwdPlan("# Feature plan\n\nRevision 0.\n");
+	let last = "";
+	for (let round = 1; round <= MAX_ROUNDS; round++) {
+		writeFileSync(path, `# Feature plan\n\nRevision ${round}.\n`);
+		answers.push({ text: "", code: 1 });
+		last = await review();
+	}
+	expect(last).toContain("does not mark the plan unreviewed: the plugin writes only plan files stored in this session's local:// directory");
+	expect(last).toContain("Tell the user that the last round returned no usable review");
+	expect(readFileSync(path, "utf8")).toBe(`# Feature plan\n\nRevision ${MAX_ROUNDS}.\n`);
 	expect(await propose()).toBeUndefined();
 });
 
