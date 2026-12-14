@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "bun:test";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as zod from "@oh-my-pi/omptype/zod";
@@ -931,11 +931,13 @@ test.each([
 });
 
 test("a final round that cannot run does not erase the fact that the unchanged plan was reviewed earlier", async () => {
+	chmodSync(planPath, 0o600);
 	answers.push({ text: BLOCKER }, { text: "", killed: true });
 	expect(await review()).toContain("changes requested");
 	const last = await review();
 	expect(last).toContain("that round returned no usable review");
 	const plan = readFileSync(planPath, "utf8");
+	expect(statSync(planPath).mode & 0o777).toBe(0o600);
 	expect(plan).toStartWith("# Feature plan\n\nChange the code.\n\n## Open review findings\n");
 	expect(plan).toContain("That round returned no usable review");
 	expect(plan).not.toContain("No review covers this plan text");
@@ -968,6 +970,38 @@ test("a plan edited while its last round could not run is restored marked unrevi
 	expect(restored).toContain("The plan-review plugin restored the text from the last round");
 	expect(restored).toContain("\n- [edit] Feature plan: changed after the last review round, not reviewed.");
 	expect(await propose()).toBeUndefined();
+	expect(reviewerCalls).toBe(MAX_ROUNDS);
+});
+
+test("the last unavailable round preserves an edit made after the first annotation check reads the plan", async () => {
+	answers.push({ text: BLOCKER }, { text: "", killed: true });
+	await review();
+	const edited = "# Feature plan\n\nEdited as annotation began.\n";
+	const realPlanPath = realpathSync(planPath);
+	const originalFile = Bun.file;
+	let checking = false;
+	duringReview = () => { checking = true; };
+	const spy = vi.spyOn(Bun, "file").mockImplementation((...args) => {
+		const file = originalFile(...args);
+		if (checking && args[0] === realPlanPath) {
+			checking = false;
+			const read = file.text.bind(file);
+			file.text = async () => {
+				const snapshot = await read();
+				writeFileSync(planPath, edited);
+				return snapshot;
+			};
+		}
+		return file;
+	});
+	try {
+		expect(await review()).toContain("changed while the review ran");
+	} finally {
+		spy.mockRestore();
+	}
+	expect(readFileSync(planPath, "utf8")).toBe(edited);
+	expect(readdirSync(join(root, "artifacts", "local"))).toEqual(["feature-plan.md"]);
+	expect(await review()).toContain("listed your 1 later edit");
 	expect(reviewerCalls).toBe(MAX_ROUNDS);
 });
 

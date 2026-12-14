@@ -29,9 +29,9 @@
  *   or the gate.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
-import { mkdir, rename, rm } from "node:fs/promises";
-import { join, sep } from "node:path";
+import { constants, readFileSync, realpathSync } from "node:fs";
+import { access, mkdir, open, rename, rm, stat } from "node:fs/promises";
+import { dirname, join, sep } from "node:path";
 import type { ContextEvent, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { ExecResult } from "@oh-my-pi/pi-coding-agent/exec/exec";
 import { type LocalProtocolOptions, resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
@@ -330,6 +330,8 @@ type Annotation = { written: boolean; changed: boolean; failure: string | undefi
 
 /**
  * Append `block` only to a session-local plan file that still holds `body` at the same real path.
+ * Stage the replacement before rechecking the plan. The rename is atomic, but an edit that lands between the final
+ * check and rename can still be lost.
  * The snapshot is the annotated text after a write or a concurrent change (for later restoration),
  * or `body` when the file is outside the session's local directory or the write fails.
  */
@@ -337,11 +339,28 @@ async function annotate(writable: string | undefined, body: string, block: strin
 	if (!writable) return { written: false, changed: false, failure: undefined, snapshot: body };
 	const annotated = withOpenFindings(body, block);
 	if (!(await stillHolds(writable, body))) return { written: false, changed: true, failure: undefined, snapshot: annotated };
+	const temp = join(dirname(writable), `.plan-review-${randomUUID()}.tmp`);
+	let staged = false;
 	try {
-		await Bun.write(writable, annotated);
+		// Replacing a directory entry could otherwise bypass a read-only plan's permissions.
+		await access(writable, constants.W_OK);
+		const { mode } = await stat(writable);
+		const file = await open(temp, "wx", 0o600);
+		staged = true;
+		try {
+			await file.writeFile(annotated);
+			await file.chmod(mode & 0o777);
+		} finally {
+			await file.close();
+		}
+		if (!(await stillHolds(writable, body))) return { written: false, changed: true, failure: undefined, snapshot: annotated };
+		await rename(temp, writable);
+		staged = false;
 		return { written: true, changed: false, failure: undefined, snapshot: annotated };
 	} catch (error) {
 		return { written: false, changed: false, failure: String(error), snapshot: body };
+	} finally {
+		if (staged) await rm(temp, { force: true }).catch(() => {});
 	}
 }
 
