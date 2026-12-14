@@ -2,7 +2,7 @@
 
 Security, architecture, and code quality analysis for your codebase.
 
-**Version:** 2.9.0
+**Version:** 2.9.1
 
 ## Commands
 
@@ -244,7 +244,7 @@ Violations appear in a callout on the first screen and come first among the rule
 
 **Checks.** Before writing either file, the command masks every secret value to its first four characters followed by `…[REDACTED]`. The helper's `check` validates both formats, catches known secret values copied from the change, and warns about readability issues such as long sentences. Warnings alone do not reject the overview. The `overview-reader` agent sees only the title, feature description and extracted overview text. It retells the change and flags unclear passages; the command checks that retelling against its evidence and revises the text if needed.
 
-**Rendering and cost.** One model session writes both files and normally dispatches one outside reader. The render check takes screenshots of the page in light and dark and of each figure. In Claude Code it uses a temporary local HTTP server because Playwright MCP blocks `file://` navigation by default. In OMP the browser opens the HTML file directly. If no browser is available, the command can still produce both files and reports `Render: not checked (<reason>)`.
+**Rendering and cost.** One model session writes both files and normally dispatches one outside reader. The render check takes screenshots of the page in light and dark and of each figure. In Claude Code it uses a temporary local HTTP server because Playwright MCP blocks `file://` navigation by default. Playwright MCP saves those screenshots and its page snapshots in `.playwright-mcp/` in the repository; the command gives that directory its own `.gitignore`, as it does for `docs/reviews/overviews/`, unless git already ignores it or it has a `.gitignore` of its own. In OMP the browser opens the HTML file directly. If no browser is available, the command can still produce both files and reports `Render: not checked (<reason>)`.
 
 #### Lines for automation
 
@@ -479,7 +479,7 @@ After saving the report, the review runs the post-review action selected by `aft
 
 Guides `/overview` in writing for a reader who has no context beyond the task title and feature description. It explains how to identify rules and settings, use the HTML template and filled example, choose between a flow, a screen mockup, a screenshot and no figure, draw them in the Tern style, and structure the PR description section.
 
-The skill ships `overview.py`: `scope` gathers changes and inputs, `paths` chooses git-ignored filenames, `check` validates both artifacts, `text` extracts the overview for the outside reader, and `serve` starts a temporary local HTTP server for the Claude Code render check.
+The skill ships `overview.py`: `scope` gathers changes and inputs, `paths` chooses git-ignored filenames, `check` validates both artifacts, `text` extracts the overview for the outside reader, and `serve` starts a temporary local HTTP server for the Claude Code render check and keeps Playwright MCP's `.playwright-mcp/` out of git.
 
 ### Developer Plugins Integration
 
@@ -648,6 +648,8 @@ Each auto-accepted finding is listed under **Auto-accepted** in the run summary,
 
 <a id="upgrade-notes"></a>
 ## Upgrade Notes
+
+**`code-review` 2.9.1 keeps the render check's browser files out of git.** In Claude Code, Playwright MCP saved the overview's screenshots and page snapshots in `.playwright-mcp/` in the repository, where `git status` listed them and a commit could pick them up. The render check now gives that directory its own `.gitignore` with `*` before it opens the browser. Files git already tracks there stay tracked. A `.playwright-mcp/` that git already ignores or that has its own `.gitignore` is left as it is; if git does not ignore the files written there, the command's report says so. Untracked files that 2.9.0 left there become ignored too.
 
 **`code-review` 2.9.0 adds `/overview`.** The command uses the new `overview-format` skill and `overview-reader` agent to write a local change overview and a PR description section. `/review` now ends with a Step 8 that runs it on the reviewed scope, after the post-review action; set `overview_after_review = false` in `[code-review]` to skip that. The fix commands are unchanged. Delivery 0.12.0 runs the command after the post-review action and skips the review's own Step 8. With an older Code Review plugin, Delivery prints `Overview: skipped (…)`.
 
