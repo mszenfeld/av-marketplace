@@ -98,6 +98,7 @@ const RECORDS_SETTING = join(import.meta.dir, "..", "scripts", "records_setting.
 const RECORDS_SETTING_TIMEOUT_MS = 30_000;
 
 type Outcome = Review["outcome"] | "cancelled" | "exhausted" | "error" | "rejected";
+type ReviewerUsage = Record<string, unknown> & { provider: string | null; model: string | null };
 /** One plan_review call as saved in the session's artifacts directory; the field order is the file's. */
 type ReviewRecord = {
 	version: string | null;
@@ -112,7 +113,7 @@ type ReviewRecord = {
 	plan: { text: string; sha256: string } | null;
 	answer: string | null;
 	findings: Finding[] | null;
-	usage: unknown[] | null;
+	usage: ReviewerUsage[] | null;
 	proposeSha256: string | null;
 };
 
@@ -245,12 +246,12 @@ type ReviewerMessage = { role?: string; provider?: string; model?: string; conte
 
 /**
  * The reviewer's stdout from `omp -p --mode json`: the model that answered and its final text, from the last
- * `agent_end` event, and the `usage` of every assistant `message_end` event. An `agent_end` lists only its own loop's
- * messages, and a continuation starts a new loop, so usage comes from the whole stream.
+ * `agent_end` event, and the usage and model identity from every assistant `message_end`. The last loop may use
+ * a different model, or a timed-out run may not emit `agent_end` at all.
  */
-function reviewerOutput(stdout: string): { answer: { reviewer: string; text: string } | undefined; usage: unknown[] | null } {
+function reviewerOutput(stdout: string): { answer: { reviewer: string; text: string } | undefined; usage: ReviewerUsage[] | null } {
 	let end: { messages?: ReviewerMessage[] } | undefined;
-	let usage: unknown[] | null = null;
+	let usage: ReviewerUsage[] | null = null;
 	for (const line of stdout.split("\n")) {
 		let event: { type?: string; message?: ReviewerMessage; messages?: ReviewerMessage[] } | null;
 		try {
@@ -261,7 +262,10 @@ function reviewerOutput(stdout: string): { answer: { reviewer: string; text: str
 		if (event?.type === "agent_end") end = event;
 		else if (event?.type === "message_end" && event.message?.role === "assistant") {
 			usage ??= [];
-			if (event.message.usage !== undefined) usage.push(event.message.usage);
+			const { usage: turnUsage, provider, model } = event.message;
+			if (typeof turnUsage === "object" && turnUsage !== null && !Array.isArray(turnUsage)) {
+				usage.push({ ...turnUsage, provider: provider ?? null, model: model ?? null });
+			}
 		}
 	}
 	const message = end?.messages?.findLast(entry => entry.role === "assistant");
