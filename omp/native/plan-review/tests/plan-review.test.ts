@@ -43,6 +43,9 @@ const USAGE = [
 	{ input: 900, output: 40, cacheRead: 0, cacheWrite: 0, totalTokens: 940 },
 	{ input: 300, output: 150, cacheRead: 900, cacheWrite: 0, totalTokens: 1350 },
 ];
+const ASTRA = { provider: "openai-codex", model: "gpt-6.2-astra" };
+const FALLBACK = { provider: "anthropic", model: "claude-opus-5-5" };
+const SAVED_USAGE = USAGE.map(usage => ({ ...usage, ...ASTRA }));
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const VERSION = JSON.parse(readFileSync(join(import.meta.dir, "..", "package.json"), "utf8")).version;
 const RECORDS_ON = "[plan-review]\nrecords = true\n";
@@ -65,8 +68,8 @@ let configHome: string;
 let python: "real" | "missing";
 let events: EventBus;
 
-function assistantMessage(content: unknown[], usage: unknown) {
-	return { role: "assistant", provider: "openai-codex", model: "gpt-6.2-astra", content, usage };
+function assistantMessage(content: unknown[], usage: unknown, identity = ASTRA) {
+	return { role: "assistant", ...identity, content, usage };
 }
 
 function reviewerStdout(text: string): string {
@@ -85,7 +88,7 @@ function reviewerStdout(text: string): string {
 function continuedStdout(text: string): string {
 	const toolTurn = assistantMessage([{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "README.md" } }], USAGE[0]);
 	const toolResult = { role: "toolResult", toolCallId: "read-1", content: [] };
-	const finalTurn = assistantMessage([{ type: "thinking", thinking: "Checking the plan." }, { type: "text", text }], USAGE[1]);
+	const finalTurn = assistantMessage([{ type: "thinking", thinking: "Checking the plan." }, { type: "text", text }], USAGE[1], FALLBACK);
 	return [
 		{ type: "agent_start" },
 		{ type: "message_end", message: toolTurn },
@@ -142,7 +145,7 @@ function loadExtension(): void {
 			if (options?.signal?.aborted) return { stdout: abortedStdout, stderr: "", code: -1, killed: true };
 			const answer = answers.shift();
 			if (!answer) throw new Error("Unexpected reviewer call");
-			if (answer.killed) return { stdout: "", stderr: "", code: -1, killed: true };
+			if (answer.killed) return { stdout: answer.stdout ?? "", stderr: "", code: -1, killed: true };
 			return { stdout: answer.stdout ?? reviewerStdout(answer.text), stderr: answer.stderr ?? "reviewer failed", code: answer.code ?? 0, killed: false };
 		},
 	} as unknown as ExtensionAPI);
@@ -237,7 +240,7 @@ test("with records turned on, every review saves a record with the text sent to 
 			{ severity: "concern", location: "Task 1", issue: "No test covers the change.", fix: "Add a test." },
 			{ severity: "nit", location: "Summary", issue: "Wording.", fix: "" },
 		],
-		usage: USAGE,
+		usage: SAVED_USAGE,
 		proposeSha256: sha(text),
 	});
 	expect(new Date(record.startedAt).toISOString()).toBe(record.startedAt);
@@ -260,15 +263,15 @@ test("with records turned on, every review saves a record with the text sent to 
 	expect(await propose()).toBeUndefined();
 });
 
-test("a record keeps the usage of every reviewer turn, also of turns before a continuation", async () => {
+test("a record attributes reviewer turns to their own models across a fallback and continuation", async () => {
 	userConfig(RECORDS_ON);
 	answers.push({ text: "", stdout: continuedStdout('{"findings": []}') });
 	expect(await review()).toContain(`round 1 of ${MAX_ROUNDS}: approved.`);
 	expect(newRecord()).toMatchObject({
 		outcome: "approve",
-		usage: USAGE,
+		usage: [{ ...USAGE[0], ...ASTRA }, { ...USAGE[1], ...FALLBACK }],
 		answer: '{"findings": []}',
-		reviewer: "openai-codex/gpt-6.2-astra",
+		reviewer: "anthropic/claude-opus-5-5",
 	});
 });
 
@@ -285,7 +288,7 @@ test("with records turned on, calls that end without a review still save one rec
 		reason: expect.stringContaining("exited with code 1: reviewer failed"),
 		reviewer: "openai-codex/gpt-6.2-astra",
 		answer: "",
-		usage: USAGE,
+		usage: SAVED_USAGE,
 		findings: null,
 		proposeSha256: failed.plan!.sha256,
 	});
@@ -307,7 +310,7 @@ test("with records turned on, calls that end without a review still save one rec
 		proposeSha256: skipped.plan!.sha256,
 		reviewer: "openai-codex/gpt-6.2-astra",
 		answer: "partial",
-		usage: USAGE,
+		usage: SAVED_USAGE,
 		findings: null,
 	});
 
@@ -328,7 +331,8 @@ test("with records turned on, calls that end without a review still save one rec
 	});
 
 	duringReview = undefined;
-	answers.push({ text: "", killed: true });
+	const partial = JSON.stringify({ type: "message_end", message: assistantMessage([], USAGE[0]) });
+	answers.push({ text: "", killed: true, stdout: `${partial}\n{"type":"message_` });
 	await review();
 	const timedOut = newRecord();
 	records.push(timedOut);
@@ -338,7 +342,7 @@ test("with records turned on, calls that end without a review still save one rec
 		reason: expect.stringContaining("did not finish within 15 minutes"),
 		reviewer: null,
 		answer: null,
-		usage: null,
+		usage: [SAVED_USAGE[0]],
 		proposeSha256: sha(readFileSync(planPath, "utf8")),
 	});
 	expect(readFileSync(planPath, "utf8")).toContain("- [unreviewed] Plan:");
