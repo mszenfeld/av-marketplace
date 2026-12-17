@@ -192,57 +192,77 @@ def _plugin_manifest(directory: Path) -> bool:
     return False
 
 
-def _instruction_root(repo: Path, names: Sequence[str], directory: Path) -> bool:
+def _instruction_root(repo: Path, views: Sequence[Sequence[str]], directory: Path) -> bool:
     """Whether a directory's `commands/`, `agents/`, `rules/` and `skills/` hold instructions.
 
-    The directory is judged by the names the given path uses for it and, when
-    it resolves inside the repository, by its physical location: a `.claude/`
-    or `.omp/` directory, a directory directly under `plugins/` or
-    `plugins-omp/`, or one holding a plugin manifest.
+    The directory is judged by every name used to reach it and, when it
+    resolves inside the repository, by its physical location: a `.claude/` or
+    `.omp/` directory, a directory directly under `plugins/` or `plugins-omp/`,
+    or one holding a plugin manifest.
     """
 
     inside = directory.is_relative_to(repo)
-    views = [names, directory.relative_to(repo).parts] if inside else [names]
+
+    if inside:
+        views = (*views, directory.relative_to(repo).parts)
 
     for view in views:
-        lowered = [name.lower() for name in view]
-
-        if lowered and lowered[-1] in HARNESS_DIRS:
+        if view and view[-1].lower() in HARNESS_DIRS:
             return True
 
-        if len(lowered) >= 2 and lowered[-2] in PLUGIN_DIRS:
+        if len(view) >= 2 and view[-2].lower() in PLUGIN_DIRS:
             return True
 
     return inside and _plugin_manifest(directory)
+
+
+def _directory_key(directory: Path) -> object:
+    """Identify a physical directory, using its path if it cannot be statted."""
+
+    try:
+        status = os.stat(directory)
+    except OSError:
+        return directory
+
+    return status.st_dev, status.st_ino
 
 
 def _instruction_file(repo: Path, path: Path) -> bool:
     """Whether a repository-relative path reaches an agent, command, rule or skill instruction.
 
     Names and directory segments compare whole and case-insensitively. The walk
-    expands every symbolic link on the way, as path resolution does, and checks
-    each directory it enters both by the names its text gives it and by where
-    it physically is, so no alias anywhere along the path, in either direction,
-    hides an instruction directory. An ordinary `src/commands/` stays ordinary.
+    expands every symbolic link and judges each directory by every name used
+    to reach it anywhere in the walk and by where it physically is.
+    An ordinary `src/commands/` stays ordinary.
     More than MAX_LINK_HOPS link expansions raise RuntimeError.
     """
 
     if path.name.lower() in INSTRUCTION_NAMES:
         return True
 
-    # A stack of (component, the components before it in the same text).
-    pending = [(part, path.parts[:index]) for index, part in enumerate(path.parts[:-1])][::-1]
+    # Steps hold their text prefix; a None step names the resolved link target.
+    pending: list[tuple[str | None, tuple[str, ...]]] = [
+        (part, path.parts[:index]) for index, part in enumerate(path.parts[:-1])
+    ]
+    pending.reverse()
     directory = repo
+    known: dict[object, list[tuple[str, ...]]] = {}
     hops = 0
 
     while pending:
         part, names = pending.pop()
+        aliases = known.setdefault(_directory_key(directory), [])
+
+        if part is None:
+            if names not in aliases:
+                aliases.append(names)
+            continue
 
         if part == "..":
             directory = directory.parent
             continue
 
-        if part.lower() in INSTRUCTION_DIRS and _instruction_root(repo, names, directory):
+        if part.lower() in INSTRUCTION_DIRS and _instruction_root(repo, [names, *aliases], directory):
             return True
 
         entry = directory / part
@@ -252,8 +272,17 @@ def _instruction_file(repo: Path, path: Path) -> bool:
         except (FileNotFoundError, NotADirectoryError):
             link = False
 
+        # The instruction rules only use a directory's name and its parent's.
+        entry_views = list(dict.fromkeys((*view[-1:], part) for view in (names, *aliases)))
+
         if not link:
             directory = entry
+            entry_aliases = known.setdefault(_directory_key(entry), [])
+
+            for view in entry_views:
+                if view not in entry_aliases:
+                    entry_aliases.append(view)
+
             continue
 
         hops += 1
@@ -263,6 +292,9 @@ def _instruction_file(repo: Path, path: Path) -> bool:
 
         target = Path(os.readlink(entry))
         steps = target.parts[1:] if target.is_absolute() else target.parts
+
+        # The link names the directory reached after resolving its whole target.
+        pending.extend((None, view) for view in entry_views)
 
         if target.is_absolute():
             directory = Path(target.anchor)

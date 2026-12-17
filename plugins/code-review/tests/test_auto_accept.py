@@ -811,6 +811,72 @@ class AutoAcceptTests(unittest.TestCase):
             "reasons": {path: INSTRUCTION for path in paths},
         })
 
+    def test_doc_paths_refuse_instruction_files_behind_aliased_roots(self) -> None:
+        for directory in (".claude-real/sub", "packages/x", "docs", "plugins", "packages/w", "omp-real/y"):
+            (self.repo / directory).mkdir(parents=True)
+
+        for alias, target in (
+            (".claude", ".claude-real"),
+            ("docs/x", "../.claude"),
+            ("plugins/x", "../packages/x"),
+            ("docs/p", "../plugins/x"),
+            ("docs/z", "../.claude/sub/.."),
+            ("plugins-omp", "omp-real"),
+            ("docs/po", "../plugins-omp"),
+            ("omp-real/w", "../packages/w"),
+        ):
+            (self.repo / alias).symlink_to(target, target_is_directory=True)
+
+        other = [
+            "docs/x/commands/README.md",
+            "docs/p/commands/README.md",
+            "docs/z/commands/README.md",
+            "docs/po/y/skills/README.md",
+            "docs/po/w/agents/README.md",
+        ]
+        documentation = ["docs/x/README.md"]
+        report = self.report(self.cli("doc-paths", "--", *other, *documentation))
+        self.assertEqual(report, {
+            "documentation": documentation, "other": other,
+            "reasons": {path: INSTRUCTION for path in other},
+        })
+
+    def test_doc_paths_remember_names_when_a_link_reenters_a_directory(self) -> None:
+        for directory in ("real", "pkgs/x"):
+            (self.repo / directory).mkdir(parents=True)
+
+        for alias, target in (
+            (".claude", "real"),
+            ("real/b", "../real/commands"),
+            ("plugins", "pkgs"),
+            ("pkgs/x/b", "../../pkgs/x/agents"),
+        ):
+            (self.repo / alias).symlink_to(target, target_is_directory=True)
+
+        other = [".claude/b/README.md", "plugins/x/b/README.md"]
+        documentation = [".claude/README.md"]
+        report = self.report(self.cli("doc-paths", "--", *other, *documentation))
+        self.assertEqual(report, {
+            "documentation": documentation, "other": other,
+            "reasons": {path: INSTRUCTION for path in other},
+        })
+
+    def test_doc_paths_remember_names_when_a_link_reenters_a_directory_in_another_case(self) -> None:
+        (self.repo / "real").mkdir()
+
+        if not (self.repo / "REAL").exists():
+            self.skipTest("needs a case-insensitive file system")
+
+        (self.repo / ".claude").symlink_to("real", target_is_directory=True)
+        (self.repo / "real/b").symlink_to("../REAL/commands", target_is_directory=True)
+
+        report = self.report(self.cli("doc-paths", "--", ".claude/b/README.md", ".claude/README.md"))
+        self.assertEqual(report, {
+            "documentation": [".claude/README.md"],
+            "other": [".claude/b/README.md"],
+            "reasons": {".claude/b/README.md": INSTRUCTION},
+        })
+
     def test_doc_paths_flag_one_instruction_edit_in_a_mixed_list_without_writing(self) -> None:
         self.put("# Project\n", "README.md")
         self.put("# Guide\n", "docs/guide.md")
