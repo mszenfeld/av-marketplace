@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "language": "en",
+  "mode": "short",
+  "task": "DEMO-1",
+  "repository": "example/shop",
+  "revision": {
+    "base": "d1e96bd78e8e443e3934bd0b284d6b31025ef864",
+    "head": "9dd563eda370396496e186bb44350c9dabc3a664",
+    "state": "committed",
+    "uncommitted": [],
+    "branch": "feature/discount"
+  },
+  "date": "2026-01-02",
+  "title": "DEMO-1: Let a discount lower the cart total",
+  "summary": {
+    "role": "feature",
+    "lead": "A caller can give a discount without making the cart total negative.",
+    "risk": "low"
+  },
+  "topics": [
+    {
+      "id": "discount",
+      "title": "Apply a discount",
+      "ruleIds": ["R1"],
+      "locations": [
+        {"path": "shop/cart.py", "side": "new", "start": 1, "end": 3, "role": "implementation", "label": "Discounted total"},
+        {"path": "shop/cart.py", "side": "old", "start": 1, "end": 2, "role": "implementation", "label": "Total before"},
+        {"path": "tests/test_cart.py", "side": "new", "start": 4, "end": 5, "role": "test", "label": "Floor at zero"}
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "id": "R1",
+      "status": "new",
+      "verdict": "holds",
+      "text": "A discount never makes the cart total negative.",
+      "evidence": "E1 confirms a discount above the subtotal gives a total of zero.",
+      "guard": "max(subtotal - discount, 0)",
+      "depends": "no setting",
+      "locations": [{"path": "shop/cart.py", "side": "new", "start": 3, "end": 3, "role": "implementation", "label": "Floor"}]
+    }
+  ],
+  "policies": [],
+  "policiesNone": "The discount is an argument to the call, not a setting.",
+  "changes": [
+    {
+      "id": "C1",
+      "title": "Discount the cart total",
+      "description": "The cart used to return the subtotal. It now subtracts an optional discount and stops at zero.",
+      "audience": "Code that calculates cart totals.",
+      "topicIds": ["discount"],
+      "paths": ["shop/cart.py", "tests/test_cart.py"]
+    }
+  ],
+  "tests": [
+    {
+      "id": "T1",
+      "name": "test_discount_never_makes_total_negative",
+      "ruleIds": ["R1"],
+      "locations": [{"path": "tests/test_cart.py", "side": "new", "start": 4, "end": 5, "role": "test", "label": "Floor at zero"}]
+    }
+  ],
+  "verification": {
+    "summary": "The cart test passed.",
+    "qa": {"report": null, "total": 0, "passed": 0, "failed": 0, "noResult": 0},
+    "checks": [
+      {
+        "id": "E1",
+        "check": "python -m pytest tests/test_cart.py",
+        "proves": "A discount above the subtotal gives a total of zero.",
+        "ruleIds": ["R1"],
+        "testIds": ["T1"],
+        "result": "1 passed",
+        "status": "pass"
+      }
+    ]
+  },
+  "risks": [
+    {"id": "risk-1", "level": "low", "title": "Unexpected discounts", "description": "A caller can pass a negative discount, which adds to the total.", "action": "Check the discount before passing it to the cart.", "ruleIds": []}
+  ],
+  "rollback": {"steps": ["Use git revert on the discount commit."]},
+  "sources": {
+    "plans": [],
+    "review": null,
+    "qaReport": null,
+    "commits": [{"sha": "9dd563eda370396496e186bb44350c9dabc3a664", "subject": "Let a discount lower the cart total"}]
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "objectFormat": "sha1",
+  "branch": "main",
+  "origin": "https://example.invalid/example/shop.git",
+  "author": {"name": "Overview Fixture", "email": "fixture@example.invalid"},
+  "commits": [
+    {
+      "id": "base",
+      "date": "2026-01-01T10:00:00+00:00",
+      "message": "Add the shop module",
+      "write": {
+        "README.md": "# Shop\n\nA tiny synthetic shop for the overview JSON tests.\n",
+        "shop/cart.py": "def total(items):\n    return sum(item[\"price\"] * item[\"qty\"] for item in items)\n\n\ndef is_empty(items):\n    return not items\n",
+        "shop/prices.py": "TAX_RATE = 0.23\n\n\ndef gross(net):\n    return round(net * (1 + TAX_RATE), 2)\n\n\ndef net(gross_value):\n    return round(gross_value / (1 + TAX_RATE), 2)\n",
+        "shop/legacy.py": "def old_total(items):\n    result = 0\n    for item in items:\n        result += item[\"price\"]\n    return result\n"
+      },
+      "delete": [],
+      "sha": "d1e96bd78e8e443e3934bd0b284d6b31025ef864"
+    },
+    {
+      "id": "short",
+      "date": "2026-01-02T10:00:00+00:00",
+      "message": "Let a discount lower the cart total",
+      "write": {
+        "shop/cart.py": "def total(items, discount=0):\n    subtotal = sum(item[\"price\"] * item[\"qty\"] for item in items)\n    return max(subtotal - discount, 0)\n\n\ndef is_empty(items):\n    return not items\n",
+        "tests/test_cart.py": "from shop.cart import total\n\n\ndef test_discount_never_makes_total_negative():\n    assert total([{\"price\": 5, \"qty\": 1}], discount=10) == 0\n"
+      },
+      "delete": [],
+      "sha": "9dd563eda370396496e186bb44350c9dabc3a664"
+    },
+    {
+      "id": "full",
+      "date": "2026-01-03T10:00:00+00:00",
+      "message": "Add checkout and drop the legacy total",
+      "write": {
+        "shop/pricing.py": "TAX_RATE = 0.08\n\n\ndef gross(net):\n    return round(net * (1 + TAX_RATE), 2)\n\n\ndef net(gross_value):\n    return round(gross_value / (1 + TAX_RATE), 2)\n",
+        "README.md": "# Shop\n\nA tiny synthetic shop for the overview JSON tests.\n\nCheckout adds tax to the cart total.\n",
+        "shop/checkout.py": "from shop.cart import total\nfrom shop.pricing import gross\n\n\ndef checkout(items, discount=0):\n    if not items:\n        raise ValueError(\"empty cart\")\n    return gross(total(items, discount))\n",
+        "tests/test_checkout.py": "import pytest\n\nfrom shop.checkout import checkout\n\n\ndef test_checkout_adds_tax():\n    assert checkout([{\"price\": 100, \"qty\": 1}]) == 108.0\n\n\ndef test_checkout_rejects_an_empty_cart():\n    with pytest.raises(ValueError):\n        checkout([])\n"
+      },
+      "delete": ["shop/legacy.py", "shop/prices.py"],
+      "sha": "54ea1f4ecaa9f3ff72a83a6d8948383c01ae6515"
+    }
+  ]
+}

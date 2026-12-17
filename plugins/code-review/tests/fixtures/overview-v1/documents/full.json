@@ -1,0 +1,176 @@
+{
+  "schemaVersion": 1,
+  "language": "en",
+  "mode": "full",
+  "task": "DEMO-2",
+  "repository": "example/shop",
+  "revision": {
+    "base": "9dd563eda370396496e186bb44350c9dabc3a664",
+    "head": "54ea1f4ecaa9f3ff72a83a6d8948383c01ae6515",
+    "state": "committed",
+    "uncommitted": [],
+    "branch": "feature/checkout"
+  },
+  "date": "2026-01-03",
+  "title": "DEMO-2: Add checkout and drop the legacy total",
+  "summary": {
+    "role": "feature",
+    "lead": "Checkout rejects an empty cart and adds tax to the discounted total.",
+    "goal": "Give shop callers one way to calculate a checkout total.",
+    "impact": "Callers can check out a cart but must use the renamed pricing module.",
+    "risk": "medium"
+  },
+  "beforeAfter": [
+    {"situation": "Empty cart", "before": "The cart total accepted an empty list.", "after": "Checkout rejects an empty list."},
+    {"situation": "Tax on a cart", "before": "Cart totals did not include tax.", "after": "Checkout applies the tax rate to the discounted total."}
+  ],
+  "topics": [
+    {
+      "id": "empty-cart",
+      "title": "Reject an empty cart",
+      "ruleIds": ["R3"],
+      "locations": [
+        {"path": "shop/checkout.py", "side": "new", "start": 6, "end": 7, "role": "implementation", "label": "Empty cart check"},
+        {"path": "tests/test_checkout.py", "side": "new", "start": 10, "end": 12, "role": "test", "label": "Empty cart test"}
+      ]
+    },
+    {
+      "id": "tax",
+      "title": "Add tax at checkout",
+      "ruleIds": ["R2"],
+      "locations": [
+        {"path": "shop/checkout.py", "side": "new", "start": 8, "end": 8, "role": "implementation", "label": "Tax on the total"},
+        {"path": "shop/pricing.py", "side": "new", "start": 1, "end": 1, "role": "config", "label": "Tax rate"},
+        {"path": "shop/prices.py", "side": "old", "start": 1, "end": 1, "role": "config", "label": "Old tax rate"}
+      ]
+    },
+    {
+      "id": "pricing-module",
+      "title": "Rename the pricing module",
+      "ruleIds": ["R1"],
+      "locations": [
+        {"path": "shop/prices.py", "side": "old", "start": 4, "end": 5, "role": "implementation", "label": "Old module"},
+        {"path": "shop/pricing.py", "side": "new", "start": 1, "end": 4, "role": "implementation", "label": "New module"}
+      ]
+    },
+    {
+      "id": "legacy-total",
+      "title": "Remove the old total",
+      "ruleIds": [],
+      "locations": [
+        {"path": "shop/legacy.py", "side": "old", "start": 1, "end": 5, "role": "implementation", "label": "Removed legacy total"}
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "id": "R1",
+      "status": "removed",
+      "verdict": "at-risk",
+      "text": "Code that imports shop.prices keeps working.",
+      "evidence": "The file moved and there is no replacement at the old import path.",
+      "guard": "No compatibility module remains.",
+      "depends": "no setting",
+      "locations": [{"path": "shop/prices.py", "side": "old", "start": 4, "end": 5, "role": "implementation", "label": "Old module"}]
+    },
+    {
+      "id": "R2",
+      "status": "changed",
+      "verdict": "unverified",
+      "text": "Checkout charges tax at TAX_RATE on the discounted total.",
+      "evidence": "E2 has no result for the tax test.",
+      "guard": "Checkout passes the discounted total to gross().",
+      "depends": "TAX_RATE",
+      "before": "TAX_RATE was 0.23 in shop/prices.py.",
+      "locations": [{"path": "shop/pricing.py", "side": "new", "start": 1, "end": 1, "role": "config", "label": "Tax rate"}]
+    },
+    {
+      "id": "R3",
+      "status": "new",
+      "verdict": "holds",
+      "text": "Checkout never accepts an empty cart.",
+      "evidence": "E1 passed the empty-cart test.",
+      "guard": "Checkout raises ValueError when items is empty.",
+      "depends": "no setting",
+      "locations": [{"path": "shop/checkout.py", "side": "new", "start": 6, "end": 7, "role": "implementation", "label": "Empty cart check"}]
+    }
+  ],
+  "policies": [
+    {
+      "key": "TAX_RATE",
+      "value": "0.08",
+      "where": "shop/pricing.py; default",
+      "isDefault": true,
+      "effects": [{"ruleId": "R2", "effect": "changes", "note": "Checkout charges 8% instead of 23%."}]
+    }
+  ],
+  "changes": [
+    {
+      "id": "C1", "title": "Checkout", "description": "Checkout adds tax to a nonempty cart.", "audience": "Shop customers.",
+      "topicIds": ["empty-cart", "tax"], "paths": ["shop/checkout.py", "tests/test_checkout.py"]
+    },
+    {
+      "id": "C2", "title": "Pricing module renamed", "description": "Tax helpers now live in shop.pricing.", "audience": "Code importing the tax helpers.",
+      "topicIds": ["pricing-module", "tax"], "paths": ["shop/pricing.py", "shop/prices.py"]
+    },
+    {
+      "id": "C3", "title": "Legacy total removed", "description": "The shop removes the old function that ignored quantities.", "audience": "Code calling old_total().",
+      "topicIds": ["legacy-total"], "paths": ["shop/legacy.py"]
+    },
+    {
+      "id": "C4", "title": "Readme", "description": "The readme explains that checkout adds tax.", "audience": "People reading the shop documentation.",
+      "topicIds": [], "paths": ["README.md"]
+    }
+  ],
+  "tests": [
+    {
+      "id": "T1", "name": "test_checkout_adds_tax", "ruleIds": ["R2"],
+      "locations": [{"path": "tests/test_checkout.py", "side": "new", "start": 6, "end": 7, "role": "test", "label": "Tax test"}]
+    },
+    {
+      "id": "T2", "name": "test_checkout_rejects_an_empty_cart", "ruleIds": ["R3"],
+      "locations": [{"path": "tests/test_checkout.py", "side": "new", "start": 10, "end": 12, "role": "test", "label": "Empty cart test"}]
+    }
+  ],
+  "verification": {
+    "summary": "The empty-cart test passed. The tax test was not run.",
+    "qa": {"report": "docs/testing/reports/2026-01-03-demo-2-report.md", "total": 3, "passed": 2, "failed": 0, "noResult": 1},
+    "checks": [
+      {
+        "id": "E1", "check": "test_checkout_rejects_an_empty_cart", "proves": "Checkout rejects an empty cart.",
+        "ruleIds": ["R3"], "testIds": ["T2"], "result": "1 passed", "status": "pass",
+        "locations": [{"path": "tests/test_checkout.py", "side": "new", "start": 10, "end": 12, "role": "test", "label": "Empty cart test"}]
+      },
+      {
+        "id": "E2", "check": "test_checkout_adds_tax", "proves": "Checkout adds tax at the expected rate.",
+        "ruleIds": ["R2"], "testIds": ["T1"], "result": "not run", "status": "no-result"
+      },
+      {
+        "id": "E3", "check": "QA checkout scenarios", "proves": "The scenarios include checkout with an empty cart.",
+        "ruleIds": ["R3"], "result": "2 passed, 1 without a result", "status": "partial"
+      }
+    ],
+    "notChecked": "T1 was not run, so R2 has no result."
+  },
+  "risks": [
+    {
+      "id": "risk-1", "level": "medium", "title": "Broken pricing imports", "description": "Code importing shop.prices will stop working.",
+      "action": "Update imports to shop.pricing.", "ruleIds": ["R1"]
+    },
+    {
+      "id": "risk-2", "level": "low", "title": "Tax result unverified", "description": "The tax test has no result yet.",
+      "action": "Run the tax test before merging.", "ruleIds": ["R2"]
+    }
+  ],
+  "beforeMerge": ["Run test_checkout_adds_tax and record its result."],
+  "rollback": {"summary": "Restore the previous cart and pricing code.", "steps": ["Use git revert on the checkout commit."]},
+  "sources": {
+    "plans": ["docs/plans/2026-01-02-demo-2-checkout.md"],
+    "review": "docs/reviews/2026-01-03-feature-checkout.md",
+    "qaReport": "docs/testing/reports/2026-01-03-demo-2-report.md",
+    "commits": [{"sha": "54ea1f4ecaa9f3ff72a83a6d8948383c01ae6515", "subject": "Add checkout and drop the legacy total"}]
+  },
+  "figures": [
+    {"id": "F1", "kind": "diagram", "section": "what", "caption": "Checkout flow", "alt": "Checkout rejects an empty cart, otherwise it adds tax.", "topicIds": ["empty-cart", "tax"]}
+  ]
+}
