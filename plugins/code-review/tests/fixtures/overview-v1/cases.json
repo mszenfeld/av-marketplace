@@ -1,0 +1,387 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "name": "short-valid",
+      "document": "documents/short.json",
+      "expect": {"valid": true, "problems": [], "warnings": []}
+    },
+    {
+      "name": "local-repository-fallback",
+      "document": "documents/short.json",
+      "patch": [{"op": "replace", "path": "/repository", "value": "local/Shop-Demo"}],
+      "expect": {"valid": true, "problems": [], "warnings": []}
+    },
+    {
+      "name": "local-repository-fallback-raw",
+      "document": "documents/short.json",
+      "patch": [{"op": "replace", "path": "/repository", "value": "local/Shop Demo"}],
+      "expect": {"valid": false, "problems": [{"code": "schema", "pointer": "/repository"}], "warnings": []}
+    },
+    {
+      "name": "remote-repository-normalized",
+      "document": "documents/short.json",
+      "patch": [{"op": "replace", "path": "/repository", "value": "example/My-Repo"}],
+      "expect": {"valid": true, "problems": [], "warnings": []}
+    },
+    {
+      "name": "remote-repository-percent-encoded-raw",
+      "document": "documents/short.json",
+      "patch": [{"op": "replace", "path": "/repository", "value": "example/My%20Repo"}],
+      "expect": {"valid": false, "problems": [{"code": "schema", "pointer": "/repository"}], "warnings": []}
+    },
+    {
+      "name": "full-valid",
+      "document": "documents/full.json",
+      "expect": {"valid": true, "problems": [], "warnings": []}
+    },
+    {
+      "name": "local-valid",
+      "document": "documents/full.json",
+      "patch": [
+        {"op": "replace", "path": "/revision/state", "value": "local"},
+        {"op": "replace", "path": "/revision/uncommitted", "value": ["shop/checkout.py", "shop/coupons.py"]},
+        {"op": "add", "path": "/topics/-", "value": {"id": "coupons", "title": "Coupons", "ruleIds": [], "locations": [{"path": "shop/coupons.py", "side": "new", "start": 4, "end": 5, "role": "implementation", "label": "Coupon lookup"}]}}
+      ],
+      "worktree": {
+        "write": {
+          "shop/checkout.py": "from shop.cart import total\nfrom shop.pricing import gross\n\n\ndef checkout(items, discount=0):\n    if not items:\n        raise ValueError(\"the cart is empty\")\n    return gross(total(items, discount))\n",
+          "shop/coupons.py": "COUPONS = {\"WELCOME\": 5}\n\n\ndef coupon_discount(code):\n    return COUPONS.get(code, 0)\n"
+        },
+        "delete": []
+      },
+      "expect": {"valid": true, "problems": [], "warnings": []}
+    },
+    {
+      "name": "local-quotes-secrets",
+      "document": "documents/full.json",
+      "patch": [
+        {"op": "replace", "path": "/revision/state", "value": "local"},
+        {"op": "replace", "path": "/revision/uncommitted", "value": ["shop/.env", "shop/checkout.py"]},
+        {"op": "replace", "path": "/rules/0/evidence", "value": "Found fixture-local-password in checkout."},
+        {"op": "replace", "path": "/changes/0/description", "value": "Found fixture-env-password in the environment."},
+        {"op": "replace", "path": "/changes/0/topicIds/0", "value": "fixture-local-password"},
+        {"op": "replace", "path": "/summary/lead", "value": "The example also includes -----BEGIN PRIVATE KEY-----."},
+        {"op": "add", "path": "/futureField", "value": {"note": ["URL user info: https://fixture:fx42@example.invalid/"]}}
+      ],
+      "worktree": {
+        "write": {
+          "shop/checkout.py": "from shop.cart import total\nfrom shop.pricing import gross\n\n\ndef checkout(items, discount=0):\n    if not items:\n        raise ValueError(\"empty cart\")\n    return gross(total(items, discount))\n\npassword = \"fixture-local-password\"\n",
+          "shop/.env": "DB_PASSWORD=fixture-env-password\nSERVICE_URL=https://fixture:fx42@example.invalid/\n"
+        },
+        "delete": []
+      },
+      "expect": {
+        "valid": false,
+        "problems": [
+          {"code": "secret", "pointer": "/summary/lead"},
+          {"code": "secret", "pointer": "/rules/0/evidence"},
+          {"code": "secret", "pointer": "/changes/0/description"},
+          {"code": "unknown-id", "pointer": "/changes/0/topicIds/0"},
+          {"code": "secret", "pointer": "/changes/0/topicIds/0"},
+          {"code": "secret", "pointer": "/futureField/note/0"}
+        ],
+        "warnings": [{"code": "unknown-field", "pointer": "/futureField"}],
+        "absentFromOutput": ["fixture-local-password", "fixture-env-password", "fx42", "PRIVATE KEY-----"]
+      }
+    },
+    {
+      "name": "artifact-secret-outside-local-scope",
+      "document": "documents/full.json",
+      "patch": [
+        {"op": "replace", "path": "/revision/state", "value": "local"},
+        {"op": "replace", "path": "/revision/uncommitted", "value": ["shop/local.txt"]},
+        {"op": "replace", "path": "/changes/0/description", "value": "The synthetic value is fixture-artifact-password."}
+      ],
+      "worktree": {
+        "write": {
+          "shop/local.txt": "Local notes.\n",
+          "docs/reviews/credentials.md": "password = \"fixture-artifact-password\"\n"
+        },
+        "delete": []
+      },
+      "expect": {"valid": true, "problems": [], "warnings": []}
+    },
+    {
+      "name": "local-unrepresentable-path",
+      "document": "documents/full.json",
+      "patch": [
+        {"op": "replace", "path": "/revision/state", "value": "local"},
+        {"op": "replace", "path": "/revision/uncommitted", "value": ["shop/local.txt", "shop/tab\tname.txt"]}
+      ],
+      "worktree": {
+        "write": {"shop/local.txt": "Local notes.\n", "shop/tab\tname.txt": "More notes.\n"},
+        "delete": []
+      },
+      "expect": {"valid": false, "problems": [{"code": "schema", "pointer": "/revision/uncommitted/1"}], "warnings": []}
+    },
+    {
+      "name": "local-omits-unrepresentable-path",
+      "document": "documents/full.json",
+      "patch": [
+        {"op": "replace", "path": "/revision/state", "value": "local"},
+        {"op": "replace", "path": "/revision/uncommitted", "value": ["shop/local.txt"]}
+      ],
+      "worktree": {
+        "write": {"shop/local.txt": "Local notes.\n", "shop/tab\tname.txt": "More notes.\n"},
+        "delete": []
+      },
+      "expect": {"valid": false, "problems": [{"code": "stale-local", "pointer": "/revision/uncommitted"}], "warnings": []}
+    },
+    {
+      "name": "future-field",
+      "document": "documents/full.json",
+      "patch": [{"op": "add", "path": "/futureField", "value": {"note": "added by a later v1 release"}}],
+      "expect": {"valid": true, "problems": [], "warnings": [{"code": "unknown-field", "pointer": "/futureField"}]}
+    },
+    {
+      "name": "truncated",
+      "document": "documents/truncated.json",
+      "expect": {"valid": false, "problems": [{"code": "invalid-json", "pointer": ""}], "warnings": []}
+    },
+    {
+      "name": "duplicate-key",
+      "document": "documents/duplicate-key.json",
+      "expect": {"valid": false, "problems": [{"code": "invalid-json", "pointer": ""}], "warnings": []}
+    },
+    {
+      "name": "too-large",
+      "document": "documents/full.json",
+      "padTo": 1048577,
+      "expect": {"valid": false, "problems": [{"code": "too-large", "pointer": ""}], "warnings": []}
+    },
+    {
+      "name": "unsupported-version",
+      "document": "documents/full.json",
+      "patch": [{"op": "replace", "path": "/schemaVersion", "value": 2}],
+      "expect": {"valid": false, "problems": [{"code": "unsupported-version", "pointer": "/schemaVersion"}], "warnings": []}
+    },
+    {
+      "name": "missing-lead",
+      "document": "documents/full.json",
+      "patch": [{"op": "remove", "path": "/summary/lead"}],
+      "expect": {"valid": false, "problems": [{"code": "schema", "pointer": "/summary/lead"}], "warnings": []}
+    },
+    {
+      "name": "path-escape",
+      "document": "documents/full.json",
+      "patch": [{"op": "replace", "path": "/topics/0/locations/0/path", "value": "../shop/checkout.py"}],
+      "expect": {"valid": false, "problems": [{"code": "schema", "pointer": "/topics/0/locations/0/path"}], "warnings": []}
+    },
+    {
+      "name": "duplicate-id",
+      "document": "documents/full.json",
+      "patch": [{"op": "replace", "path": "/risks/1/id", "value": "risk-1"}],
+      "expect": {"valid": false, "problems": [{"code": "duplicate-id", "pointer": "/risks/1/id"}], "warnings": []}
+    },
+    {
+      "name": "unknown-id",
+      "document": "documents/full.json",
+      "patch": [{"op": "replace", "path": "/topics/0/ruleIds/0", "value": "R9"}],
+      "expect": {"valid": false, "problems": [{"code": "unknown-id", "pointer": "/topics/0/ruleIds/0"}], "warnings": []}
+    },
+    {
+      "name": "qa-count",
+      "document": "documents/full.json",
+      "patch": [{"op": "replace", "path": "/verification/qa/total", "value": 4}],
+      "expect": {"valid": false, "problems": [{"code": "inconsistent", "pointer": "/verification/qa/total"}], "warnings": []}
+    },
+    {
+      "name": "risk-mismatch",
+      "document": "documents/full.json",
+      "patch": [{"op": "replace", "path": "/summary/risk", "value": "low"}],
+      "expect": {"valid": false, "problems": [{"code": "inconsistent", "pointer": "/summary/risk"}], "warnings": []}
+    },
+    {
+      "name": "foreign-head",
+      "document": "documents/full.json",
+      "patch": [{"op": "replace", "path": "/revision/head", "value": "1111111111111111111111111111111111111111"}],
+      "expect": {"valid": false, "problems": [{"code": "foreign-sha", "pointer": "/revision/head"}], "warnings": []}
+    },
+    {
+      "name": "commit-outside-range",
+      "document": "documents/full.json",
+      "patch": [{"op": "replace", "path": "/sources/commits/0/sha", "value": "d1e96bd78e8e443e3934bd0b284d6b31025ef864"}],
+      "expect": {"valid": false, "problems": [{"code": "foreign-sha", "pointer": "/sources/commits/0/sha"}], "warnings": []}
+    },
+    {
+      "name": "path-not-in-diff",
+      "document": "documents/full.json",
+      "patch": [{"op": "replace", "path": "/topics/3/locations/0/path", "value": "shop/cart.py"}],
+      "expect": {"valid": false, "problems": [{"code": "path-not-in-diff", "pointer": "/topics/3/locations/0/path"}], "warnings": []}
+    },
+    {
+      "name": "deleted-file-new-side",
+      "document": "documents/full.json",
+      "patch": [{"op": "replace", "path": "/topics/3/locations/0/side", "value": "new"}],
+      "expect": {"valid": false, "problems": [{"code": "wrong-side", "pointer": "/topics/3/locations/0/side"}], "warnings": []}
+    },
+    {
+      "name": "renamed-file-old-side",
+      "document": "documents/full.json",
+      "patch": [{"op": "replace", "path": "/topics/1/locations/1/side", "value": "old"}],
+      "expect": {"valid": false, "problems": [{"code": "wrong-side", "pointer": "/topics/1/locations/1/side"}], "warnings": []}
+    },
+    {
+      "name": "lines-past-end",
+      "document": "documents/full.json",
+      "patch": [{"op": "replace", "path": "/topics/0/locations/0/end", "value": 12}],
+      "expect": {"valid": false, "problems": [{"code": "bad-lines", "pointer": "/topics/0/locations/0"}], "warnings": []}
+    },
+    {
+      "name": "lines-outside-hunk",
+      "document": "documents/full.json",
+      "patch": [
+        {"op": "replace", "path": "/topics/2/locations/1/start", "value": 8},
+        {"op": "replace", "path": "/topics/2/locations/1/end", "value": 9}
+      ],
+      "expect": {"valid": false, "problems": [{"code": "bad-lines", "pointer": "/topics/2/locations/1"}], "warnings": []}
+    },
+    {
+      "name": "mode-mismatch",
+      "document": "documents/full.json",
+      "patch": [{"op": "replace", "path": "/mode", "value": "short"}],
+      "expect": {"valid": false, "problems": [{"code": "mode-mismatch", "pointer": "/mode"}], "warnings": []}
+    },
+    {
+      "name": "local-as-committed",
+      "document": "documents/full.json",
+      "worktree": {
+        "write": {"shop/checkout.py": "from shop.cart import total\nfrom shop.pricing import gross\n\n\ndef checkout(items, discount=0):\n    if not items:\n        raise ValueError(\"the cart is empty\")\n    return gross(total(items, discount))\n"},
+        "delete": []
+      },
+      "expect": {"valid": false, "problems": [{"code": "local-as-committed", "pointer": "/revision/state"}], "warnings": []}
+    },
+    {
+      "name": "stale-local",
+      "document": "documents/full.json",
+      "patch": [
+        {"op": "replace", "path": "/revision/state", "value": "local"},
+        {"op": "replace", "path": "/revision/uncommitted", "value": ["shop/checkout.py", "shop/coupons.py"]},
+        {"op": "add", "path": "/topics/-", "value": {"id": "coupons", "title": "Coupons", "ruleIds": [], "locations": [{"path": "shop/coupons.py", "side": "new", "start": 4, "end": 5, "role": "implementation", "label": "Coupon lookup"}]}}
+      ],
+      "worktree": {
+        "write": {"shop/checkout.py": "from shop.cart import total\nfrom shop.pricing import gross\n\n\ndef checkout(items, discount=0):\n    if not items:\n        raise ValueError(\"the cart is empty\")\n    return gross(total(items, discount))\n"},
+        "delete": []
+      },
+      "expect": {"valid": false, "problems": [{"code": "stale-local", "pointer": "/revision/uncommitted"}], "warnings": []}
+    },
+    {
+      "name": "full-valid-with-git-config",
+      "document": "documents/full.json",
+      "gitConfig": {"diff.algorithm": "patience", "diff.context": "0", "diff.interHunkContext": "20", "diff.noprefix": "true", "diff.mnemonicPrefix": "true"},
+      "expect": {"valid": true, "problems": [], "warnings": []}
+    },
+    {
+      "name": "deep-nesting",
+      "nestedArrays": 100000,
+      "expect": {"valid": false, "problems": [{"code": "invalid-json", "pointer": ""}], "warnings": []}
+    },
+    {
+      "name": "short-empty-rules",
+      "document": "documents/short.json",
+      "patch": [
+        {"op": "replace", "path": "/rules", "value": []},
+        {"op": "add", "path": "/rulesNone", "value": "The change touches no rule: it only adds a call argument."},
+        {"op": "replace", "path": "/topics/0/ruleIds", "value": []},
+        {"op": "replace", "path": "/tests/0/ruleIds", "value": []},
+        {"op": "replace", "path": "/verification/checks/0/ruleIds", "value": []}
+      ],
+      "expect": {"valid": true, "problems": [], "warnings": []}
+    },
+    {
+      "name": "empty-rules-without-note",
+      "document": "documents/short.json",
+      "patch": [{"op": "replace", "path": "/rules", "value": []}],
+      "expect": {"valid": false, "problems": [{"code": "schema", "pointer": "/rulesNone"}], "warnings": []}
+    },
+    {
+      "name": "empty-policies-without-note",
+      "document": "documents/short.json",
+      "patch": [{"op": "remove", "path": "/policiesNone"}],
+      "expect": {"valid": false, "problems": [{"code": "schema", "pointer": "/policiesNone"}], "warnings": []}
+    },
+    {
+      "name": "short-too-many-rules",
+      "document": "documents/short.json",
+      "patch": [
+        {"op": "add", "path": "/rules/-", "value": {"id": "R2", "status": "kept", "verdict": "holds", "text": "A synthetic rule.", "evidence": "See E1.", "guard": "None.", "depends": "no setting"}},
+        {"op": "add", "path": "/rules/-", "value": {"id": "R3", "status": "kept", "verdict": "holds", "text": "A synthetic rule.", "evidence": "See E1.", "guard": "None.", "depends": "no setting"}},
+        {"op": "add", "path": "/rules/-", "value": {"id": "R4", "status": "kept", "verdict": "holds", "text": "A synthetic rule.", "evidence": "See E1.", "guard": "None.", "depends": "no setting"}}
+      ],
+      "expect": {"valid": false, "problems": [{"code": "schema", "pointer": "/rules"}], "warnings": []}
+    },
+    {
+      "name": "full-missing-before-after",
+      "document": "documents/full.json",
+      "patch": [{"op": "remove", "path": "/beforeAfter"}],
+      "expect": {"valid": false, "problems": [{"code": "schema", "pointer": "/beforeAfter"}], "warnings": []}
+    },
+    {
+      "name": "committed-with-uncommitted",
+      "document": "documents/full.json",
+      "patch": [{"op": "replace", "path": "/revision/uncommitted", "value": ["shop/checkout.py"]}],
+      "expect": {"valid": false, "problems": [{"code": "schema", "pointer": "/revision/uncommitted"}], "warnings": []}
+    },
+    {
+      "name": "local-without-uncommitted",
+      "document": "documents/full.json",
+      "patch": [{"op": "replace", "path": "/revision/state", "value": "local"}],
+      "expect": {"valid": false, "problems": [{"code": "schema", "pointer": "/revision/uncommitted"}], "warnings": []}
+    },
+    {
+      "name": "violated-without-origin",
+      "document": "documents/full.json",
+      "patch": [{"op": "replace", "path": "/rules/0/verdict", "value": "violated"}],
+      "expect": {"valid": false, "problems": [{"code": "schema", "pointer": "/rules/0/origin"}], "warnings": []}
+    },
+    {
+      "name": "policy-without-note",
+      "document": "documents/full.json",
+      "patch": [{"op": "remove", "path": "/policies/0/effects/0/note"}],
+      "expect": {"valid": false, "problems": [{"code": "schema", "pointer": "/policies/0/effects/0/note"}], "warnings": []}
+    },
+    {
+      "name": "role-without-note",
+      "document": "documents/full.json",
+      "patch": [{"op": "replace", "path": "/summary/role", "value": "not-established"}],
+      "expect": {"valid": false, "problems": [{"code": "schema", "pointer": "/summary/roleNote"}], "warnings": []}
+    },
+    {
+      "name": "annotated-tag-is-not-a-commit-sha",
+      "document": "documents/full.json",
+      "gitTag": {"name": "checkout-release", "date": "2026-01-04T10:00:00+00:00", "message": "Mark the checkout release", "sha": "c6a03eddfdd9e5199c11c65d5d1aeefd43c0b70a"},
+      "patch": [{"op": "replace", "path": "/revision/head", "value": "c6a03eddfdd9e5199c11c65d5d1aeefd43c0b70a"}],
+      "expect": {"valid": false, "problems": [{"code": "foreign-sha", "pointer": "/revision/head"}], "warnings": []}
+    },
+    {
+      "name": "lines-outside-hunk-with-low-rename-limit",
+      "document": "documents/full.json",
+      "gitConfig": {"diff.renameLimit": "1"},
+      "patch": [
+        {"op": "replace", "path": "/topics/2/locations/1/start", "value": 8},
+        {"op": "replace", "path": "/topics/2/locations/1/end", "value": 9}
+      ],
+      "expect": {"valid": false, "problems": [{"code": "bad-lines", "pointer": "/topics/2/locations/1"}], "warnings": []}
+    },
+    {
+      "name": "artifact-only-diff",
+      "document": "documents/short.json",
+      "worktree": {"write": {"docs/reviews/checkout.md": "Checkout review.\n"}, "delete": []},
+      "gitCommit": {"date": "2026-01-04T10:00:00+00:00", "message": "Record the checkout review", "sha": "9fbc4ec4880cfbfb501d7d38629a1e4f4dd896c5"},
+      "patch": [
+        {"op": "replace", "path": "/revision/base", "value": "54ea1f4ecaa9f3ff72a83a6d8948383c01ae6515"},
+        {"op": "replace", "path": "/revision/head", "value": "9fbc4ec4880cfbfb501d7d38629a1e4f4dd896c5"},
+        {"op": "replace", "path": "/sources/commits", "value": [{"sha": "9fbc4ec4880cfbfb501d7d38629a1e4f4dd896c5", "subject": "Record the checkout review"}]},
+        {"op": "replace", "path": "/topics", "value": []},
+        {"op": "replace", "path": "/rules", "value": []},
+        {"op": "add", "path": "/rulesNone", "value": "The review does not modify any shop rules."},
+        {"op": "replace", "path": "/tests", "value": []},
+        {"op": "replace", "path": "/verification/checks", "value": []},
+        {"op": "replace", "path": "/changes/0/topicIds", "value": []},
+        {"op": "replace", "path": "/changes/0/paths", "value": ["docs/reviews/checkout.md"]}
+      ],
+      "expect": {"valid": false, "problems": [{"code": "path-not-in-diff", "pointer": "/changes/0/paths/0"}], "warnings": []}
+    }
+  ]
+}
