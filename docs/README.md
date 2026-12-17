@@ -9,6 +9,7 @@
 ## Plugin Guides
 
 - [Code Review](plugins/code-review.md) — Security, architecture, and code quality analysis
+- [Overview JSON v1](plugins/code-review/overview-json.md) — Versioned exchange format of the change overview: schema, validator and conformance suite
 - [Commit](plugins/commit.md) — Conventional Commits message generation
 - [Delivery](plugins/delivery.md) — Plan format, automatic routing, task delivery, reviews, QA on testable changes, resuming, and debug runs for bugs; starts from Superpowers, plan mode or a Delivery command
 - [Frontend Developer](plugins/frontend-developer.md) — TypeScript + React best practices, TDD, modern tooling patterns

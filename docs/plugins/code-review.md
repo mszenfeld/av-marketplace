@@ -2,7 +2,7 @@
 
 Security, architecture, and code quality analysis for your codebase.
 
-**Version:** 2.9.1
+**Version:** 2.10.0
 
 ## Commands
 
@@ -246,6 +246,8 @@ Violations appear in a callout on the first screen and come first among the rule
 
 **Rendering and cost.** One model session writes both files and normally dispatches one outside reader. The render check takes screenshots of the page in light and dark and of each figure. In Claude Code it uses a temporary local HTTP server because Playwright MCP blocks `file://` navigation by default. Playwright MCP saves those screenshots and its page snapshots in `.playwright-mcp/` in the repository; the command gives that directory its own `.gitignore`, as it does for `docs/reviews/overviews/`, unless git already ignores it or it has a `.gitignore` of its own. In OMP the browser opens the HTML file directly. If no browser is available, the command can still produce both files and reports `Render: not checked (<reason>)`.
 
+**Overview JSON.** The command does not write JSON yet. The [Overview JSON v1](code-review/overview-json.md) contract describes the format for tools that read a change overview.
+
 #### Lines for automation
 
 On success the command ends with these five lines. Paths are relative to the repository root; the command prints one outcome per line.
@@ -481,6 +483,8 @@ Guides `/overview` in writing for a reader who has no context beyond the task ti
 
 The skill ships `overview.py`: `scope` gathers changes and inputs, `paths` chooses git-ignored filenames, `check` validates both artifacts, `text` extracts the overview for the outside reader, and `serve` starts a temporary local HTTP server for the Claude Code render check and keeps Playwright MCP's `.playwright-mcp/` out of git.
 
+The skill also ships `overview-v1.schema.json` and `overview_json.py`. Run `overview_json.py validate` to check a JSON document against the schema and the repository diff.
+
 ### Developer Plugins Integration
 
 **Skill:** `developer-plugins-integration`
@@ -648,6 +652,8 @@ Each auto-accepted finding is listed under **Auto-accepted** in the run summary,
 
 <a id="upgrade-notes"></a>
 ## Upgrade Notes
+
+**`code-review` 2.10.0 adds the overview JSON v1 contract.** Tools that read change overviews get a schema, a reference validator and a conformance suite. `/overview` and the other commands work as before.
 
 **`code-review` 2.9.1 keeps the render check's browser files out of git.** In Claude Code, Playwright MCP saved the overview's screenshots and page snapshots in `.playwright-mcp/` in the repository, where `git status` listed them and a commit could pick them up. The render check now gives that directory its own `.gitignore` with `*` before it opens the browser. Files git already tracks there stay tracked. A `.playwright-mcp/` that git already ignores or that has its own `.gitignore` is left as it is; if git does not ignore the files written there, the command's report says so. Untracked files that 2.9.0 left there become ignored too.
 
