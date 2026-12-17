@@ -4,6 +4,7 @@ Run: PYTHONDONTWRITEBYTECODE=1 uv run python3 plugins/code-review/tests/test_aut
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -12,14 +13,17 @@ import sys
 import tempfile
 import unittest
 from typing import cast
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "skills/decision-gate/scripts/auto_accept.py"
 sys.path.insert(0, str(SCRIPT.parent))
 
 from av_config.errors import InvalidConfig
 from auto_accept import AutoAcceptConfig
+from auto_accept import classify_doc_paths
 
 BASE = "version = 1\n[code-review]\n"
+INSTRUCTION = "instruction file, not documentation"
 KEY = "code-review.auto_accept_min_confidence"
 GATE_KEY = "code-review.auto_accept_gate"
 AFTER_KEY = "code-review.after_review"
@@ -47,6 +51,24 @@ class AutoAcceptTests(unittest.TestCase):
     def put_user(self, text: str) -> None:
         self.user_file.parent.mkdir(parents=True, exist_ok=True)
         self.user_file.write_text(text, encoding="utf-8")
+
+    def tree(self) -> dict[str, tuple[str, bytes, int]]:
+        """Every entry under the repository, .git included, without following links."""
+
+        snapshot = {".": ("dir", b"", self.repo.lstat().st_mtime_ns)}
+        for directory, names, files in os.walk(self.repo):
+            for name in (*names, *files):
+                path = Path(directory) / name
+                status = path.lstat()
+                key = path.relative_to(self.repo).as_posix()
+                if path.is_symlink():
+                    snapshot[key] = ("link", os.fsencode(os.readlink(path)), status.st_mtime_ns)
+                elif path.is_dir():
+                    snapshot[key] = ("dir", b"", status.st_mtime_ns)
+                else:
+                    snapshot[key] = ("file", path.read_bytes(), status.st_mtime_ns)
+
+        return snapshot
 
     def cli(self, *args: str, repo: Path | None = None) -> subprocess.CompletedProcess[str]:
         # Insert before doc-paths' --, never among its path arguments.
@@ -657,6 +679,208 @@ class AutoAcceptTests(unittest.TestCase):
         self.assertEqual(report, {
             "documentation": [], "other": paths,
             "reasons": {path: "outside the repository" for path in paths},
+        })
+
+    def test_doc_paths_refuse_instruction_files_before_documentation_rules(self) -> None:
+        paths = [
+            ".claude/commands/README.md",
+            "plugins/x/agents/CHANGELOG.md",
+            "plugins-omp/x/commands/sub/Contributing.md",
+            ".claude/rules/README.md",
+            "docs/CLAUDE.md",
+            "doc/AGENTS.md",
+            "docs/guide/SKILL.md",
+            "src/pkg/REVIEW.md",
+            ".omp/agents/README.md",
+            ".claude/skills/role/README.md",
+            "plugins/x/skills/y/references/CHANGELOG.md",
+            "pkg/.claude/commands/deep/README.md",
+            "vendor/plugins/x/rules/README.md",
+        ]
+        report = self.report(self.cli("doc-paths", "--", *paths))
+        self.assertEqual(report, {
+            "documentation": [], "other": paths,
+            "reasons": {path: INSTRUCTION for path in paths},
+        })
+
+    def test_doc_paths_match_instruction_names_and_segments_in_any_case(self) -> None:
+        paths = [
+            ".Claude/Commands/readme.md",
+            "PLUGINS/x/AGENTS/changelog.md",
+            "Plugins-OMP/x/Rules/sub/README.MD",
+            ".OMP/Skills/s/Readme.rst",
+            "docs/claude.md",
+            "doc/Agents.md",
+            "Docs/Skill.md",
+            "docs/api/Review.md",
+        ]
+        report = self.report(self.cli("doc-paths", "--", *paths))
+        self.assertEqual(report, {
+            "documentation": [], "other": paths,
+            "reasons": {path: INSTRUCTION for path in paths},
+        })
+
+    def test_doc_paths_keep_ordinary_documentation_beside_instruction_names(self) -> None:
+        paths = [
+            "README.md",
+            "docs/README.md",
+            "src/README.md",
+            "src/pkg/readme.rst",
+            "doc/guide.md",
+            "src/commands-guide/README.md",
+            "src/commands/README.md",
+            "docs/agents/guide.md",
+            "docs/skills/index.md",
+            ".claude-old/commands/README.md",
+            "plugins-guide/x/agents/README.md",
+            "plugins/x/README.md",
+            "docs/CLAUDE-notes.md",
+            "docs/agents-overview.md",
+        ]
+        report = self.report(self.cli("doc-paths", "--", *paths))
+        self.assertEqual(report, {"documentation": paths, "other": [], "reasons": {}})
+
+    def test_doc_paths_refuse_instruction_files_in_manifest_plugins(self) -> None:
+        self.put("{}\n", ".claude-plugin/plugin.json")
+        self.put("{}\n", "omp/native/p/.omp-plugin/plugin.json")
+        self.put("{}\n", "pkg/tool/.claude-plugin/plugin.json")
+        paths = [
+            "README.md",
+            "commands/README.md",
+            "omp/native/p/README.md",
+            "omp/native/p/agents/README.md",
+            "omp/native/q/agents/README.md",
+            "omp/native/p/skills/s/README.md",
+            "src/agents/README.md",
+            "pkg/tool/commands/sub/CHANGELOG.md",
+            "pkg/tool/docs/README.md",
+        ]
+        other = [
+            "commands/README.md",
+            "omp/native/p/agents/README.md",
+            "omp/native/p/skills/s/README.md",
+            "pkg/tool/commands/sub/CHANGELOG.md",
+        ]
+        report = self.report(self.cli("doc-paths", "--", *paths))
+        self.assertEqual(report, {
+            "documentation": [
+                "README.md", "omp/native/p/README.md", "omp/native/q/agents/README.md",
+                "src/agents/README.md", "pkg/tool/docs/README.md",
+            ],
+            "other": other,
+            "reasons": {path: INSTRUCTION for path in other},
+        })
+
+    def test_doc_paths_refuse_instruction_files_through_directory_aliases_both_ways(self) -> None:
+        for directory in (
+            ".claude/commands/sub", "plugins/x/agents", "docs/landing", "doc/rules-copy",
+            "src", "plugins-omp/x",
+        ):
+            (self.repo / directory).mkdir(parents=True)
+
+        self.put("{}\n", "pkg/tool/.claude-plugin/plugin.json")
+        (self.repo / "pkg/tool/commands").mkdir()
+        self.put("# Shared\n", "docs/shared-agents/README.md")
+
+        for alias, target in (
+            ("docs/guide", "../.claude/commands"),
+            ("doc/team", "../plugins/x/agents"),
+            ("src/tool", "../pkg/tool"),
+            (".claude/agents", "../docs/shared-agents"),
+            ("plugins-omp/x/rules", "../../doc/rules-copy"),
+            ("docs/harness", "../.claude"),
+            (".claude/commands/sub/b", "../../../docs/landing"),
+            ("docs/through", "../.claude/commands/sub"),
+            ("docs/shortcut", "../.claude/agents"),
+        ):
+            (self.repo / alias).symlink_to(target, target_is_directory=True)
+
+        paths = [
+            "docs/guide/README.md",
+            "doc/team/notes.md",
+            "src/tool/commands/README.md",
+            ".claude/agents/README.md",
+            "plugins-omp/x/rules/guide.md",
+            "docs/harness/agents/README.md",
+            "docs/through/b/README.md",
+            "docs/shortcut/README.md",
+        ]
+        report = self.report(self.cli("doc-paths", "--", *paths))
+        self.assertEqual(report, {
+            "documentation": [], "other": paths,
+            "reasons": {path: INSTRUCTION for path in paths},
+        })
+
+    def test_doc_paths_flag_one_instruction_edit_in_a_mixed_list_without_writing(self) -> None:
+        self.put("# Project\n", "README.md")
+        self.put("# Guide\n", "docs/guide.md")
+        self.put("# Commands\n", ".claude/commands/README.md")
+        before = self.tree()
+        documentation = ["README.md", "docs/guide.md"]
+        other = [".claude/commands/README.md", ".claude/agents/new/README.md", "docs/AGENTS.md"]
+
+        report = self.report(self.cli("doc-paths", "--", *documentation, *other))
+        self.assertEqual(report, {
+            "documentation": documentation, "other": other,
+            "reasons": {path: INSTRUCTION for path in other},
+        })
+        self.assertEqual(self.tree(), before)
+        self.assertFalse((self.repo / ".claude/agents").exists())
+        self.assertFalse((self.repo / "docs/AGENTS.md").exists())
+
+    def test_doc_paths_refuse_plugins_whose_manifest_cannot_be_inspected(self) -> None:
+        (self.repo / "pkg/locked/.claude-plugin").mkdir(parents=True)
+        (self.repo / "pkg/open").mkdir()
+        real = os.lstat
+
+        def fake(path: str | os.PathLike[str]) -> os.stat_result:
+            if os.fspath(path).endswith("pkg/locked/.claude-plugin/plugin.json"):
+                raise PermissionError(errno.EACCES, "denied")
+
+            return real(path)
+
+        with mock.patch.object(os, "lstat", side_effect=fake):
+            report = classify_doc_paths(
+                self.repo, ["pkg/locked/commands/README.md", "pkg/open/commands/README.md"],
+            )
+
+        self.assertEqual(report, {
+            "documentation": ["pkg/open/commands/README.md"],
+            "other": ["pkg/locked/commands/README.md"],
+            "reasons": {"pkg/locked/commands/README.md": INSTRUCTION},
+        })
+
+    def test_doc_paths_refuse_plugins_with_aliased_manifest_directories(self) -> None:
+        external = Path(self.tmp.name) / "external-manifest"
+        external.mkdir()
+        (external / "plugin.json").write_text("{}\n", encoding="utf-8")
+        (self.repo / "pkg/linked").mkdir(parents=True)
+        (self.repo / "pkg/dangling").mkdir()
+        (self.repo / "pkg/linked/.claude-plugin").symlink_to(external, target_is_directory=True)
+        (self.repo / "pkg/dangling/.omp-plugin").symlink_to("missing", target_is_directory=True)
+        paths = ["pkg/linked/commands/README.md", "pkg/dangling/agents/README.md"]
+
+        report = self.report(self.cli("doc-paths", "--", *paths))
+        self.assertEqual(report, {
+            "documentation": [], "other": paths,
+            "reasons": {path: INSTRUCTION for path in paths},
+        })
+
+    def test_doc_paths_refuse_symlink_chains_too_long_to_inspect(self) -> None:
+        (self.repo / "real").mkdir()
+        (self.repo / "c40").symlink_to("real", target_is_directory=True)
+        for index in range(39, -1, -1):
+            (self.repo / f"c{index}").symlink_to(f"c{index + 1}", target_is_directory=True)
+
+        (self.repo / "d1").symlink_to("real", target_is_directory=True)
+        (self.repo / "d0").symlink_to("d1", target_is_directory=True)
+        paths = ["c0/README.md", "d0/README.md"]
+
+        report = self.report(self.cli("doc-paths", "--", *paths))
+        self.assertEqual(report, {
+            "documentation": ["d0/README.md"],
+            "other": ["c0/README.md"],
+            "reasons": {"c0/README.md": "unresolvable path"},
         })
 
     def test_doc_paths_require_at_least_one_path(self) -> None:

@@ -6,8 +6,10 @@ import argparse
 from collections.abc import Mapping
 from collections.abc import Sequence
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 from typing import cast
@@ -45,6 +47,13 @@ DOC_SUFFIXES = {".md", ".mdx", ".rst", ".adoc"}
 DOC_DIRS = {"docs", "doc"}
 DOC_STEMS = {"README", "CHANGELOG", "CONTRIBUTING"}
 RECORD_DIRS = {("docs", "reviews"), ("docs", "testing"), ("docs", "plans")}
+INSTRUCTION_NAMES = {"claude.md", "agents.md", "skill.md", "review.md"}
+INSTRUCTION_DIRS = {"commands", "agents", "rules", "skills"}
+HARNESS_DIRS = {".claude", ".omp"}
+PLUGIN_DIRS = {"plugins", "plugins-omp"}
+MANIFEST_DIRS = (".claude-plugin", ".omp-plugin")
+MANIFEST = "plugin.json"
+MAX_LINK_HOPS = 40
 
 
 class AutoAcceptConfig:
@@ -154,6 +163,115 @@ class AutoAcceptConfig:
         return {"trusted": approved_hash}
 
 
+def _plugin_manifest(directory: Path) -> bool:
+    """Whether a physical directory holds either edition's plugin manifest.
+
+    Only an absent manifest counts as none. A symbolic-link manifest directory
+    is never followed, and any other inspection error counts as a manifest, so
+    an aliased or unreadable plugin is refused rather than admitted.
+    """
+
+    for name in MANIFEST_DIRS:
+        try:
+            status = os.lstat(directory / name)
+
+            if stat.S_ISLNK(status.st_mode):
+                return True
+
+            if not stat.S_ISDIR(status.st_mode):
+                continue
+
+            os.lstat(directory / name / MANIFEST)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return True
+
+        return True
+
+    return False
+
+
+def _instruction_root(repo: Path, names: Sequence[str], directory: Path) -> bool:
+    """Whether a directory's `commands/`, `agents/`, `rules/` and `skills/` hold instructions.
+
+    The directory is judged by the names the given path uses for it and, when
+    it resolves inside the repository, by its physical location: a `.claude/`
+    or `.omp/` directory, a directory directly under `plugins/` or
+    `plugins-omp/`, or one holding a plugin manifest.
+    """
+
+    inside = directory.is_relative_to(repo)
+    views = [names, directory.relative_to(repo).parts] if inside else [names]
+
+    for view in views:
+        lowered = [name.lower() for name in view]
+
+        if lowered and lowered[-1] in HARNESS_DIRS:
+            return True
+
+        if len(lowered) >= 2 and lowered[-2] in PLUGIN_DIRS:
+            return True
+
+    return inside and _plugin_manifest(directory)
+
+
+def _instruction_file(repo: Path, path: Path) -> bool:
+    """Whether a repository-relative path reaches an agent, command, rule or skill instruction.
+
+    Names and directory segments compare whole and case-insensitively. The walk
+    expands every symbolic link on the way, as path resolution does, and checks
+    each directory it enters both by the names its text gives it and by where
+    it physically is, so no alias anywhere along the path, in either direction,
+    hides an instruction directory. An ordinary `src/commands/` stays ordinary.
+    More than MAX_LINK_HOPS link expansions raise RuntimeError.
+    """
+
+    if path.name.lower() in INSTRUCTION_NAMES:
+        return True
+
+    # A stack of (component, the components before it in the same text).
+    pending = [(part, path.parts[:index]) for index, part in enumerate(path.parts[:-1])][::-1]
+    directory = repo
+    hops = 0
+
+    while pending:
+        part, names = pending.pop()
+
+        if part == "..":
+            directory = directory.parent
+            continue
+
+        if part.lower() in INSTRUCTION_DIRS and _instruction_root(repo, names, directory):
+            return True
+
+        entry = directory / part
+
+        try:
+            link = stat.S_ISLNK(os.lstat(entry).st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            link = False
+
+        if not link:
+            directory = entry
+            continue
+
+        hops += 1
+
+        if hops > MAX_LINK_HOPS:
+            raise RuntimeError("symbolic link chain too long")
+
+        target = Path(os.readlink(entry))
+        steps = target.parts[1:] if target.is_absolute() else target.parts
+
+        if target.is_absolute():
+            directory = Path(target.anchor)
+
+        pending.extend([(step, steps[:index]) for index, step in enumerate(steps)][::-1])
+
+    return False
+
+
 def _doc_path_reason(repo: Path, path: str) -> str | None:
     if "'" in path or any(ord(character) < 0x20 or ord(character) == 0x7F for character in path):
         return "unsafe characters"
@@ -193,6 +311,15 @@ def _doc_path_reason(repo: Path, path: str) -> str | None:
 
     if tuple(part.lower() for part in physical.parts[:2]) in RECORD_DIRS:
         return "review or QA record, not documentation"
+
+    # Refuse instructions before any documentation rule can admit them.
+    try:
+        instruction = _instruction_file(repo, candidate)
+    except (OSError, RuntimeError):
+        return "unresolvable path"
+
+    if instruction:
+        return "instruction file, not documentation"
 
     if physical.suffix.lower() in DOC_SUFFIXES and (
         (physical.parts and physical.parts[0] in DOC_DIRS)
