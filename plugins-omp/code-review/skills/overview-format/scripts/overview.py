@@ -232,10 +232,19 @@ def read_worktree_file(path: Path) -> bytes | None:
     return data if len(data) <= MAX_FILE_BYTES else None
 
 
-def changed_files(repo: Path, base: str, untracked: list[str]) -> list[ChangedFile]:
-    diff = ("-c", "core.quotePath=false", "diff", "-z")
+def changed_files(
+    repo: Path,
+    base: str,
+    untracked: list[str],
+    head: str | None = None,
+    options: tuple[str, ...] = (),
+) -> list[ChangedFile]:
+    """Collect changes against head or, if omitted, the working tree."""
+
+    diff = ("-c", "core.quotePath=false", "diff", "-z", *options)
+    revisions = (base,) if head is None else (base, head)
     stats: dict[tuple[str | None, str], tuple[int | None, int | None]] = {}
-    fields = iter(nul_fields(git(repo, *diff, "--numstat", "-M", base, "--")))
+    fields = iter(nul_fields(git(repo, *diff, "--numstat", "-M", *revisions, "--")))
     for row in fields:
         added, deleted, path = row.split("\t", 2)
         old_path = None
@@ -244,7 +253,7 @@ def changed_files(repo: Path, base: str, untracked: list[str]) -> list[ChangedFi
         stats[old_path, path] = (int(added) if added != "-" else None, int(deleted) if deleted != "-" else None)
 
     files = []
-    fields = iter(nul_fields(git(repo, *diff, "--name-status", "-M", base, "--")))
+    fields = iter(nul_fields(git(repo, *diff, "--name-status", "-M", *revisions, "--")))
     for status in fields:
         path = next(fields)
         old_path, path = (path, next(fields)) if status.startswith(("R", "C")) else (None, path)
@@ -278,6 +287,17 @@ def unescape_git(match: re.Match[bytes]) -> bytes:
     return bytes([int(value, 8)]) if len(value) == 3 else GIT_ESCAPES.get(value, value)
 
 
+def patch_filename(field: str, prefix: str) -> str | None:
+    """Decode the path of a `---`/`+++` patch header; None for /dev/null."""
+
+    filename = field.split("\t", 1)[0]
+    if filename.startswith('"'):
+        quoted = filename[1:-1].encode("utf-8", errors="surrogateescape")
+        filename = GIT_ESCAPE.sub(unescape_git, quoted).decode("utf-8", errors="surrogateescape")
+
+    return None if filename == "/dev/null" else filename.removeprefix(prefix)
+
+
 def patch_additions(repo: Path, base: str) -> Iterator[tuple[str, str]]:
     patch = git(repo, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U0",
                 "--src-prefix=a/", "--dst-prefix=b/", base, "--")
@@ -289,11 +309,7 @@ def patch_additions(repo: Path, base: str) -> Iterator[tuple[str, str]]:
         elif line.startswith("@@ "):
             in_hunk = True
         elif not in_hunk and line.startswith("+++ "):
-            filename = line[4:].split("\t", 1)[0]
-            if filename.startswith('"'):
-                quoted = filename[1:-1].encode("utf-8", errors="surrogateescape")
-                filename = GIT_ESCAPE.sub(unescape_git, quoted).decode("utf-8", errors="surrogateescape")
-            path = filename.removeprefix("b/") if filename != "/dev/null" else ""
+            path = patch_filename(line[4:], "b/") or ""
         elif path and in_hunk and line.startswith("+"):
             yield path, line[1:]
 
