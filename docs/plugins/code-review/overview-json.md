@@ -10,10 +10,12 @@ Overview JSON is the exchange format for tools that read a change overview, such
 
 ## Which code a document describes
 
-- **Repository.** Take the last two path segments of the `origin` remote URL and remove the trailing `.git`, yielding `<owner>/<name>`. Without `origin`, use `local/<name>`: take the checkout's root directory name, replace each run of characters outside `[A-Za-z0-9_.-]` with `-`, then keep at most 194 characters. The `local/` prefix brings the total limit to 200 characters. The validator checks the field's format; it does not derive or compare repository identities.
+- **Repository.** Remove the trailing `.git` from the `origin` remote URL, then take its last two path segments, yielding `<owner>/<name>`. If the second-to-last segment is `_git`, take the segment before `_git` instead: `https://dev.azure.com/<org>/<project>/_git/<repo>` yields `<project>/<repo>`. Percent-decode each selected segment, then replace each run of characters outside `[A-Za-z0-9_.-]` with `-` (for example, `My%20Repo` becomes `My-Repo`). Without `origin`, use `local/<name>`: take the checkout's root directory name, replace each run of characters outside `[A-Za-z0-9_.-]` with `-`, then keep at most 194 characters. The `local/` prefix brings the total limit to 200 characters. The validator checks the field's format; it does not derive or compare repository identities.
 - **Task.** Take the first match of `[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*` in the plan title. If there is no match, try the branch name. Uppercase the match, or use `null` if neither contains one.
 - **Revision.** `revision.base` is the full SHA of the commit the diff starts from. It comes from the merge base or an explicit range. `revision.head` is the full SHA of `HEAD` when the document was produced. Use lowercase hexadecimal: 40 or 64 characters. An explicit `<rev>..HEAD` compares two trees, so `base` need not be an ancestor of `head`.
 - **Local work.** Set `revision.state` to `local` if and only if there are uncommitted changes in scope, and to `committed` otherwise. `revision.uncommitted` lists the sorted, deduplicated paths from `git status --porcelain=v1 -z --untracked-files=all`, including both paths of a rename. Exclude paths under `docs/plans/`, `docs/reviews/`, `docs/testing/` and `docs/superpowers/`. A `committed` document has an empty list.
+
+A local scope has no v1 JSON document if its complete `revision.uncommitted` list exceeds 1,000 entries or contains a path that fails the v1 path rules (for example, a name with a tab or backslash). Tell the user why JSON is unavailable and continue with the HTML overview if available. Do not omit or rewrite paths or label the scope `committed`.
 
 For a PR with head H and base B (the merge base of the target branch and H), apply the first matching rule:
 
@@ -27,6 +29,10 @@ For a PR with head H and base B (the merge base of the target branch and H), app
 | None of the above | This document is for another revision. Do not display it. |
 
 ## Document fields
+
+Every string value is untrusted plain text. Consumers must display it as literal text, even after validation succeeds. Escape it for the output context, or use a text-only rendering API. Do not interpret strings as Markdown or HTML, turn URL-like text into links, or use string values to load resources.
+
+Where the PR display rules permit code links, build them from the consumer's trusted repository URL and the structured revision and location fields. Percent-encode each repository-relative path segment separately, leaving `/` as the separator. For example, `src/report #1.py` becomes `src/report%20%231.py`.
 
 Requirements for an object's fields apply when that object is present. `full` fields are optional in `short`. A required nullable field still needs a key; use `null` when the value is absent. See [Limits](#limits) for lengths and counts.
 
@@ -186,6 +192,8 @@ python3 plugins/code-review/skills/overview-format/scripts/overview_json.py vali
 | `1` | Invalid. At least one problem was found; there is no `validate: ok` line. |
 | `2` | No validation result. The validator prints `error: <message>` for an invocation, schema-loading, repository or read error. |
 
+Producers must redact credentials before writing or exporting an overview. The validator catches known candidates from the scoped diff as a backstop; a passing result does not prove that the document is free of secrets.
+
 Diagnostics go to stdout, warnings first, then problems, with one diagnostic per line:
 
 ```text
@@ -209,6 +217,7 @@ Validation runs in this order:
    3. If `sources.commits` lists any commits, each SHA must appear in `git rev-list <base>..<head>`. Continue after a mismatch.
    4. Compute the scoped diff and compare its mode with `mode`, then check each `changes[].paths` entry against the diff. Continue after a mismatch.
    5. If there are locations, compute hunks and check locations in `topics`, `rules`, `tests` and `verification.checks`, in that order. Report only the first problem per location: wrong side or missing path, reversed line range, unsupported text, end past the file, or no hunk overlap.
+8. **Credentials.** Check all decoded string values, including strings in arrays and unknown fields. Report one `secret` problem per string containing a private-key marker (`PRIVATE KEY-----`) or quoting a candidate credential literally. Use the same candidate detector as [`overview.py check`](../../../plugins/code-review/skills/overview-format/SKILL.md), but scan only added lines from the scoped diff: `base` to `head` for committed documents, or `base` to the working tree plus supported untracked text files for local documents. Apply the same exclusions as the Git stage. When the Git stage cannot establish the snapshot, check for private-key markers only. `secret` messages never quote the matched text; diagnostics mask candidate credentials in messages and unknown field names.
 
 For location checks, the validator inspects the Git tree entry's type and size before reading a blob as bytes. A non-blob entry, a blob over 5 MiB, or a NUL in the first 8,192 bytes makes a location unsupported (`bad-lines`). For the working-tree side, the file must be regular, at most 5 MiB, and pass the same NUL check. The validator counts LF bytes plus one for nonempty content without a final LF. It reuses line counts for repeated locations on the same side and path. An unexpected Git or file read error gives exit `2`, not `bad-lines`.
 
@@ -217,22 +226,23 @@ For location checks, the validator inspects the Git tree entry's type and size b
 | `too-large` | Document exceeds the byte limit. | `""` | `too-large` |
 | `invalid-json` | The bytes do not decode and parse to a JSON object under the v1 rules. | `""` | `truncated`, `duplicate-key`, `deep-nesting` |
 | `unsupported-version` | Version is missing or is not integer `1`. | `/schemaVersion` | `unsupported-version` |
-| `schema` | A v1 field or condition is invalid or a required field is missing. | The invalid value or missing field | `local-repository-fallback-raw`, `missing-lead`, `path-escape`, `empty-rules-without-note`, `empty-policies-without-note`, `short-too-many-rules`, `full-missing-before-after`, `committed-with-uncommitted`, `local-without-uncommitted`, `violated-without-origin`, `policy-without-note`, `role-without-note` |
+| `schema` | A v1 field or condition is invalid or a required field is missing. | The invalid value or missing field | `local-repository-fallback-raw`, `remote-repository-percent-encoded-raw`, `missing-lead`, `path-escape`, `local-unrepresentable-path`, `empty-rules-without-note`, `empty-policies-without-note`, `short-too-many-rules`, `full-missing-before-after`, `committed-with-uncommitted`, `local-without-uncommitted`, `violated-without-origin`, `policy-without-note`, `role-without-note` |
 | `duplicate-id` | An ID or an internal reference repeats. | The repeated `id` or reference | `duplicate-id` |
 | `unknown-id` | The reference does not name an entry of the required kind. | The reference | `unknown-id` |
 | `inconsistent` | QA counts, summary risk or the risks linked to a rule disagree. | `/verification/qa/total`, `/summary/risk` or `/rules/<i>` | `qa-count`, `risk-mismatch` |
 | `foreign-sha` | A revision is not a full SHA of a commit in the repository, or a source commit is outside the revision range. | `/revision/base`, `/revision/head` or `/sources/commits/<i>/sha` | `foreign-head`, `commit-outside-range`, `annotated-tag-is-not-a-commit-sha` |
 | `local-as-committed` | The document claims the current `HEAD` is committed-only, but there are uncommitted changes in scope. | `/revision/state` | `local-as-committed` |
-| `stale-local` | A local document's head or uncommitted paths do not match checkout state. | `/revision/head` or `/revision/uncommitted` | `stale-local` |
+| `stale-local` | A local document's head or uncommitted paths do not match checkout state. | `/revision/head` or `/revision/uncommitted` | `stale-local`, `local-omits-unrepresentable-path` |
 | `mode-mismatch` | `mode` does not match the scoped diff totals. | `/mode` | `mode-mismatch` |
 | `path-not-in-diff` | A referenced path does not appear in the scoped diff. | The location's `path` or the `changes[].paths` item | `path-not-in-diff`, `artifact-only-diff` |
 | `wrong-side` | The location's path appears only on the opposite side. | The location's `side` | `deleted-file-new-side`, `renamed-file-old-side` |
 | `bad-lines` | The range is reversed, unsupported, beyond the file or outside its hunks. | The location object | `lines-past-end`, `lines-outside-hunk`, `lines-outside-hunk-with-low-rename-limit` |
+| `secret` | A string contains a private-key marker or a candidate credential from the scoped diff. | The affected string | `local-quotes-secrets` |
 | `unknown-field` (warning) | The schema does not define the field. | The unknown field | `future-field` |
 
 ## Conformance suite
 
-The suite is portable test data. [`repo.json`](../../../plugins/code-review/tests/fixtures/overview-v1/repo.json) describes the Git repository; [`cases.json`](../../../plugins/code-review/tests/fixtures/overview-v1/cases.json) defines 41 cases. The [reference runner](../../../plugins/code-review/tests/test_overview_json.py) exercises the CLI.
+The suite is portable test data. [`repo.json`](../../../plugins/code-review/tests/fixtures/overview-v1/repo.json) describes the Git repository; [`cases.json`](../../../plugins/code-review/tests/fixtures/overview-v1/cases.json) defines the cases. The [reference runner](../../../plugins/code-review/tests/test_overview_json.py) exercises the CLI.
 
 **Build the repository.** `repo.json` has `objectFormat`, `branch`, `origin`, `author` (`name`, `email`) and an ordered `commits` array. Each commit has `id`, `date`, `message`, `write` (path to contents), `delete` (paths) and the expected `sha`.
 
@@ -240,7 +250,7 @@ The suite is portable test data. [`repo.json`](../../../plugins/code-review/test
 2. From the build directory, run `git init -q -b <branch> --object-format=<objectFormat> <dir>` and `git remote add origin <origin>`. Check that `git rev-parse --show-toplevel` resolves to the build directory before staging anything. Run Git with that directory as its working directory.
 3. For each commit in order, delete the listed paths and write each `write` value as exact UTF-8 bytes, creating parent directories. Run `git add --all`, then `git commit -q -m <message>` with both `GIT_AUTHOR_DATE` and `GIT_COMMITTER_DATE` set to the specified `date`. Check that `git rev-parse HEAD` matches `sha`.
 
-**Run the cases.** `cases.json` has `schemaVersion: 1` and a `cases` array. Each entry has a `name`, exactly one of `document` (a suite-relative `documents/` path) or `nestedArrays` (a count), and `expect`. `expect` has `valid` (boolean), `problems` and `warnings` (arrays of `{code, pointer}` pairs, with pointers stored as strings). The remaining fields are optional.
+**Run the cases.** `cases.json` has `schemaVersion: 1` and a `cases` array. Each entry has a `name`, exactly one of `document` (a suite-relative `documents/` path) or `nestedArrays` (a count), and `expect`. `expect` has `valid` (boolean), `problems` and `warnings` (arrays of `{code, pointer}` pairs, with pointers stored as strings) and can include `absentFromOutput` (strings that must not appear on stdout or stderr). The remaining fields are optional.
 
 1. Copy the complete fixture repository for each case, preserving symlinks. Apply any `gitConfig` key/value pairs with `git config <key> <value>` in that copy, then apply `worktree.delete` and `worktree.write` as for fixture commits.
 2. If present, `gitCommit` (`date`, `message`, `sha`) stages all changes and commits them with the fixture identity and the specified date and message. Check the resulting `HEAD` against `sha`. Next, if present, `gitTag` (`name`, `date`, `message`, `sha`) creates an annotated tag at `HEAD` with `git tag -a -m <message> <name>`, using the fixture committer and the supplied date. Check `git rev-parse <name>` against the tag-object `sha`.

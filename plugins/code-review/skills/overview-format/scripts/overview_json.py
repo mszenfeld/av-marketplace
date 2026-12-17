@@ -7,22 +7,25 @@ import re
 import subprocess
 from collections import defaultdict
 from collections.abc import Iterator
-from itertools import chain
 from pathlib import Path
 from typing import NamedTuple
 
 from overview import (
     ARTIFACT_DIRS,
     MAX_FILE_BYTES,
+    PRIVATE_KEY_MARKER,
     OverviewError,
     Parser,
     Totals,
     changed_files,
     choose_mode,
     git,
+    masked,
     patch_filename,
     read_worktree_file,
     repo_root,
+    secret_pattern,
+    secrets_in_line,
     uncommitted_paths,
     untracked_paths,
 )
@@ -34,7 +37,7 @@ DIFF_OPTIONS = (
     "--diff-algorithm=myers", "--indent-heuristic", "--inter-hunk-context=0",
     "--no-ext-diff", "--no-textconv", "-l1000",
 )
-HUNK = re.compile(r"^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@")
+HUNK = re.compile(rb"^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@")
 KEYWORDS = frozenset((
     "$schema", "$id", "$defs", "$ref", "title", "description", "type", "properties", "required",
     "items", "enum", "const", "pattern", "minLength", "maxLength", "minItems", "maxItems", "minimum",
@@ -221,7 +224,8 @@ def reference_issues(references: Iterator[tuple[Pointer, str]], known: set[str])
         seen.add(identifier)
 
 
-def identifier_issues(document: dict) -> Iterator[Diagnostic]:
+def identifier_issues(document: dict) -> list[Diagnostic]:
+    issues: list[Diagnostic] = []
     seen: set[str] = set()
     groups: dict[Pointer, set[str]] = {}
     for group in ID_GROUPS:
@@ -229,7 +233,7 @@ def identifier_issues(document: dict) -> Iterator[Diagnostic]:
         for pointer, item in entries(document, group):
             identifier = item["id"]
             if identifier in seen:
-                yield Diagnostic("duplicate-id", (*pointer, "id"), f"Repeated ID {json.dumps(identifier)}.")
+                issues.append(Diagnostic("duplicate-id", (*pointer, "id"), f"Repeated ID {json.dumps(identifier)}."))
             identifiers.add(identifier)
             seen.add(identifier)
         groups[group] = identifiers
@@ -239,20 +243,19 @@ def identifier_issues(document: dict) -> Iterator[Diagnostic]:
         ("topics",): ("ruleIds",), ("changes",): ("topicIds",), ("tests",): ("ruleIds",),
         ("verification", "checks"): ("ruleIds", "testIds"), ("risks",): ("ruleIds",), ("figures",): ("topicIds",),
     }
-    references = []
     for group, lists in fields.items():
         for pointer, item in entries(document, group):
             for field in lists:
-                references.extend(reference_issues(
+                issues.extend(reference_issues(
                     (((*pointer, field, str(i)), identifier) for i, identifier in enumerate(item.get(field, ()))),
                     groups[targets[field]],
                 ))
     for pointer, policy in entries(document, ("policies",)):
-        references.extend(reference_issues(
+        issues.extend(reference_issues(
             (((*pointer, "effects", str(i), "ruleId"), effect["ruleId"]) for i, effect in enumerate(policy["effects"])),
             groups[("rules",)],
         ))
-    yield from in_document_order(references, document)
+    return in_document_order(issues, document)
 
 
 def consistency_issues(document: dict) -> Iterator[Diagnostic]:
@@ -286,36 +289,64 @@ def verify_commit(repo: Path, sha: str) -> bool:
     raise OverviewError(f"git rev-parse failed (exit {result.returncode})")
 
 
-def patch_hunks(repo: Path, revisions: tuple[str, ...]) -> HunkRanges:
-    patch = git(
-        repo, "-c", "core.quotePath=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+def _patch_text(line: bytes, offset: int) -> str:
+    end = -1 if line.endswith(b"\n") else None
+    return line[offset:end].decode("utf-8", errors="surrogateescape")
+
+
+def patch_evidence(
+    repo: Path, revisions: tuple[str, ...], sides: set[SidePath], cited: set[SidePath], candidates: set[str],
+) -> HunkRanges:
+    command = [
+        "git", "-c", "core.quotePath=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
         "diff", "--no-color", "-U3", "-M", "--src-prefix=a/", "--dst-prefix=b/", *DIFF_OPTIONS, *revisions, "--",
-    )
+    ]
     ranges: HunkRanges = defaultdict(list)
-    old_path = new_path = None
+    old_key: SidePath | None = None
+    new_key: SidePath | None = None
+    scan_path: str | None = None
     started = False
-    for line in patch.split("\n"):
-        if line.startswith("diff --git "):
-            old_path = new_path = None
-            started = False
-        elif line.startswith("@@ "):
-            started = True
-            match = HUNK.match(line)
-            if match is None:
-                raise OverviewError("Git returned an invalid hunk header.")
-            old_start, old_length, new_start, new_length = match.groups()
-            for side, path, start, length in (
-                ("old", old_path, old_start, old_length), ("new", new_path, new_start, new_length),
-            ):
-                count = int(length) if length is not None else 1
-                if path is not None and count:
-                    first = int(start)
-                    ranges[side, path].append((first, first + count - 1))
-        elif not started:
-            if line.startswith("--- "):
-                old_path = patch_filename(line[4:], "a/")
-            elif line.startswith("+++ "):
-                new_path = patch_filename(line[4:], "b/")
+
+    # Keep Git's full scope for rename matching and secret scanning, but don't buffer the patch.
+    with subprocess.Popen(command, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as diff:
+        assert diff.stdout is not None
+        for line in diff.stdout:
+            if line.startswith(b"diff --git "):
+                old_key = new_key = scan_path = None
+                started = False
+            elif line.startswith(b"@@ "):
+                started = True
+                if old_key is None and new_key is None:
+                    continue
+                match = HUNK.match(line)
+                if match is None:
+                    raise OverviewError("Git returned an invalid hunk header.")
+                old_start, old_length, new_start, new_length = match.groups()
+                for key, start, length in ((old_key, old_start, old_length), (new_key, new_start, new_length)):
+                    if key is not None:
+                        count = int(length) if length is not None else 1
+                        if count:
+                            first = int(start)
+                            ranges[key].append((first, first + count - 1))
+            elif not started:
+                if cited and line.startswith(b"--- "):
+                    path = patch_filename(_patch_text(line, 4), "a/")
+                    if path is not None and ("old", path) in cited:
+                        old_key = "old", path
+                elif line.startswith(b"+++ "):
+                    path = patch_filename(_patch_text(line, 4), "b/")
+                    if path is not None:
+                        key = "new", path
+                        if key in cited:
+                            new_key = key
+                        if key in sides:
+                            scan_path = path
+            elif scan_path is not None and line.startswith(b"+"):
+                candidates.update(secrets_in_line(scan_path, _patch_text(line, 1)))
+        status = diff.wait()
+
+    if status:
+        raise OverviewError(f"git diff failed (exit {status})")
     return ranges
 
 
@@ -381,7 +412,7 @@ def location_issues(
             yield Diagnostic("bad-lines", pointer, "Location does not overlap a diff hunk.")
 
 
-def git_issues(repo: Path, document: dict) -> Iterator[Diagnostic]:
+def git_issues(repo: Path, document: dict, candidates: set[str]) -> Iterator[Diagnostic]:
     revision = document["revision"]
     base, head = revision["base"], revision["head"]
     foreign = False
@@ -414,10 +445,16 @@ def git_issues(repo: Path, document: dict) -> Iterator[Diagnostic]:
                     "foreign-sha", ("sources", "commits", str(i), "sha"), "Commit is not in the revision range.",
                 )
 
+    def inspect_untracked(path: str, data: bytes) -> None:
+        if not path.startswith(ARTIFACT_DIRS):
+            for line in data.decode("utf-8", errors="surrogateescape").split("\n"):
+                candidates.update(secrets_in_line(path, line))
+
     untracked = untracked_paths(repo) if local else []
     new_revision = None if local else head
-    files = changed_files(repo, base, untracked, new_revision, DIFF_OPTIONS)
+    files = changed_files(repo, base, untracked, new_revision, DIFF_OPTIONS, inspect_untracked=inspect_untracked)
     totals = Totals()
+    tracked_additions = False
     paths: set[str] = set()
     sides: set[SidePath] = set()
     untracked_names = set(untracked)
@@ -434,6 +471,8 @@ def git_issues(repo: Path, document: dict) -> Iterator[Diagnostic]:
         if entry.path in untracked_names:
             # changed_files already read untracked files to count their lines.
             line_counts["new", entry.path] = entry.added
+        elif entry.added:
+            tracked_additions = True
 
     mode = choose_mode(totals)
     if mode != document["mode"]:
@@ -443,14 +482,33 @@ def git_issues(repo: Path, document: dict) -> Iterator[Diagnostic]:
             if path not in paths:
                 yield Diagnostic("path-not-in-diff", (*pointer, "paths", str(i)), "Path is not in the scoped diff.")
 
-    locations = location_entries(document)
-    first = next(locations, None)
-    if first is not None:
-        ranges = patch_hunks(repo, (base,) if local else (base, head))
-        for key, count in line_counts.items():
-            if count:
-                ranges[key].append((1, count))
-        yield from location_issues(repo, chain((first,), locations), sides, ranges, base, new_revision, line_counts)
+    cited = {
+        key for _, location in location_entries(document)
+        if (key := (location["side"], location["path"])) in sides
+    }
+    ranges: HunkRanges = {}
+    if tracked_additions or any(key not in line_counts for key in cited):
+        revisions = (base,) if local else (base, head)
+        ranges = patch_evidence(repo, revisions, sides, cited, candidates)
+    for key in cited:
+        count = line_counts.get(key)
+        if count:
+            ranges[key] = [(1, count)]
+    yield from location_issues(repo, location_entries(document), sides, ranges, base, new_revision, line_counts)
+
+
+def secret_issues(value: object, pattern: re.Pattern[str] | None, pointer: Pointer = ()) -> Iterator[Diagnostic]:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            yield from secret_issues(child, pattern, (*pointer, key))
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            yield from secret_issues(child, pattern, (*pointer, str(index)))
+    elif isinstance(value, str):
+        if PRIVATE_KEY_MARKER in value:
+            yield Diagnostic("secret", pointer, "String contains a private-key marker. Redact it before export.")
+        elif pattern is not None and pattern.search(value):
+            yield Diagnostic("secret", pointer, "String quotes a credential from the diff. Redact it before export.")
 
 
 def validate(document_path: Path, directory: Path | None) -> list[Diagnostic]:
@@ -473,7 +531,25 @@ def validate(document_path: Path, directory: Path | None) -> list[Diagnostic]:
         return issues
     issues.extend(identifier_issues(document))
     issues.extend(in_document_order(list(consistency_issues(document)), document))
-    issues.extend(git_issues(repo_root(directory), document))
+    candidates: set[str] = set()
+    issues.extend(in_document_order(list(git_issues(repo_root(directory), document, candidates)), document))
+    pattern = secret_pattern(candidates)
+    issues.extend(secret_issues(document, pattern))
+    if pattern is not None:
+        # Known schema field names must remain valid pointers even if they happen to match a short password.
+        unknown = {issue.pointer for issue in issues if issue.code == "unknown-field"}
+
+        def redact(match: re.Match[str]) -> str:
+            return masked(match[0])
+
+        def redact_pointer(pointer: Pointer) -> Pointer:
+            for index in range(len(pointer)):
+                if pointer[:index + 1] in unknown:
+                    return pointer[:index] + tuple(pattern.sub(redact, part) for part in pointer[index:])
+            return pointer
+
+        return [Diagnostic(issue.code, redact_pointer(issue.pointer), pattern.sub(redact, issue.message))
+                for issue in issues]
     return issues
 
 

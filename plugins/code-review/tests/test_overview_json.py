@@ -13,8 +13,28 @@ from pathlib import Path
 
 PLUGIN = Path(__file__).resolve().parents[1]
 SCRIPT = PLUGIN / "skills/overview-format/scripts/overview_json.py"
+sys.path.insert(0, str(SCRIPT.parent))
+
+import overview
+from overview_json import text_line_count
+
 SUITE = PLUGIN / "tests/fixtures/overview-v1"
 DIAGNOSTIC = re.compile(r'^(problem|warning): ([a-z]+(?:-[a-z]+)*) ("(?:[^"\\]|\\.)*"): .+$')
+
+
+class OverviewV1ConstantsTests(unittest.TestCase):
+    def test_v1_scope_constants_are_frozen(self) -> None:
+        self.assertEqual(
+            overview.ARTIFACT_DIRS,
+            ("docs/plans/", "docs/reviews/", "docs/testing/", "docs/superpowers/"),
+        )
+        self.assertEqual(overview.MAX_FILE_BYTES, 5 * 1024 * 1024)
+        self.assertEqual((overview.SHORT_MAX_FILES, overview.SHORT_MAX_LINES), (3, 50))
+
+    def test_v1_nul_detection_checks_only_the_first_8192_bytes(self) -> None:
+        prefix = b"x" * 8191
+        self.assertIsNone(text_line_count(prefix + b"\0\n"))
+        self.assertEqual(text_line_count(prefix + b"x\0\n"), 1)
 
 
 def fixture_env(parent: Path, author: dict[str, str]) -> dict[str, str]:
@@ -164,6 +184,9 @@ class OverviewJSONTests(unittest.TestCase):
                 result = self.validate(repo, document)
                 expected = case["expect"]
                 self.assertEqual(result.returncode, 0 if expected["valid"] else 1, (result.stdout, result.stderr))
+                for value in expected.get("absentFromOutput", ()):
+                    self.assertNotIn(value, result.stdout)
+                    self.assertNotIn(value, result.stderr)
 
                 lines = result.stdout.splitlines()
                 success = bool(lines) and lines[-1] == "validate: ok"
@@ -178,10 +201,68 @@ class OverviewJSONTests(unittest.TestCase):
                 for level, values in actual.items():
                     self.assertEqual(values, {(item["code"], item["pointer"]) for item in expected[level + "s"]})
 
+    def test_problems_follow_document_order_within_each_stage(self) -> None:
+        document = json.loads((SUITE / "documents/full.json").read_bytes())
+        document["topics"][0]["ruleIds"][0] = "R9"
+        document["risks"][1]["id"] = document["risks"][0]["id"]
+        document["mode"] = "short"
+        document["sources"]["commits"][0]["sha"] = document["revision"]["base"]
+        path = self.workspace / "problem-order.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+
+        result = self.validate(self.template, path)
+        self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
+        self.assertEqual(
+            [": ".join(line.split(": ", 2)[:2]) for line in result.stdout.splitlines()],
+            [
+                'problem: unknown-id "/topics/0/ruleIds/0"',
+                'problem: duplicate-id "/risks/1/id"',
+                'problem: mode-mismatch "/mode"',
+                'problem: foreign-sha "/sources/commits/0/sha"',
+            ],
+        )
+
+    def test_secret_screen_uses_the_cited_commit_not_checkout(self) -> None:
+        added, later = "fixture-committed-password", "fixture-later-password"
+        with tempfile.TemporaryDirectory(dir=self.workspace) as directory:
+            parent = Path(directory)
+            repo = parent / "repo"
+            shutil.copytree(self.template, repo)
+            credentials = repo / "shop/credentials.py"
+            # Git treats a bare CR as part of the added line, not as a separator.
+            credentials.write_bytes(f'note = "fixture"\rpassword = "{added}"\n'.encode("utf-8"))
+            head = commit_worktree(
+                repo, self.env, {"date": "2026-01-04T10:00:00+00:00", "message": "Add fixture credentials"},
+            )
+            credentials.write_text(f'password = "{later}"\n', encoding="utf-8")
+            commit_worktree(
+                repo, self.env, {"date": "2026-01-05T10:00:00+00:00", "message": "Change fixture credentials"},
+            )
+            document = json.loads((SUITE / "documents/full.json").read_bytes())
+            document["revision"]["head"] = head
+            document["rules"][0]["evidence"] = f"The cited value is {added}."
+            document["changes"][0]["description"] = f"The later value is {later}."
+            path = parent / "input.json"
+            path.write_text(json.dumps(document), encoding="utf-8")
+
+            result = self.validate(repo, path)
+            self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
+            problems = [line for line in result.stdout.splitlines() if line.startswith("problem: ")]
+            self.assertEqual(len(problems), 1, result.stdout)
+            self.assertTrue(problems[0].startswith('problem: secret "/rules/0/evidence": '), result.stdout)
+            self.assertNotIn(added, result.stdout + result.stderr)
+
     def test_unreadable_document_is_an_error(self) -> None:
         result = self.validate(self.template, self.workspace / "missing.json")
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
         self.assertTrue(result.stdout.startswith("error: "), result.stdout)
+
+    def test_git_failure_names_subcommand_after_config_options(self) -> None:
+        with self.assertRaisesRegex(overview.OverviewError, r"^git diff failed \(exit \d+\)$"):
+            overview.git(
+                self.template, "-c", "core.quotePath=false", "-c", "diff.noprefix=false",
+                "diff", "HEAD", "fixture-missing-revision", "--",
+            )
 
 
 if __name__ == "__main__":

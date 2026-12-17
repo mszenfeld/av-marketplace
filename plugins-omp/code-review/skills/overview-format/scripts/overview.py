@@ -16,7 +16,7 @@ import stat
 import subprocess
 import time
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from functools import partial
@@ -79,6 +79,7 @@ TOKEN = re.compile(
     r"sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|"
     r"AIza[0-9A-Za-z_-]{35}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
 )
+PRIVATE_KEY_MARKER = "PRIVATE KEY-----"
 SECRET_NAME = r"password|passwd|pwd|secret|token|api[_-]?key|access_key|private_key|client_secret|credential"
 # Start once per run instead of retrying at every character of a long line.
 QUOTED_SECRET = re.compile(
@@ -122,8 +123,11 @@ def git(repo: Path, *args: str, required: bool = True) -> str:
     result = subprocess.run(["git", *args], cwd=repo, capture_output=True, check=False)
     if result.returncode:
         if required:
+            command_index = 0
+            while command_index + 1 < len(args) and args[command_index] == "-c":
+                command_index += 2
             # Git diagnostics can quote arbitrary source text and paths.
-            raise OverviewError(f"git {args[0]} failed (exit {result.returncode})")
+            raise OverviewError(f"git {args[command_index]} failed (exit {result.returncode})")
         return ""
     return result.stdout.decode("utf-8", errors="surrogateescape")
 
@@ -238,6 +242,8 @@ def changed_files(
     untracked: list[str],
     head: str | None = None,
     options: tuple[str, ...] = (),
+    *,
+    inspect_untracked: Callable[[str, bytes], None] | None = None,
 ) -> list[ChangedFile]:
     """Collect changes against head or, if omitted, the working tree."""
 
@@ -261,6 +267,8 @@ def changed_files(
         files.append(ChangedFile(path, old_path, status, added, deleted, classify_area(path)))
     for path in untracked:
         data = read_worktree_file(repo / path)
+        if data is not None and inspect_untracked is not None:
+            inspect_untracked(path, data)
         added = None if data is None else data.count(b"\n") + int(bool(data) and not data.endswith(b"\n"))
         files.append(ChangedFile(path, None, "A", added, 0, classify_area(path)))
     return files
@@ -981,7 +989,7 @@ def readability_warnings(element: Element, section: str = "document") -> Iterato
             yield from readability_warnings(child, section)
 
 
-def secrets_in_line(path: str, line: str) -> Iterator[str]:
+def _credential_literals(path: str, line: str) -> Iterator[str]:
     for match in TOKEN.finditer(line):
         yield match[0]
     for match in QUOTED_SECRET.finditer(line):
@@ -995,6 +1003,12 @@ def secrets_in_line(path: str, line: str) -> Iterator[str]:
         yield match[1]
 
 
+def secrets_in_line(path: str, line: str) -> Iterator[str]:
+    for value in _credential_literals(path, line):
+        if not value.startswith(("$", "<", "{", "%")) and "REDACTED" not in value:
+            yield value
+
+
 def secret_candidates(repo: Path, base: str, outputs: tuple[Path, Path]) -> dict[str, str]:
     excluded = {output.resolve() for output in outputs}
     paths = (path for path in untracked_paths(repo) if repo / path not in excluded)
@@ -1002,9 +1016,13 @@ def secret_candidates(repo: Path, base: str, outputs: tuple[Path, Path]) -> dict
     for entries in (patch_additions(repo, base), untracked_lines(repo, paths)):
         for path, line in entries:
             for value in secrets_in_line(path, line):
-                if not value.startswith(("$", "<", "{", "%")) and "REDACTED" not in value:
-                    candidates.setdefault(value, path)
+                candidates.setdefault(value, path)
     return candidates
+
+
+def secret_pattern(candidates: Iterable[str]) -> re.Pattern[str] | None:
+    values = sorted(candidates, key=len, reverse=True)
+    return re.compile("|".join(map(re.escape, values))) if values else None
 
 
 def masked(value: str) -> str:
@@ -1055,13 +1073,13 @@ def print_check(repo: Path, args: argparse.Namespace) -> int:
         pr_totals = {verdict: pr_counts[verdict] for verdict in RULE_VERDICTS}
         problems.append(f"PR What must stay true verdict counts differ: HTML {html_totals}; PR {pr_totals}")
     for path, contents in zip(paths, (html, markdown)):
-        if "PRIVATE KEY-----" in contents:
+        if PRIVATE_KEY_MARKER in contents:
             problems.append(f"private key marker appears in {path}")
         for value, source in candidates.items():
             if value in contents:
                 problems.append(f"secret from {source} appears in {path}: {masked(value)}")
 
-    redactions = re.compile("|".join(re.escape(value) for value in sorted(candidates, key=len, reverse=True))) if candidates else None
+    redactions = secret_pattern(candidates)
 
     def emit(line: str) -> None:
         print(redactions.sub(lambda match: masked(match[0]), line) if redactions is not None else line)

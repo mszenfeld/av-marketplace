@@ -19,6 +19,18 @@
       "expect": {"valid": false, "problems": [{"code": "schema", "pointer": "/repository"}], "warnings": []}
     },
     {
+      "name": "remote-repository-normalized",
+      "document": "documents/short.json",
+      "patch": [{"op": "replace", "path": "/repository", "value": "example/My-Repo"}],
+      "expect": {"valid": true, "problems": [], "warnings": []}
+    },
+    {
+      "name": "remote-repository-percent-encoded-raw",
+      "document": "documents/short.json",
+      "patch": [{"op": "replace", "path": "/repository", "value": "example/My%20Repo"}],
+      "expect": {"valid": false, "problems": [{"code": "schema", "pointer": "/repository"}], "warnings": []}
+    },
+    {
       "name": "full-valid",
       "document": "documents/full.json",
       "expect": {"valid": true, "problems": [], "warnings": []}
@@ -39,6 +51,82 @@
         "delete": []
       },
       "expect": {"valid": true, "problems": [], "warnings": []}
+    },
+    {
+      "name": "local-quotes-secrets",
+      "document": "documents/full.json",
+      "patch": [
+        {"op": "replace", "path": "/revision/state", "value": "local"},
+        {"op": "replace", "path": "/revision/uncommitted", "value": ["shop/.env", "shop/checkout.py"]},
+        {"op": "replace", "path": "/rules/0/evidence", "value": "Found fixture-local-password in checkout."},
+        {"op": "replace", "path": "/changes/0/description", "value": "Found fixture-env-password in the environment."},
+        {"op": "replace", "path": "/changes/0/topicIds/0", "value": "fixture-local-password"},
+        {"op": "replace", "path": "/summary/lead", "value": "The example also includes -----BEGIN PRIVATE KEY-----."},
+        {"op": "add", "path": "/futureField", "value": {"note": ["URL user info: https://fixture:fx42@example.invalid/"]}}
+      ],
+      "worktree": {
+        "write": {
+          "shop/checkout.py": "from shop.cart import total\nfrom shop.pricing import gross\n\n\ndef checkout(items, discount=0):\n    if not items:\n        raise ValueError(\"empty cart\")\n    return gross(total(items, discount))\n\npassword = \"fixture-local-password\"\n",
+          "shop/.env": "DB_PASSWORD=fixture-env-password\nSERVICE_URL=https://fixture:fx42@example.invalid/\n"
+        },
+        "delete": []
+      },
+      "expect": {
+        "valid": false,
+        "problems": [
+          {"code": "secret", "pointer": "/summary/lead"},
+          {"code": "secret", "pointer": "/rules/0/evidence"},
+          {"code": "secret", "pointer": "/changes/0/description"},
+          {"code": "unknown-id", "pointer": "/changes/0/topicIds/0"},
+          {"code": "secret", "pointer": "/changes/0/topicIds/0"},
+          {"code": "secret", "pointer": "/futureField/note/0"}
+        ],
+        "warnings": [{"code": "unknown-field", "pointer": "/futureField"}],
+        "absentFromOutput": ["fixture-local-password", "fixture-env-password", "fx42", "PRIVATE KEY-----"]
+      }
+    },
+    {
+      "name": "artifact-secret-outside-local-scope",
+      "document": "documents/full.json",
+      "patch": [
+        {"op": "replace", "path": "/revision/state", "value": "local"},
+        {"op": "replace", "path": "/revision/uncommitted", "value": ["shop/local.txt"]},
+        {"op": "replace", "path": "/changes/0/description", "value": "The synthetic value is fixture-artifact-password."}
+      ],
+      "worktree": {
+        "write": {
+          "shop/local.txt": "Local notes.\n",
+          "docs/reviews/credentials.md": "password = \"fixture-artifact-password\"\n"
+        },
+        "delete": []
+      },
+      "expect": {"valid": true, "problems": [], "warnings": []}
+    },
+    {
+      "name": "local-unrepresentable-path",
+      "document": "documents/full.json",
+      "patch": [
+        {"op": "replace", "path": "/revision/state", "value": "local"},
+        {"op": "replace", "path": "/revision/uncommitted", "value": ["shop/local.txt", "shop/tab\tname.txt"]}
+      ],
+      "worktree": {
+        "write": {"shop/local.txt": "Local notes.\n", "shop/tab\tname.txt": "More notes.\n"},
+        "delete": []
+      },
+      "expect": {"valid": false, "problems": [{"code": "schema", "pointer": "/revision/uncommitted/1"}], "warnings": []}
+    },
+    {
+      "name": "local-omits-unrepresentable-path",
+      "document": "documents/full.json",
+      "patch": [
+        {"op": "replace", "path": "/revision/state", "value": "local"},
+        {"op": "replace", "path": "/revision/uncommitted", "value": ["shop/local.txt"]}
+      ],
+      "worktree": {
+        "write": {"shop/local.txt": "Local notes.\n", "shop/tab\tname.txt": "More notes.\n"},
+        "delete": []
+      },
+      "expect": {"valid": false, "problems": [{"code": "stale-local", "pointer": "/revision/uncommitted"}], "warnings": []}
     },
     {
       "name": "future-field",
