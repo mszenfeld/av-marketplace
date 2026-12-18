@@ -696,11 +696,94 @@ class AutoAcceptTests(unittest.TestCase):
             "plugins/x/skills/y/references/CHANGELOG.md",
             "pkg/.claude/commands/deep/README.md",
             "vendor/plugins/x/rules/README.md",
+            ".omp/instructions/README.md",
+            ".omp/prompts/README.md",
+            ".omp/tools/README.md",
+            ".claude/output-styles/README.md",
+            ".opencode/commands/README.md",
+            ".opencode/skills/topic/README.md",
+            ".codex/skills/topic/README.md",
+            ".agent/skills/topic/README.md",
+            ".agents/skills/topic/README.md",
+            "plugins-omp/x/prompts/README.md",
+            "plugins-omp/x/tools/README.md",
         ]
         report = self.report(self.cli("doc-paths", "--", *paths))
         self.assertEqual(report, {
             "documentation": [], "other": paths,
             "reasons": {path: INSTRUCTION for path in paths},
+        })
+
+    def test_doc_paths_refuse_prose_imports_but_keep_literal_examples(self) -> None:
+        self.put(
+            "Read @docs/architecture.md.\n"
+            "Use ``see @docs/inline.md`` as an example.\n"
+            "```markdown\nRead @docs/fenced.md\n```\n"
+            "~~~markdown\nRead @docs/tilde.md\n~~~\n"
+            "Contact user@docs/email.md and see @docs/new.md.\n",
+            "AGENTS.md",
+        )
+        self.put("See @README.md, @notes.md and @docs/design\\ notes.md.\n", "CLAUDE.md")
+        blocked = ["docs/architecture.md", "README.md", "notes.md", "docs/design notes.md", "docs/new.md"]
+        allowed = ["docs/inline.md", "docs/fenced.md", "docs/tilde.md", "docs/email.md"]
+
+        for path in blocked[:-1] + allowed:
+            self.put("# Guide\n", path)
+
+        report = self.report(self.cli("doc-paths", "--", *blocked, *allowed))
+        self.assertEqual(report, {
+            "documentation": allowed, "other": blocked,
+            "reasons": {path: INSTRUCTION for path in blocked},
+        })
+
+    def test_doc_paths_refuse_config_context_imports_through_aliases(self) -> None:
+        guide = self.put("# Guide\n", "docs/guide.md")
+        self.put("See @../links/guide.md.\n", ".omp/AGENTS.md")
+        self.put("See @../nested-guide.md.\n", "docs/topic/.claude/CLAUDE.md")
+        self.put("# Guide\n", "docs/topic/nested-guide.md")
+        self.put("See @../README.md.\n", ".agent/AGENTS.md")
+        self.put("See @../CHANGELOG.md.\n", ".agents/AGENTS.md")
+        self.put("# Guide\n", "docs/topic/unrelated.md")
+        self.put("# Guide\n", "docs/topic/local.md")
+        self.put("See @local.md.\n", "docs/topic/CLAUDE.md")
+        (self.repo / "links").mkdir()
+        (self.repo / "links/guide.md").symlink_to(guide)
+        (self.repo / "manual").symlink_to("docs", target_is_directory=True)
+        blocked = [
+            "manual/guide.md", "manual/topic/local.md", "docs/topic/nested-guide.md", "README.md", "CHANGELOG.md",
+        ]
+
+        report = self.report(self.cli("doc-paths", "--", *blocked, "docs/topic/unrelated.md"))
+        self.assertEqual(report, {
+            "documentation": ["docs/topic/unrelated.md"], "other": blocked,
+            "reasons": {path: INSTRUCTION for path in blocked},
+        })
+
+    def test_doc_paths_refuse_nested_imports_up_to_five_hops(self) -> None:
+        self.put("Read @context/one.md.\n", "AGENTS.md")
+        self.put("@two.md\n", "context/one.md")
+        self.put("@one.md @three.md\n", "context/two.md")
+        self.put("@four.md\n", "context/three.md")
+        self.put("@../docs/guide.md\n", "context/four.md")
+        self.put("@too-deep.md\n", "docs/guide.md")
+        self.put("# Guide\n", "docs/too-deep.md")
+
+        report = self.report(self.cli("doc-paths", "--", "docs/guide.md", "docs/too-deep.md"))
+        self.assertEqual(report, {
+            "documentation": ["docs/too-deep.md"], "other": ["docs/guide.md"],
+            "reasons": {"docs/guide.md": INSTRUCTION},
+        })
+
+    def test_doc_paths_ask_when_context_imports_cannot_be_checked_inside_repo(self) -> None:
+        external = Path(self.tmp.name) / "external.md"
+        external.write_text("# Shared instructions\n", encoding="utf-8")
+        self.put("See @../external.md.\n", "CLAUDE.md")
+        self.put("# Guide\n", "README.md")
+
+        report = self.report(self.cli("doc-paths", "--", "README.md"))
+        self.assertEqual(report, {
+            "documentation": [], "other": ["README.md"],
+            "reasons": {"README.md": "instruction imports leave the repository"},
         })
 
     def test_doc_paths_match_instruction_names_and_segments_in_any_case(self) -> None:
@@ -709,6 +792,8 @@ class AutoAcceptTests(unittest.TestCase):
             "PLUGINS/x/AGENTS/changelog.md",
             "Plugins-OMP/x/Rules/sub/README.MD",
             ".OMP/Skills/s/Readme.rst",
+            ".Claude/Output-Styles/readme.md",
+            ".OpenCode/Skills/topic/readme.md",
             "docs/claude.md",
             "doc/Agents.md",
             "Docs/Skill.md",
@@ -729,6 +814,7 @@ class AutoAcceptTests(unittest.TestCase):
             "doc/guide.md",
             "src/commands-guide/README.md",
             "src/commands/README.md",
+            "docs/tools/guide.md",
             "docs/agents/guide.md",
             "docs/skills/index.md",
             ".claude-old/commands/README.md",
@@ -771,6 +857,29 @@ class AutoAcceptTests(unittest.TestCase):
             "reasons": {path: INSTRUCTION for path in other},
         })
 
+    def test_doc_paths_refuse_manifest_plugin_instructions_through_case_variant_absolute_link(self) -> None:
+        repo = self.repo.resolve()
+        upper_plugin = repo.parent / "REPO/PKG/TOOL"
+        self.put("{}\n", "pkg/tool/.claude-plugin/plugin.json")
+
+        if not upper_plugin.is_dir():
+            self.skipTest("needs a case-insensitive file system")
+
+        self.put("# Guide\n", "docs/README.md")
+        (repo / "pkg/tool/commands").mkdir()
+        (repo / "docs/tool").symlink_to(upper_plugin, target_is_directory=True)
+        # Re-enter through the canonical path so final containment alone cannot
+        # mask a missed inspection of the traversed plugin.
+        (repo / "pkg/tool/commands/back").symlink_to(repo / "docs", target_is_directory=True)
+
+        instruction = "docs/tool/commands/back/README.md"
+        report = self.report(self.cli("doc-paths", "--", instruction, "docs/README.md"))
+        self.assertEqual(report, {
+            "documentation": ["docs/README.md"],
+            "other": [instruction],
+            "reasons": {instruction: INSTRUCTION},
+        })
+
     def test_doc_paths_refuse_instruction_files_through_directory_aliases_both_ways(self) -> None:
         for directory in (
             ".claude/commands/sub", "plugins/x/agents", "docs/landing", "doc/rules-copy",
@@ -805,6 +914,27 @@ class AutoAcceptTests(unittest.TestCase):
             "docs/through/b/README.md",
             "docs/shortcut/README.md",
         ]
+        report = self.report(self.cli("doc-paths", "--", *paths))
+        self.assertEqual(report, {
+            "documentation": [], "other": paths,
+            "reasons": {path: INSTRUCTION for path in paths},
+        })
+
+    def test_doc_paths_fold_unicode_in_instruction_names_and_link_targets(self) -> None:
+        # Create directories with the exact target spelling so this also runs
+        # on filesystems that do not fold Unicode case.
+        (self.repo / "docs").mkdir()
+        paths = []
+        for alias, directory in (
+            ("guide", ".claude/\u017fkills"),
+            ("handbook", ".agent\u017f/rules"),
+            ("reference", "plugin\u017f/tool/commands"),
+        ):
+            self.put("# Guide\n", f"{directory}/README.md")
+            (self.repo / "docs" / alias).symlink_to(f"../{directory}", target_is_directory=True)
+            paths.append(f"docs/{alias}/README.md")
+
+        paths.append("docs/\u017fkill.md")
         report = self.report(self.cli("doc-paths", "--", *paths))
         self.assertEqual(report, {
             "documentation": [], "other": paths,
