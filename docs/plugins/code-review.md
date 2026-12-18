@@ -2,7 +2,7 @@
 
 Security, architecture, and code quality analysis for your codebase.
 
-**Version:** 2.9.2
+**Version:** 2.9.3
 
 ## Commands
 
@@ -655,9 +655,11 @@ Each auto-accepted finding is listed under **Auto-accepted** in the run summary,
 <a id="upgrade-notes"></a>
 ## Upgrade Notes
 
-**`code-review` 2.9.2 no longer auto-accepts a decision that edits an instruction file.** In 2.9.1 the auto-accept policy took a file named `README`, `CHANGELOG` or `CONTRIBUTING`, and any Markdown file under `docs/` or `doc/`, for documentation even when it was an instruction file. Auto-accept rule 7 now sends these decisions to the decision sweep, including for edits to `.claude/commands/README.md`, `.omp/instructions/README.md`, `.opencode/commands/README.md` or `docs/CLAUDE.md`. A recorded `auto@…` decision that edits one fails the documentation-path re-check before its dispatch, like a decision with any other non-documentation path. A file that is an instruction file only through a link elsewhere in the repository, such as `.claude/agents` linked to `../docs/agents`, can still be auto-accepted when the decision edits it under its `docs/` path, as rule 7 describes. Findings that `/fix-all` sends straight to the fixer without a decision are unchanged. Before a finding is rejected because a plan or spec allows the behavior, the auditors and the challenger now check that the allowed exception does not override another guarantee; a conflict keeps the finding.
+**`code-review` 2.9.3 no longer auto-accepts a decision that edits an instruction file.** In 2.9.2 and earlier the auto-accept policy took a file named `README`, `CHANGELOG` or `CONTRIBUTING`, and any Markdown file under `docs/` or `doc/`, for documentation even when it was an instruction file. Auto-accept rule 7 now sends these decisions to the decision sweep, including for edits to `.claude/commands/README.md`, `.omp/instructions/README.md`, `.opencode/commands/README.md` or `docs/CLAUDE.md`. A recorded `auto@…` decision that edits one fails the documentation-path re-check before its dispatch, like a decision with any other non-documentation path. A file that is an instruction file only through a link elsewhere in the repository, such as `.claude/agents` linked to `../docs/agents`, can still be auto-accepted when the decision edits it under its `docs/` path, as rule 7 describes. Findings that `/fix-all` sends straight to the fixer without a decision are unchanged. Before a finding is rejected because a plan or spec allows the behavior, the auditors and the challenger now check that the allowed exception does not override another guarantee; a conflict keeps the finding.
 
 Rule 7 also excludes documentation loaded as project instructions through an `@` import. For example, when a root `AGENTS.md` contains `Read @docs/architecture.md`, a decision that edits `docs/architecture.md` is asked. Adding the import after a decision was recorded can revoke it on replay even when the edited file has not changed.
+
+**`code-review` 2.9.2 lets `/analyze-feedback` start in Oh My Pi again.** Oh My Pi 19.4.0 and later render a command's text as a template before the model reads it, and the nonce check in Step 4.1 held the shell expansion `${#nonce}`, whose `{#` opens a template comment that never closes. OMP refused the command with `Unclosed comment` and never ran it. The check now matches the whole nonce against `^[0123456789abcdef]{32}$`, which also rejects a nonce that is not lowercase hexadecimal; Claude Code runs the command as before.
 
 **`code-review` 2.9.1 keeps the render check's browser files out of git.** In Claude Code, Playwright MCP saved the overview's screenshots and page snapshots in `.playwright-mcp/` in the repository, where `git status` listed them and a commit could pick them up. The render check now gives that directory its own `.gitignore` with `*` before it opens the browser. Files git already tracks there stay tracked. A `.playwright-mcp/` that git already ignores or that has its own `.gitignore` is left as it is; if git does not ignore the files written there, the command's report says so. Untracked files that 2.9.0 left there become ignored too.
 
