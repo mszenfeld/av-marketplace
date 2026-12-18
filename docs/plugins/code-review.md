@@ -2,7 +2,7 @@
 
 Security, architecture, and code quality analysis for your codebase.
 
-**Version:** 2.9.1
+**Version:** 2.9.2
 
 ## Commands
 
@@ -648,6 +648,8 @@ Each auto-accepted finding is listed under **Auto-accepted** in the run summary,
 
 <a id="upgrade-notes"></a>
 ## Upgrade Notes
+
+**`code-review` 2.9.2 lets `/analyze-feedback` start in Oh My Pi again.** Oh My Pi 19.4.0 and later render a command's text as a template before the model reads it, and the nonce check in Step 4.1 held the shell expansion `${#nonce}`, whose `{#` opens a template comment that never closes. OMP refused the command with `Unclosed comment` and never ran it. The check now matches the whole nonce against `^[0123456789abcdef]{32}$`, which also rejects a nonce that is not lowercase hexadecimal; Claude Code runs the command as before.
 
 **`code-review` 2.9.1 keeps the render check's browser files out of git.** In Claude Code, Playwright MCP saved the overview's screenshots and page snapshots in `.playwright-mcp/` in the repository, where `git status` listed them and a commit could pick them up. The render check now gives that directory its own `.gitignore` with `*` before it opens the browser. Files git already tracks there stay tracked. A `.playwright-mcp/` that git already ignores or that has its own `.gitignore` is left as it is; if git does not ignore the files written there, the command's report says so. Untracked files that 2.9.0 left there become ignored too.
 
