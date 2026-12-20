@@ -171,7 +171,7 @@ still uncommitted; `/commit` picks the changes up.
 
 **Purpose:** ship the change with a clean history and guarded pushes.
 
-Before committing, `/code-review:overview` writes an overview for the reviewer (what changes, which rules must hold, and which settings change them) and a PR description section in `docs/reviews/overviews/`; Delivery runs it automatically.
+`/code-review:overview` writes a [change overview](plugins/code-review.md#overview) for the reviewer (what changes, which rules must hold, and which settings affect them) and a section for the PR description in `docs/reviews/overviews/`. A standalone `/review` of branch changes runs it unless `overview_after_review` is `false`. Delivery runs it after the post-review action regardless of that setting.
 
 ```
 /commit
