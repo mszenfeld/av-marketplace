@@ -2,20 +2,21 @@
 
 ## Status and files
 
-Overview JSON is the exchange format for tools that read a change overview, such as Pantheon and PR integrations. This document defines `schemaVersion` 1. `/code-review:overview` does not write JSON yet; it still writes HTML and a Markdown PR section.
+Overview JSON is the exchange format for tools that read a change overview, such as Pantheon and PR integrations. This document defines `schemaVersion` 1. `/code-review:overview` writes `<stem>-overview.json` and renders the HTML and Markdown PR section from it.
 
 - [JSON Schema](../../../plugins/code-review/skills/overview-format/overview-v1.schema.json) — document shape, field types and limits.
 - [Reference validator](../../../plugins/code-review/skills/overview-format/scripts/overview_json.py) — checks a document against the schema and the repository diff.
+- [Renderer](../../../plugins/code-review/skills/overview-format/scripts/overview_render.py) — copies screenshots into the set, renders HTML and PR Markdown, and checks both outputs against the document.
 - [Conformance suite](../../../plugins/code-review/tests/fixtures/overview-v1/) — a reproducible repository, sample documents and expected diagnostics.
 
 ## Which code a document describes
 
 - **Repository.** Remove the trailing `.git` from the `origin` remote URL, then take its last two path segments, yielding `<owner>/<name>`. If the second-to-last segment is `_git`, take the segment before `_git` instead: `https://dev.azure.com/<org>/<project>/_git/<repo>` yields `<project>/<repo>`. Percent-decode each selected segment, then replace each run of characters outside `[A-Za-z0-9_.-]` with `-` (for example, `My%20Repo` becomes `My-Repo`). Without `origin`, use `local/<name>`: take the checkout's root directory name, replace each run of characters outside `[A-Za-z0-9_.-]` with `-`, then keep at most 194 characters. The `local/` prefix brings the total limit to 200 characters. The validator checks the field's format; it does not derive or compare repository identities.
-- **Task.** Take the first match of `[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*` in the plan title. If there is no match, try the branch name. Uppercase the match, or use `null` if neither contains one.
+- **Task.** Take the first match of `[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*` in the plan title. If there is no match, try the branch name. Uppercase the match, or use `null` if there is no match or it exceeds 64 characters.
 - **Revision.** `revision.base` is the full SHA of the commit the diff starts from. It comes from the merge base or an explicit range. `revision.head` is the full SHA of `HEAD` when the document was produced. Use lowercase hexadecimal: 40 or 64 characters. An explicit `<rev>..HEAD` compares two trees, so `base` need not be an ancestor of `head`.
 - **Local work.** Set `revision.state` to `local` if and only if there are uncommitted changes in scope, and to `committed` otherwise. `revision.uncommitted` lists the sorted, deduplicated paths from `git status --porcelain=v1 -z --untracked-files=all`, including both paths of a rename. Exclude paths under `docs/plans/`, `docs/reviews/`, `docs/testing/` and `docs/superpowers/`. A `committed` document has an empty list.
 
-A local scope has no v1 JSON document if its complete `revision.uncommitted` list exceeds 1,000 entries or contains a path that fails the v1 path rules (for example, a name with a tab or backslash). Tell the user why JSON is unavailable and continue with the HTML overview if available. Do not omit or rewrite paths or label the scope `committed`.
+A local scope has no v1 document if its complete `revision.uncommitted` list exceeds 1,000 entries or contains a path that fails the v1 path rules (for example, a name with a tab or backslash). A scope with only review artifacts, no changed path that meets the v1 path rules, or a repository identifier that fails the schema also cannot produce a v1 document. In these cases `/code-review:overview` reports `Overview: not created (<reason>)` and creates no overview. Do not omit or rewrite uncommitted paths or label local work `committed`.
 
 For a PR with head H and base B (the merge base of the target branch and H), apply the first matching rule:
 
@@ -30,7 +31,7 @@ For a PR with head H and base B (the merge base of the target branch and H), app
 
 ## Document fields
 
-Every string value is untrusted plain text. Consumers must display it as literal text, even after validation succeeds. Escape it for the output context, or use a text-only rendering API. Do not interpret strings as Markdown or HTML, turn URL-like text into links, or use string values to load resources.
+Every string value is untrusted plain text. Consumers must display it as literal text, even after validation succeeds. Escape it for the output context, or use a text-only rendering API. Do not interpret strings as Markdown or HTML, turn URL-like text into links, or use string values to load resources. The reference renderer collapses whitespace in prose but preserves significant whitespace in literals such as paths, identifiers, `verification.checks[].check` and `verification.checks[].result`.
 
 Where the PR display rules permit code links, build them from the consumer's trusted repository URL and the structured revision and location fields. Percent-encode each repository-relative path segment separately, leaving `/` as the separator. For example, `src/report #1.py` becomes `src/report%20%231.py`.
 
@@ -38,7 +39,7 @@ Requirements for an object's fields apply when that object is present. `full` fi
 
 | Object | Always required | Required in `full` | Conditional | Optional |
 |---|---|---|---|---|
-| Root | `schemaVersion` (integer `1`), `language` (`^[a-z]{2,3}(-[A-Z]{2})?$`), `mode` (`short`, `full`), `task` (ticket ID or `null`), `repository` (`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`), `revision`, `date` (`YYYY-MM-DD`), `title`, `summary`, `topics`, `rules`, `policies`, `changes`, `verification`, `risks`, `rollback`, `sources` | `beforeAfter`, `beforeMerge` | `rulesNone` if `rules` is empty; `policiesNone` if `policies` is empty | `tests`, `figures`, `generator` |
+| Root | `schemaVersion` (integer `1`), `language` (`^[a-z]{2,3}(-[A-Z]{2})?$`), `mode` (`short`, `full`), `task` (ticket ID or `null`), `repository` (`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`), `revision`, `date` (`YYYY-MM-DD`), `title`, `summary`, `topics`, `rules`, `policies`, `changes`, `verification`, `risks`, `rollback`, `sources` | `beforeAfter`, `beforeMerge` | `rulesNone` if `rules` is empty; `policiesNone` if `policies` is empty | `tests`, `figures`, `terms`, `pullRequest`, `generator` |
 | `revision` | `base`, `head`, `state` (`committed`, `local`), `uncommitted` | — | `uncommitted` is empty for `committed`, nonempty for `local` | `branch` |
 | `summary` | `role` (`feature`, `fix`, `part-of-fix`, `enabler`, `follow-up`, `maintenance`, `not-established`), `lead`, `risk` (`high`, `medium`, `low`, `none`) | `goal`, `impact` | `roleNote` if `role` is `not-established` | — |
 | `beforeAfter[]` | `situation`, `before`, `after` | — | — | — |
@@ -56,18 +57,31 @@ Requirements for an object's fields apply when that object is present. `full` fi
 | `sources` | `plans`, `review` (path or `null`), `qaReport` (path or `null`), `commits` | — | — | `qaPlan` (path or `null`), `commitsTruncated` (boolean) |
 | `sources.commits[]` | `sha` (full commit SHA), `subject` | — | — | — |
 | `figures[]` | `id`, `kind` (`diagram`, `mockup`, `screenshot`), `section` (`what`, `changes`), `caption`, `alt` | — | — | `topicIds` |
+| `terms[]` | `term`, `definition` | — | — | `forms` (array of spellings or inflections) |
+| `pullRequest` | `summary`, `rules`, `risks`, `rollback` (array of steps, same length as `rollback.steps`) | — | `rulesNone` if `rules` at the root is empty; `notChecked` if `verification.notChecked` is present | — |
+| `pullRequest.rules[]` | `ruleId`, `text`, `evidence`, `guard`, `depends` | — | — | — |
+| `pullRequest.risks[]` | `riskId`, `title`, `action` | — | — | — |
 | `generator` | `name`, `version` | — | — | — |
 | `locations[]` | `path`, `side` (`old`, `new`), `start`, `end`, `role` (`implementation`, `test`, `config`, `docs`, `caller`), `label` | — | — | — |
 
 Conditional fields may also appear when their condition does not hold. Paths are relative to the repository root and use `/` separators. They have no empty, `.` or `..` segments, backslashes, ASCII control characters or trailing slash.
 
+`terms` defines text used in the overview. The reference HTML renders the first use of a defined term (or one of its `forms`) in each section's eligible prose with an inline definition. `pullRequest` supplies English prose only. It has no layer for checks: the PR repeats the shared `verification.checks[].check` and `.result` literally, so a translation cannot change the command or its outcome.
+
 | HTML section | JSON fields |
 |---|---|
+| `summary` | `title`, `task`, `date`, `revision`, `summary.lead`, `summary.role`, `summary.roleNote`, `summary.risk`, rule and verification totals |
+| `toc` | `mode` (`full` only) |
 | `why` | `summary.goal` |
-| `what` | `summary.impact`, `beforeAfter` |
-| `evidence` | `verification` |
+| `what` | `summary.impact`, `beforeAfter`, figures for `what` |
+| `rules` | `rules`, `rulesNone` |
+| `policies` | `policies`, `policiesNone` |
+| `changes` | `changes`, `topics`, figures for `changes`, scoped diff statistics |
+| `evidence` | `verification`, `tests` |
+| `risks` | `risks` |
 | `undo` | `rollback` |
 | `before-merge` | `beforeMerge` |
+| `sources` | `sources`, JSON filename |
 
 ## The diff map
 
@@ -108,6 +122,7 @@ All `id` fields share one namespace. If an ID repeats, the first is the occurren
 - `topics[].ruleIds`, `tests[].ruleIds`, `verification.checks[].ruleIds`, `risks[].ruleIds` and `policies[].effects[].ruleId` refer to rules.
 - `changes[].topicIds` and `figures[].topicIds` refer to topics.
 - `verification.checks[].testIds` refers to tests.
+- `pullRequest.rules[].ruleId` refers to a rule; `pullRequest.risks[].riskId` refers to a risk. Each can have only one translation entry per ID.
 - `rules[].findingIds` and `verification.checks[].findingIds` cite external review or QA findings. The validator checks their format, not whether the findings exist.
 
 A reference must resolve to an ID of the right kind. Each list of internal references can name an ID only once. The effects of one policy can likewise name a rule only once.
@@ -120,7 +135,19 @@ Validator exit `2` also means no result: the validator could not complete its wo
 
 ## Illustrations
 
-`figures` describes illustrations without embedding the images. For HTML and JSON produced from the same data, each `figures[].id` equals the `id` of its HTML `<figure>` element. `section` tells the reader where the figure belongs, and `caption`, `alt` and optional `topicIds` describe it.
+`figures` describes illustrations without embedding the images. Each `figures[].id` names a sibling file `<stem>-<id>.<ext>` and becomes the `id` of the rendered HTML `<figure>`. `section` is `what` or `changes`; `what` accepts at most one figure and only in `full`. `caption`, `alt` and optional `topicIds` describe and place the illustration.
+
+For `diagram` and `mockup`, write a UTF-8 `.svg` up to 1 MiB. Check the actual destination with `git check-ignore` before writing or replacing it. The renderer requires exactly one well-formed SVG root and uses an allowlist of passive drawing elements and attributes. It rejects XML declarations, comments, processing instructions, CDATA, `<style>`, `<foreignObject>`, scripts and nonlocal references.
+
+For `screenshot`, `overview_render.py figure JSON ID SOURCE` copies a repository-relative PNG, JPEG, GIF or WebP of at most 5 MiB. The helper validates the source and checks Git ignores the exact destination before replacing an image. The renderer reads the set's copy (`.png`, `.jpg`, `.gif` or `.webp`), not the original. Binary images are not covered by the credential scan.
+
+## Artifacts
+
+A set in `docs/reviews/overviews/` consists of `<stem>-overview.json`, `<stem>-overview.html`, `<stem>-pr.md` and any `<stem>-F<n>.<ext>` figure files. `overview.py paths` starts with `<date>-<branch-slug>`, skips an occupied stem by trying `-2`, `-3`, …, and reserves the first available stem atomically by creating the empty JSON file. It creates a catch-all `.gitignore` if missing. An existing `docs/reviews/overviews/.gitignore` must match the generated catch-all byte for byte or `paths` refuses to reserve a stem. All set paths stay ignored. See [the helper scripts](../../../plugins/code-review/skills/overview-format/SKILL.md#the-helper-scripts) for the exact ignore file.
+
+The success report keeps its automation lines. Find the JSON by replacing `-overview.html` with `-overview.json` in the path on `Overview:`. The HTML has `<meta name="overview-json-sha256">` with the SHA-256 of the exact JSON bytes. The renderer reuses the scoped diff already obtained by validation for its file statistics. `overview_render.py check` compares the outputs with a fresh render byte for byte. `check --final` first checks the set is safe to remove and deletes it if it finds problems.
+
+The PR section is always English apart from literal evidence. Rendering requires `pullRequest` when the primary language tag is not `en`; the JSON validator does not require the field on that basis. HTML labels are English or Polish; the renderer warns and uses English labels for other languages.
 
 ## Limits
 
@@ -142,6 +169,8 @@ Counts are inclusive. Lengths are in characters unless the unit is bytes. A fiel
 | `rollback.steps` | 1–10 |
 | `sources.plans`; `sources.commits` | 0–10; 0–200 |
 | `figures` | 0–10 |
+| `terms`; `terms[].forms` | 0–40; 0–10 |
+| `pullRequest.rules`; `pullRequest.risks`; `pullRequest.rollback` | 0–8; 0–20; 1–10 |
 | `topics[].locations`, `tests[].locations` | 1–20 each |
 | `rules[].locations`, `verification.checks[].locations` | 0–20 each |
 | Each `ruleIds`, `topicIds`, `testIds` or `findingIds` array | 0–50 |
@@ -168,6 +197,10 @@ Counts are inclusive. Lengths are in characters unless the unit is bytes. A fiel
 | `risks[].title`; `risks[].description`; `risks[].action` | 1–160; 1–1,000; 1–600 characters |
 | `beforeMerge[]`; `rollback.summary`, `rollback.steps[]` | 1–400; 1–600 characters |
 | `sources.commits[].subject`; `figures[].caption`, `figures[].alt` | 1–300 characters each |
+| `terms[].term`, `terms[].forms[]`; `terms[].definition` | 1–80; 1–300 characters |
+| `pullRequest.summary`, `pullRequest.notChecked`; `pullRequest.rulesNone`; `pullRequest.rollback[]` | 1–1,000; 1–600; 1–600 characters |
+| `pullRequest.rules[].text`; `.evidence`; `.guard`; `.depends` | 1–400; 1–2,000; 1–600; 1–300 characters |
+| `pullRequest.risks[].title`; `.action` | 1–160; 1–600 characters |
 | `generator.name`; `generator.version` | 1–100; 1–50 characters |
 | Location `label`; `start` and `end` | 1–80 characters; integers from 1 to 10,000,000 |
 | QA `total`, `passed`, `failed`, `noResult` | Integers from 0 to 100,000 |
@@ -210,14 +243,14 @@ Validation runs in this order:
 3. **Version.** Stop with `unsupported-version` unless `schemaVersion` is the integer `1`. A missing field, `true` and `1.0` do not qualify.
 4. **Schema.** Check types, required fields, patterns, limits and conditional requirements. Report unknown keys without inspecting their values. If there is any `schema` problem, report the schema-stage diagnostics and stop. An unsupported or unreadable bundled schema gives exit `2`.
 5. **Identifiers.** Check uniqueness and reference targets. Continue even if there are problems.
-6. **Consistency.** Check the QA total, and require `summary.risk` to match the highest risk level (`none` if there are no risks). A `violated` rule needs a `high` risk that names it; an `at-risk` rule needs a risk of any level that names it. Continue even if there are problems.
+6. **Consistency.** Check the QA total, and require `summary.risk` to match the highest risk level (`none` if there are no risks). A `violated` rule needs a `high` risk that names it; an `at-risk` rule needs a risk of any level that names it. When `pullRequest` is present, require coverage of every rule and risk by ID, one English rollback step per `rollback.steps` entry, `rulesNone` for an empty root rules list, and `notChecked` when `verification.notChecked` is present. Continue even if there are problems.
 7. **Git.** Check the following against the selected repository:
    1. Verify both `base` and `head`, in that order, with `git rev-parse --verify --quiet <sha>^{commit}`. Exit `1`, or success with a different resolved SHA (as with an annotated tag object's SHA), means `foreign-sha` at that revision field. If either fails this check, stop the Git stage after checking both. Other Git exits give validator exit `2`.
    2. A `local` document must match the repository's current `HEAD` and its uncommitted paths (the validator sorts the document's list before comparing). Stop the Git stage at the first mismatch. A `committed` document for the current `HEAD` with uncommitted changes in scope gets `local-as-committed`, but the Git checks continue against the committed trees. A `committed` document may refer to a head other than the current checkout's `HEAD`.
    3. If `sources.commits` lists any commits, each SHA must appear in `git rev-list <base>..<head>`. Continue after a mismatch.
    4. Compute the scoped diff and compare its mode with `mode`, then check each `changes[].paths` entry against the diff. Continue after a mismatch.
    5. If there are locations, compute hunks and check locations in `topics`, `rules`, `tests` and `verification.checks`, in that order. Report only the first problem per location: wrong side or missing path, reversed line range, unsupported text, end past the file, or no hunk overlap.
-8. **Credentials.** Check all decoded string values, including strings in arrays and unknown fields. Report one `secret` problem per string containing a private-key marker (`PRIVATE KEY-----`) or quoting a candidate credential literally. Use the same candidate detector as [`overview.py check`](../../../plugins/code-review/skills/overview-format/SKILL.md), but scan only added lines from the scoped diff: `base` to `head` for committed documents, or `base` to the working tree plus supported untracked text files for local documents. Apply the same exclusions as the Git stage. When the Git stage cannot establish the snapshot, check for private-key markers only. `secret` messages never quote the matched text; diagnostics mask candidate credentials in messages and unknown field names.
+8. **Credentials.** Check all decoded string values, including strings in arrays and unknown fields. Report one `secret` problem per string containing a private-key marker (`PRIVATE KEY-----`) or quoting a candidate credential literally. Use the shared `secrets_in_line` detector in [`overview.py`](../../../plugins/code-review/skills/overview-format/scripts/overview.py) on added lines from the scoped diff: `base` to `head` for committed documents, or `base` to the working tree plus supported untracked text files for local documents. Apply the same exclusions as the Git stage. When the Git stage cannot establish the snapshot, check for private-key markers only. `secret` messages never quote the matched text; diagnostics mask candidate credentials in messages and unknown field names. `overview_render.py check` uses the same candidates for the HTML, PR and SVG files.
 
 For location checks, the validator inspects the Git tree entry's type and size before reading a blob as bytes. A non-blob entry, a blob over 5 MiB, or a NUL in the first 8,192 bytes makes a location unsupported (`bad-lines`). For the working-tree side, the file must be regular, at most 5 MiB, and pass the same NUL check. The validator counts LF bytes plus one for nonempty content without a final LF. It reuses line counts for repeated locations on the same side and path. An unexpected Git or file read error gives exit `2`, not `bad-lines`.
 
@@ -226,10 +259,10 @@ For location checks, the validator inspects the Git tree entry's type and size b
 | `too-large` | Document exceeds the byte limit. | `""` | `too-large` |
 | `invalid-json` | The bytes do not decode and parse to a JSON object under the v1 rules. | `""` | `truncated`, `duplicate-key`, `deep-nesting` |
 | `unsupported-version` | Version is missing or is not integer `1`. | `/schemaVersion` | `unsupported-version` |
-| `schema` | A v1 field or condition is invalid or a required field is missing. | The invalid value or missing field | `local-repository-fallback-raw`, `remote-repository-percent-encoded-raw`, `missing-lead`, `path-escape`, `local-unrepresentable-path`, `empty-rules-without-note`, `empty-policies-without-note`, `short-too-many-rules`, `full-missing-before-after`, `committed-with-uncommitted`, `local-without-uncommitted`, `violated-without-origin`, `policy-without-note`, `role-without-note` |
-| `duplicate-id` | An ID or an internal reference repeats. | The repeated `id` or reference | `duplicate-id` |
-| `unknown-id` | The reference does not name an entry of the required kind. | The reference | `unknown-id` |
-| `inconsistent` | QA counts, summary risk or the risks linked to a rule disagree. | `/verification/qa/total`, `/summary/risk` or `/rules/<i>` | `qa-count`, `risk-mismatch` |
+| `schema` | A v1 field or condition is invalid or a required field is missing. | The invalid value or missing field, e.g. `/pullRequest/summary` | `local-repository-fallback-raw`, `remote-repository-percent-encoded-raw`, `missing-lead`, `path-escape`, `local-unrepresentable-path`, `empty-rules-without-note`, `empty-policies-without-note`, `short-too-many-rules`, `full-missing-before-after`, `committed-with-uncommitted`, `local-without-uncommitted`, `violated-without-origin`, `policy-without-note`, `role-without-note`, `pull-request-missing-summary` |
+| `duplicate-id` | An ID or an internal reference repeats. | The repeated `id` or reference, e.g. `/pullRequest/rules/<i>/ruleId` | `duplicate-id`, `pull-request-duplicate-rule` |
+| `unknown-id` | The reference does not name an entry of the required kind. | The reference, e.g. `/pullRequest/risks/<i>/riskId` | `unknown-id`, `pull-request-unknown-risk` |
+| `inconsistent` | QA counts, summary risk, rule-linked risks or English PR coverage disagree. | `/verification/qa/total`, `/summary/risk`, `/rules/<i>`, or `/pullRequest/rules`, `/pullRequest/risks`, `/pullRequest/rollback`, `/pullRequest/rulesNone`, `/pullRequest/notChecked` | `qa-count`, `risk-mismatch`, `pull-request-missing-rule`, `pull-request-unknown-risk`, `pull-request-rollback-count`, `pull-request-missing-rules-none`, `pull-request-missing-not-checked` |
 | `foreign-sha` | A revision is not a full SHA of a commit in the repository, or a source commit is outside the revision range. | `/revision/base`, `/revision/head` or `/sources/commits/<i>/sha` | `foreign-head`, `commit-outside-range`, `annotated-tag-is-not-a-commit-sha` |
 | `local-as-committed` | The document claims the current `HEAD` is committed-only, but there are uncommitted changes in scope. | `/revision/state` | `local-as-committed` |
 | `stale-local` | A local document's head or uncommitted paths do not match checkout state. | `/revision/head` or `/revision/uncommitted` | `stale-local`, `local-omits-unrepresentable-path` |
@@ -238,7 +271,7 @@ For location checks, the validator inspects the Git tree entry's type and size b
 | `wrong-side` | The location's path appears only on the opposite side. | The location's `side` | `deleted-file-new-side`, `renamed-file-old-side` |
 | `bad-lines` | The range is reversed, unsupported, beyond the file or outside its hunks. | The location object | `lines-past-end`, `lines-outside-hunk`, `lines-outside-hunk-with-low-rename-limit` |
 | `secret` | A string contains a private-key marker or a candidate credential from the scoped diff. | The affected string | `local-quotes-secrets` |
-| `unknown-field` (warning) | The schema does not define the field. | The unknown field | `future-field` |
+| `unknown-field` (warning) | The schema does not define the field. | The unknown field, e.g. `/pullRequest/checks` | `future-field`, `pull-request-with-checks` |
 
 ## Conformance suite
 

@@ -1,0 +1,24 @@
+<svg viewBox="0 0 760 224" width="100%" role="img" aria-label="Mockup: the login form before and after, with the new lock message.">
+  <text class="lane-label" x="8" y="18">BEFORE</text>
+  <rect class="screen" x="8" y="28" width="360" height="190" rx="8"/>
+  <text class="t-title" x="32" y="58">Sign in</text>
+  <rect class="blk" x="32" y="72" width="312" height="28" rx="4"/>
+  <text class="t-sub" x="42" y="90">anna@example.com</text>
+  <rect class="blk" x="32" y="108" width="312" height="28" rx="4"/>
+  <text class="t-sub" x="42" y="126">••••••••</text>
+  <rect class="box" x="32" y="144" width="312" height="26" rx="6"/>
+  <text class="t-sub" x="44" y="161">Wrong email or password.</text>
+  <rect class="blk" x="32" y="180" width="96" height="26" rx="6"/>
+  <text class="t-sub" x="80" y="197" text-anchor="middle">Sign in</text>
+  <text class="lane-label" x="392" y="18">AFTER</text>
+  <rect class="screen" x="392" y="28" width="360" height="190" rx="8"/>
+  <text class="t-title" x="416" y="58">Sign in</text>
+  <rect class="blk" x="416" y="72" width="312" height="28" rx="4"/>
+  <text class="t-sub" x="426" y="90">anna@example.com</text>
+  <rect class="blk" x="416" y="108" width="312" height="28" rx="4"/>
+  <text class="t-sub" x="426" y="126">••••••••</text>
+  <rect class="box changed" x="416" y="144" width="312" height="26" rx="6"/>
+  <text class="t-sub" x="428" y="161">Too many attempts. Try again at 14:35.</text>
+  <rect class="blk" x="416" y="180" width="96" height="26" rx="6"/>
+  <text class="t-sub" x="464" y="197" text-anchor="middle">Sign in</text>
+</svg>

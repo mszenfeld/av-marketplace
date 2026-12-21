@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Prepare and check a local change overview.
+"""Prepare and preview a local change overview.
 
 ``scope`` mirrors scope steps 1, 2 and 4 in
 plugins/code-review/commands/review.md. Its output slug mirrors
 plugins/code-review/scripts/slugify-branch.sh.
-``check`` validates the HTML and PR section, including their rule verdicts.
+``overview_render.py check`` validates the HTML and PR section, including their rule verdicts.
 """
 from __future__ import annotations
 
@@ -15,20 +15,21 @@ import re
 import stat
 import subprocess
 import time
-from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from functools import partial
 from html.parser import HTMLParser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-from itertools import chain
 from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import unquote, urlsplit
 
 ARTIFACT_DIRS = ("docs/plans/", "docs/reviews/", "docs/testing/", "docs/superpowers/")
 OUTPUT_DIR = Path("docs/reviews/overviews")
+ASSETS = Path(__file__).resolve().parents[1]
+SCHEMA_PATH = ASSETS / "overview-v1.schema.json"
 IGNORE_TEXT = "# Created by /code-review:overview: change overviews stay local and are never committed.\n*\n"
 # Playwright MCP's default output directory: it saves screenshots and page snapshots there.
 BROWSER_OUTPUT_DIR = Path(".playwright-mcp")
@@ -37,6 +38,16 @@ BROWSER_IGNORE_TEXT = (
 )
 SHORT_MAX_FILES = 3
 SHORT_MAX_LINES = 50
+# Pin the inexact rename search limit for numstat, name-status and patch output.
+DIFF_OPTIONS = (
+    "--diff-algorithm=myers", "--indent-heuristic", "--inter-hunk-context=0",
+    "--no-ext-diff", "--no-textconv", "-l1000",
+)
+HUNK = re.compile(rb"^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@")
+PATCH_ARGS = (
+    "-c", "core.quotePath=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+    "diff", "--no-color", "-U3", "-M", "--src-prefix=a/", "--dst-prefix=b/", *DIFF_OPTIONS,
+)
 FULL_IDS = ("summary", "toc", "why", "what", "rules", "policies", "changes", "evidence", "risks", "undo",
             "before-merge", "sources")
 SHORT_IDS = ("summary", "rules", "policies", "changes", "evidence", "risks", "undo", "sources")
@@ -71,7 +82,7 @@ ARTIFACT_STEM = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}-" + SLUG.pattern + r"(?:
 INTRO_TITLES = frozenset(("context", "kontekst", "goal", "cel", "overview", "summary", "background", "tło", "problem"))
 FINDING = re.compile(r"### \[(CRITICAL|HIGH|MEDIUM|LOW)\] ([A-Z]+-\d{3}): (.+)")
 TRAILERS = ("Plan", "Task", "QA")
-LOG_FORMAT = "%h%x1f%s" + "".join(
+LOG_FORMAT = "%H%x1f%s" + "".join(
     f"%x1f%(trailers:key=Delivery-{key},valueonly,separator=%x1e)" for key in TRAILERS
 ) + "%x00"
 TOKEN = re.compile(
@@ -306,9 +317,47 @@ def patch_filename(field: str, prefix: str) -> str | None:
     return None if filename == "/dev/null" else filename.removeprefix(prefix)
 
 
+def diff_hunks(
+    repo: Path, base: str,
+) -> tuple[dict[str, list[tuple[int, int]]], dict[str, list[tuple[int, int]]]]:
+    old: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    new: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    old_path = new_path = None
+    in_hunk = False
+
+    with subprocess.Popen(["git", *PATCH_ARGS, base, "--"], cwd=repo,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as diff:
+        assert diff.stdout is not None
+        for line in diff.stdout:
+            if line.startswith(b"diff --git "):
+                old_path = new_path = None
+                in_hunk = False
+            elif line.startswith(b"@@ "):
+                in_hunk = True
+                match = HUNK.match(line)
+                if match is None:
+                    raise OverviewError("Git returned an invalid hunk header.")
+                for ranges, path, start, length in ((old, old_path, match[1], match[2]),
+                                                    (new, new_path, match[3], match[4])):
+                    if path is not None and (count := int(length) if length is not None else 1):
+                        first_line = int(start)
+                        ranges[path].append((first_line, first_line + count - 1))
+            elif not in_hunk and line.startswith((b"--- ", b"+++ ")):
+                name = line[4:].removesuffix(b"\n").decode("utf-8", errors="surrogateescape")
+                if line.startswith(b"--- "):
+                    old_path = patch_filename(name, "a/")
+                else:
+                    new_path = patch_filename(name, "b/")
+        status = diff.wait()
+
+    if status:
+        raise OverviewError(f"git diff failed (exit {status})")
+
+    return old, new
+
+
 def patch_additions(repo: Path, base: str) -> Iterator[tuple[str, str]]:
-    patch = git(repo, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U0",
-                "--src-prefix=a/", "--dst-prefix=b/", base, "--")
+    patch = git(repo, *PATCH_ARGS, base, "--")
     path = ""
     in_hunk = False
     for line in patch.split("\n"):
@@ -353,6 +402,7 @@ def added_tests(repo: Path, base: str, files: list[ChangedFile], untracked: list
 @dataclass(frozen=True)
 class Commit:
     sha: str
+    full_sha: str
     subject: str
     plans: list[str]
     tasks: list[str]
@@ -365,15 +415,15 @@ def first(values: list[str]) -> str | None:
 
 def scope_commits(repo: Path, base: str) -> list[Commit]:
     revisions = f"{base}..HEAD"
-    log = git(repo, "log", "--reverse", "--abbrev=7", f"--format={LOG_FORMAT}", revisions, "--", required=False)
+    log = git(repo, "log", "--reverse", f"--format={LOG_FORMAT}", revisions, "--", required=False)
     if log and "%(trailers:" not in log:
         commits = []
         for record in nul_fields(log.rstrip("\n")):
             sha, subject, *values = record.lstrip("\n").split("\x1f", 4)
-            commits.append(Commit(sha[:7], subject, *[value.split("\x1e") if value else [] for value in values]))
+            commits.append(Commit(sha[:7], sha, subject, *[value.split("\x1e") if value else [] for value in values]))
         return commits
 
-    raw = git(repo, "log", "--reverse", "--abbrev=7", "-z", "--format=%h%x1f%s%x1f%B", revisions, "--")
+    raw = git(repo, "log", "--reverse", "-z", "--format=%H%x1f%s%x1f%B", revisions, "--")
     commits = []
     for record in nul_fields(raw):
         sha, subject, message = record.split("\x1f", 2)
@@ -381,7 +431,7 @@ def scope_commits(repo: Path, base: str) -> list[Commit]:
         trailer_lines = last_paragraph.splitlines()
         values = [[line.partition(":")[2].strip() for line in trailer_lines
                    if line.casefold().startswith(f"delivery-{key.lower()}:")] for key in TRAILERS]
-        commits.append(Commit(sha[:7], subject, *values))
+        commits.append(Commit(sha[:7], sha, subject, *values))
     return commits
 
 
@@ -479,9 +529,10 @@ def newest_input(repo: Path, candidates: Iterator[str]) -> str | None:
 def discover_inputs(
     repo: Path, branch: str, slug: str, files: list[ChangedFile], commits: list[Commit],
     explicit_plans: list[str], review: str | None, qa: str | None,
-) -> dict[str, object]:
+) -> tuple[dict[str, object], str | None]:
     errors: list[str] = []
     plans = []
+    first_title = None
     plan_paths = explicit_plans or [path for commit in commits for path in commit.plans]
     if not explicit_plans:
         plan_paths.extend(direct_markdown(
@@ -490,9 +541,12 @@ def discover_inputs(
     for name in dict.fromkeys(plan_paths):
         text = read_input(repo, name, "plan", errors)
         if text is not None:
-            title = re.search(r"(?m)^# (.*)$", text)
-            plans.append({"path": name, "title": title[1].strip() if title else None,
-                          "intro": plan_intro(text), "tasks": re.findall(r"(?m)^### (Task \d+: .+)$", text)})
+            title_match = re.search(r"(?m)^# (.*)$", text)
+            title = title_match[1].strip() if title_match else None
+            if not plans:
+                first_title = title
+            plans.append({"path": name, "title": title, "intro": plan_intro(text),
+                          "tasks": re.findall(r"(?m)^### (Task \d+: .+)$", text)})
 
     if review is None:
         directory = repo / "docs/reviews"
@@ -513,40 +567,108 @@ def discover_inputs(
             text = read_input(repo, name, kind, errors)
             if text is not None:
                 inputs[kind] = {"path": name, key: section_bullets(text, heading), "findings": parse_findings(text)}
-    return inputs
+    return inputs, first_title
 
 
 def choose_mode(totals: Totals) -> str:
     return "short" if totals.files <= SHORT_MAX_FILES and totals.added + totals.deleted <= SHORT_MAX_LINES else "full"
 
 
+def repository_name(repo: Path) -> str:
+    remote = git(repo, "remote", "get-url", "origin", required=False).removesuffix("\n")
+    if "://" in remote:
+        remote = urlsplit(remote).path
+    elif re.match(r"^[^/:]+:", remote):
+        remote = remote.partition(":")[2]
+
+    segments = [part for part in remote.rstrip("/").removesuffix(".git").split("/") if part]
+    if len(segments) >= 2:
+        owner = segments[-3] if len(segments) >= 3 and segments[-2] == "_git" else segments[-2]
+        names = [re.sub(r"[^A-Za-z0-9_.-]+", "-", unquote(part)) for part in (owner, segments[-1])]
+        if all(names):
+            return "/".join(names)
+
+    local = re.sub(r"[^A-Za-z0-9_.-]+", "-", repo.name)[:194]
+    return "local/" + (local or "repository")
+
+
+def task_id(title: str | None, branch: str) -> str | None:
+    pattern = r"[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*"
+    match = re.search(pattern, title or "") or re.search(pattern, branch)
+    return match[0].upper() if match is not None and len(match[0]) <= 64 else None
+
+
+def json_unavailable(files: list[ChangedFile], uncommitted: list[str], repository: str) -> str | None:
+    if not files:
+        return "only review artifacts changed"
+    if len(uncommitted) > 1000:
+        return "more than 1000 uncommitted paths"
+
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    path_schema = schema["$defs"]["path"]
+    path_pattern = re.compile(path_schema["pattern"])
+    max_path = path_schema["maxLength"]
+
+    def valid_path(path: str) -> bool:
+        return len(path) <= max_path and path_pattern.fullmatch(path) is not None
+
+    if not all(map(valid_path, uncommitted)):
+        return "an uncommitted path breaks the Overview JSON v1 path rules"
+    if not any(valid_path(path) for entry in files for path in entry.paths()):
+        return "no changed path satisfies the Overview JSON v1 path rules"
+
+    repo_schema = schema["properties"]["repository"]
+    if len(repository) > repo_schema["maxLength"] or not re.fullmatch(repo_schema["pattern"], repository):
+        return "the repository identifier breaks the Overview JSON v1 rules"
+
+    return None
+
+
 def scope(repo: Path, args: argparse.Namespace) -> tuple[int, dict[str, object]]:
     base, source, note = resolve_base(repo, args.range)
     output: dict[str, object] = {"base": base, "base_short": base[:7]}
     untracked = untracked_paths(repo)
-    all_files = changed_files(repo, base, untracked)
+    all_files = changed_files(repo, base, untracked, None, DIFF_OPTIONS)
     if not all_files:
         return 3, {"empty": True, **output}
 
     files = [entry for entry in all_files if not all(path.startswith(ARTIFACT_DIRS) for path in entry.paths())]
     totals = Totals()
     areas = {area: Totals() for area in AREAS}
+    untracked_set = set(untracked)
+    has_tracked_changes = any(entry.status != "A" or entry.path not in untracked_set for entry in files)
+    old_hunks, new_hunks = diff_hunks(repo, base) if has_tracked_changes else ({}, {})
+    file_details = []
     for entry in files:
         totals.include(entry)
         areas[entry.area].include(entry)
+        old = [] if entry.status == "A" else old_hunks.get(entry.old_path or entry.path, [])
+        if entry.status == "D":
+            new = []
+        elif entry.path in untracked_set:
+            new = [(1, entry.added)] if entry.added else []
+        else:
+            new = new_hunks.get(entry.path, [])
+        file_details.append({**asdict(entry), "hunks": {"old": old, "new": new}})
 
     head = git(repo, "rev-parse", "HEAD").strip()
     branch = git(repo, "branch", "--show-current").removesuffix("\n")
     slug = branch_slug(branch, head[:7])
     commits = scope_commits(repo, base)
-    output.update(base_source=source, range_note=note, head=head, head_short=head[:7], branch=branch, slug=slug,
-                  date=date.today().isoformat(), commits=[{"sha": commit.sha, "subject": commit.subject,
+    uncommitted = uncommitted_paths(repo)
+    repository = repository_name(repo)
+    inputs, plan_title = discover_inputs(repo, branch, slug, all_files, commits, args.plan, args.review, args.qa)
+    output.update(
+        base_source=source, range_note=note, head=head, head_short=head[:7], branch=branch, slug=slug,
+        repository=repository, task=task_id(plan_title, branch), date=date.today().isoformat(),
+        commits=[{"sha": commit.sha, "full_sha": commit.full_sha, "subject": commit.subject,
                   "plan": first(commit.plans), "task": first(commit.tasks)} for commit in commits[:200]],
-                  commits_truncated=len(commits) > 200, files=[asdict(entry) for entry in files],
-                  excluded_artifacts=len(all_files) - len(files), totals=asdict(totals),
-                  areas={area: asdict(value) for area, value in areas.items()}, uncommitted=uncommitted_paths(repo),
-                  tests_added=added_tests(repo, base, files, untracked), mode=choose_mode(totals),
-                  inputs=discover_inputs(repo, branch, slug, all_files, commits, args.plan, args.review, args.qa))
+        commits_truncated=len(commits) > 200, files=file_details,
+        excluded_artifacts=len(all_files) - len(files), totals=asdict(totals),
+        areas={area: asdict(value) for area, value in areas.items()}, uncommitted=uncommitted,
+        json_unavailable=json_unavailable(files, uncommitted, repository),
+        tests_added=added_tests(repo, base, files, untracked), mode=choose_mode(totals), inputs=inputs,
+    )
     return 0, output
 
 
@@ -559,7 +681,8 @@ def output_directory(repo: Path) -> Path:
     return directory
 
 
-def require_ignored_artifacts(repo: Path, outputs: tuple[Path, Path]) -> None:
+def require_ignored_artifacts(repo: Path, outputs: Iterable[Path]) -> None:
+    """Check exact destinations, including illustrations that do not yet exist."""
     for output in outputs:
         result = subprocess.run(["git", "check-ignore", "-q", "--", output.as_posix()],
                                 cwd=repo, capture_output=True, check=False)
@@ -576,27 +699,48 @@ def allocate_paths(repo: Path, slug: str, day: str) -> dict[str, str]:
 
     directory = output_directory(repo)
     directory.mkdir(parents=True, exist_ok=True)
+    ignore = directory / ".gitignore"
+    expected = IGNORE_TEXT.encode("utf-8")
     try:
-        with (directory / ".gitignore").open("x", encoding="utf-8") as ignore:
-            ignore.write(IGNORE_TEXT)
+        with ignore.open("xb") as stream:
+            stream.write(expected)
     except FileExistsError:
-        pass
+        # The model can write an SVG directly, so the rule must cover names not yet known.
+        actual = None
+        if not ignore.is_symlink() and ignore.is_file():
+            with ignore.open("rb") as stream:
+                actual = stream.read(len(expected) + 1)
+        if actual != expected:
+            raise OverviewError(f"{OUTPUT_DIR}/.gitignore must match the generated catch-all ignore file") from None
 
-    stem = f"{day}-{slug}"
     sequence = 1
     while True:
         suffix = "" if sequence == 1 else f"-{sequence}"
-        html = OUTPUT_DIR / f"{stem}{suffix}-overview.html"
-        pr = OUTPUT_DIR / f"{stem}{suffix}-pr.md"
-        if not any(os.path.lexists(repo / output) for output in (html, pr)):
-            break
+        stem = f"{day}-{slug}{suffix}"
         sequence += 1
+        document = OUTPUT_DIR / f"{stem}-overview.json"
+        html = OUTPUT_DIR / f"{stem}-overview.html"
+        pr = OUTPUT_DIR / f"{stem}-pr.md"
+        figures = OUTPUT_DIR / f"{stem}-"
+        if any(os.path.lexists(repo / output) for output in (html, pr)) or next(directory.glob(f"{stem}-F*.*"), None):
+            continue
 
-    require_ignored_artifacts(repo, (html, pr))
-    assets = Path(__file__).resolve().parents[1]
-    return {"dir": OUTPUT_DIR.as_posix(), "html": html.as_posix(), "pr": pr.as_posix(),
-            "html_abs": str(repo / html), "pr_abs": str(repo / pr),
-            "template": str(assets / "template.html"), "example": str(assets / "example.html")}
+        # Writers must also check their actual figure destination before creating it.
+        require_ignored_artifacts(repo, (document, html, pr, OUTPUT_DIR / f"{stem}-F1.svg"))
+        try:
+            fd = os.open(repo / document, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        break
+
+    return {
+        "dir": OUTPUT_DIR.as_posix(),
+        "json": document.as_posix(), "html": html.as_posix(), "pr": pr.as_posix(), "figures": figures.as_posix(),
+        "json_abs": str(repo / document), "html_abs": str(repo / html),
+        "pr_abs": str(repo / pr), "figures_abs": str(repo / figures),
+        "schema": str(SCHEMA_PATH), "example": str(ASSETS / "example.json"),
+    }
 
 
 @dataclass
@@ -925,8 +1069,7 @@ def check_pr(markdown: str) -> tuple[list[str], Counter[str]]:
     verdicts: Counter[str] = Counter()
     headings: list[list[str]] = []
     fence = ""
-    if PLACEHOLDER.search(markdown):
-        problems.append("PR contains an unfilled placeholder")
+    has_placeholder = False
     for number, line in enumerate(markdown.splitlines(), start=1):
         fence_match = FENCE.fullmatch(line)
         if fence:
@@ -940,6 +1083,8 @@ def check_pr(markdown: str) -> tuple[list[str], Counter[str]]:
             if re.match(r"\s*mermaid\b", fence_match[2], re.I):
                 problems.append(f"PR line {number}: Mermaid blocks are forbidden")
             continue
+        prose = hide_inline_code(line)
+        has_placeholder = has_placeholder or PLACEHOLDER.search(prose) is not None
         heading = HEADING.fullmatch(line)
         if heading:
             headings.append([line])
@@ -951,11 +1096,12 @@ def check_pr(markdown: str) -> tuple[list[str], Counter[str]]:
                     verdicts[PR_VERDICTS[match[1]]] += 1
                 else:
                     problems.append(f"PR What must stay true line {number}: invalid rule bullet")
-        prose = hide_inline_code(line)
         if re.search(r"<[A-Za-z!/]|!\[", prose):
             problems.append(f"PR line {number}: HTML and images are forbidden")
         if re.match(r"\s*(?:\||- \[[ xX]\])", line):
             problems.append(f"PR line {number}: tables and task lists are forbidden")
+    if has_placeholder:
+        problems.insert(0, "PR contains an unfilled placeholder")
     if tuple(section[0] for section in headings) != tuple(f"## {name}" for name in PR_HEADINGS):
         problems.append("PR must have exactly these headings in order: " + ", ".join(PR_HEADINGS))
     elif any(len(section) == 1 for section in headings):
@@ -1009,17 +1155,6 @@ def secrets_in_line(path: str, line: str) -> Iterator[str]:
             yield value
 
 
-def secret_candidates(repo: Path, base: str, outputs: tuple[Path, Path]) -> dict[str, str]:
-    excluded = {output.resolve() for output in outputs}
-    paths = (path for path in untracked_paths(repo) if repo / path not in excluded)
-    candidates = {}
-    for entries in (patch_additions(repo, base), untracked_lines(repo, paths)):
-        for path, line in entries:
-            for value in secrets_in_line(path, line):
-                candidates.setdefault(value, path)
-    return candidates
-
-
 def secret_pattern(candidates: Iterable[str]) -> re.Pattern[str] | None:
     values = sorted(candidates, key=len, reverse=True)
     return re.compile("|".join(map(re.escape, values))) if values else None
@@ -1030,79 +1165,33 @@ def masked(value: str) -> str:
     return value[:min(4, len(value) - 1)] + "…[REDACTED]"
 
 
-def final_artifact_paths(repo: Path, html: Path, pr: Path) -> tuple[Path, Path]:
-    directory = output_directory(repo)
-    error_message = "--final accepts only artifacts allocated by paths"
-    stems = []
-    for path, suffix in ((html, "-overview.html"), (pr, "-pr.md")):
-        candidate = path if path.is_absolute() else repo / path
-        stem = candidate.name.removesuffix(suffix)
-        if stem == candidate.name or not ARTIFACT_STEM.fullmatch(stem):
-            raise OverviewError(error_message)
-        try:
-            parent = candidate.parent.resolve()
-        except RuntimeError as error:
-            raise OverviewError(error_message) from error
-        if parent != directory or not stat.S_ISREG((directory / candidate.name).lstat().st_mode):
-            raise OverviewError(error_message)
-        stems.append(stem)
-    if stems[0] != stems[1]:
-        raise OverviewError(error_message)
-
-    relative_paths = OUTPUT_DIR / html.name, OUTPUT_DIR / pr.name
-    require_ignored_artifacts(repo, relative_paths)
-    return repo / relative_paths[0], repo / relative_paths[1]
-
-
-def print_check(repo: Path, args: argparse.Namespace) -> int:
-    if not re.fullmatch(r"[a-fA-F0-9]{7,64}", args.base):
-        raise OverviewError("--base must be a commit SHA")
-    base = git(repo, "rev-parse", "--verify", "--quiet", f"{args.base}^{{commit}}", required=False).strip()
-    if not base:
-        raise OverviewError("--base does not resolve to a commit")
-    paths = final_artifact_paths(repo, args.html, args.pr) if args.final else (args.html, args.pr)
-    html, markdown = (path.read_text(encoding="utf-8") for path in paths)
+def artifact_problems(html: str, markdown: str, mode: str) -> tuple[list[str], list[str], Counter[str]]:
+    """Check rendered content and return its problems, warnings and rule counts."""
     root = parse_html(html)
-    candidates = secret_candidates(repo, base, paths)
     pr_problems, pr_counts = check_pr(markdown)
     term_problems, term_warnings = check_terms(root)
-    problems = check_html(root, html, args.mode) + term_problems + pr_problems
+    problems = check_html(root, html, mode) + term_problems + pr_problems
     html_counts = rule_verdicts(root)
     if html_counts != pr_counts:
         html_totals = {verdict: html_counts[verdict] for verdict in RULE_VERDICTS}
         pr_totals = {verdict: pr_counts[verdict] for verdict in RULE_VERDICTS}
         problems.append(f"PR What must stay true verdict counts differ: HTML {html_totals}; PR {pr_totals}")
-    for path, contents in zip(paths, (html, markdown)):
+    warnings = [*readability_warnings(root), *term_warnings]
+
+    return problems, warnings, html_counts
+
+
+def credential_problems(artifacts: Sequence[tuple[str, str]], candidates: dict[str, str]) -> list[str]:
+    """Report credential literals without printing the values."""
+    problems = []
+    for label, contents in artifacts:
         if PRIVATE_KEY_MARKER in contents:
-            problems.append(f"private key marker appears in {path}")
+            problems.append(f"private key marker appears in {label}")
         for value, source in candidates.items():
             if value in contents:
-                problems.append(f"secret from {source} appears in {path}: {masked(value)}")
+                problems.append(f"secret from {source} appears in {label}: {masked(value)}")
 
-    redactions = secret_pattern(candidates)
-
-    def emit(line: str) -> None:
-        print(redactions.sub(lambda match: masked(match[0]), line) if redactions is not None else line)
-
-    for problem in problems:
-        emit(f"problem: {problem}")
-    for warning in chain(readability_warnings(root), term_warnings):
-        emit(f"warning: {warning}")
-    if not problems:
-        print("check: ok")
-        return 0
-    if args.final:
-        failed = False
-        for path in paths:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                failed = True
-        if failed:
-            emit("error: could not delete rejected artifacts")
-            return 2
-        emit("deleted: " + " ".join(path.relative_to(repo).as_posix() for path in paths))
-    return 1
+    return problems
 
 
 def outline_text(element: Element) -> str:
@@ -1291,17 +1380,11 @@ def parse_args() -> argparse.Namespace:
     paths = subcommands.add_parser("paths")
     paths.add_argument("--slug", required=True)
     paths.add_argument("--date", default=date.today().isoformat())
-    check = subcommands.add_parser("check")
-    check.add_argument("--base", required=True)
-    check.add_argument("--mode", choices=("short", "full"), required=True)
-    check.add_argument("--final", action="store_true")
-    check.add_argument("html", type=Path)
-    check.add_argument("pr", type=Path)
     text = subcommands.add_parser("text")
     text.add_argument("html", type=Path)
     server = subcommands.add_parser("serve")
     server.json_errors = True
-    for with_repo in (scope_parser, paths, check, server):
+    for with_repo in (scope_parser, paths, server):
         with_repo.add_argument("--repo", type=Path)
     server.add_argument("--ttl", type=int, default=600)
     return parser.parse_args()
@@ -1320,15 +1403,9 @@ def main() -> int:
                 code, payload = scope(repo, args)
                 print(json.dumps(payload))
                 return code
-            if args.command == "paths":
-                print(json.dumps(allocate_paths(repo, args.slug, args.date)))
-            else:
-                return print_check(repo, args)
+            print(json.dumps(allocate_paths(repo, args.slug, args.date)))
     except (OSError, ValueError, RecursionError, AssertionError) as error:
         message = str(error)
-        if args.command == "check" and not isinstance(error, OverviewError):
-            # Do not echo artifact text or paths from reader/parser exceptions.
-            message = "could not read or parse overview artifacts"
         if args.command in ("scope", "paths", "serve"):
             print(json.dumps({"error": message}))
         else:
