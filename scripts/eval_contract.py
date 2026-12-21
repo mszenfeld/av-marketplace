@@ -1,0 +1,366 @@
+"""Version 1 of the offline evaluation contract. No environment-derived defaults."""
+
+import hashlib
+import json
+import re
+from copy import deepcopy
+from datetime import datetime
+from decimal import Decimal
+from typing import NoReturn
+
+SPLITS = ('work', 'calibration', 'holdout')
+SCOPES = ('required', 'informational')
+DIRECTIONS = ('higher', 'lower', 'neutral')
+BASES = ('paid', 'quota', 'tariff', 'forecast')
+ARMS = ('baseline', 'candidate')
+
+
+class Invalid(ValueError):
+    def __init__(self, code: str, field: str) -> None:
+        super().__init__(f'{code}: {field}')
+        self.issue = {'code': code, 'field': field}
+
+
+def require(ok: object, field: str, code: str = 'invalid_field') -> None:
+    if not ok:
+        raise Invalid(code, field)
+
+
+def loads(data: bytes | str, name: str = 'json') -> object:
+    def unique(pairs: list[tuple]) -> dict:
+        result = dict(pairs)
+        require(len(result) == len(pairs), name, 'duplicate_key')
+        return result
+
+    def reject(_: str) -> NoReturn:
+        raise Invalid('non_finite', name)
+
+    try:
+        return json.loads(data, object_pairs_hook=unique, parse_float=Decimal, parse_constant=reject)
+    except Invalid:
+        raise
+    except (ValueError, RecursionError) as error:
+        raise Invalid('invalid_json', name) from error
+
+
+def encode(value: object) -> bytes:
+    """Canonical JSON including exact decimal numbers, without conversion to binary floats."""
+    def emit(item: object) -> str:
+        if isinstance(item, dict):
+            return '{' + ','.join(emit(k) + ':' + emit(item[k]) for k in sorted(item)) + '}'
+        if isinstance(item, (list, tuple)):
+            return '[' + ','.join(map(emit, item)) + ']'
+        if isinstance(item, Decimal):
+            require(item.is_finite(), 'number', 'non_finite')
+            return str(item)
+        return json.dumps(item, ensure_ascii=False, allow_nan=False)
+    return emit(value).encode('utf-8')
+
+
+def digest(value: object) -> str:
+    return hashlib.sha256(encode(value)).hexdigest()
+
+
+def fields(obj: dict, path: str, required: str, optional: str = '') -> None:
+    require(isinstance(obj, dict), path)
+    for key in required.split():
+        require(key in obj, f'{path}.{key}', 'missing_field')
+    require(not obj.keys() - set((required + ' ' + optional).split()), path, 'unexpected_field')
+
+
+def document(obj: dict, kind: str) -> None:
+    require(isinstance(obj, dict), kind)
+    require('schema_version' in obj, kind+'.schema_version', 'missing_field')
+    require(type(obj['schema_version']) is int and obj['schema_version'] == 1,
+            kind+'.schema_version', 'unsupported_version')
+    require(obj.get('kind') == kind, kind+'.kind')
+
+
+def text(value: object, path: str) -> None:
+    require(isinstance(value, str) and value.strip(), path)
+
+
+def strings(obj: dict, path: str, names: str) -> None:
+    for key in names.split():
+        text(obj.get(key), f'{path}.{key}')
+
+
+def items(value: list, path: str, *, empty: bool = False) -> list:
+    require(isinstance(value, list) and (empty or value), path)
+    return value
+
+
+def positive(value: int, path: str) -> None:
+    require(type(value) is int and value > 0, path)
+
+
+def number(value: object, path: str) -> Decimal:
+    require(type(value) in (int, float, Decimal), path)
+    result = Decimal(str(value))
+    require(result.is_finite() and result >= 0, path)
+    return result
+
+
+def sha(value: str, path: str, size: int = 64) -> None:
+    require(isinstance(value, str) and re.fullmatch('[a-f0-9]{%d}' % size, value), path)
+
+
+def timestamp(value: str, path: str) -> datetime:
+    text(value, path)
+    try:
+        date = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise Invalid('invalid_timestamp', path) from error
+    require(date.tzinfo is not None, path)
+    return date
+
+
+def _index(catalog: dict) -> tuple[dict, dict, dict]:
+    document(catalog, 'catalog')
+    fields(catalog, 'catalog', 'kind schema_version catalog_version families cases')
+    text(catalog['catalog_version'], 'catalog.catalog_version')
+    families, inputs, cases = {}, {}, {}
+    for family in items(catalog['families'], 'catalog.families'):
+        fields(family, 'catalog.families', 'family_id split')
+        fid = family['family_id']
+        text(fid, 'catalog.family_id')
+        require(fid not in families, 'catalog.family_id', 'split_conflict')
+        require(family['split'] in SPLITS, 'catalog.split')
+        families[fid] = family['split']
+    names = 'task_id task_version case_id case_version family_id family_version source_id expected does_not_prove'
+    for i, case in enumerate(items(catalog['cases'], 'catalog.cases')):
+        path = f'catalog.cases[{i}]'
+        fields(case, path, names+' consent input_sha256 tools limits', 'initial_sha initial_state_sha256')
+        strings(case, path, names)
+        require(case['consent'] in ('public', 'local_only', 'denied'), path+'.consent')
+        require(('initial_sha' in case) != ('initial_state_sha256' in case), path+'.initial_sha')
+        for key in ('initial_sha', 'initial_state_sha256', 'input_sha256'):
+            if key in case:
+                sha(case[key], path+'.'+key, 40 if key == 'initial_sha' else 64)
+        for tool in items(case['tools'], path+'.tools', empty=True):
+            text(tool, path+'.tools')
+        require(len(set(case['tools'])) == len(case['tools']), path+'.tools')
+        require(isinstance(case['limits'], dict), path+'.limits')
+        for limit in case['limits'].values():
+            number(limit, path+'.limits')
+        require(case['family_id'] in families, path+'.family_id')
+        split = families[case['family_id']]
+        require(inputs.setdefault(case['input_sha256'], split) == split, path+'.input_sha256', 'split_conflict')
+        identity = case['case_id'], case['case_version']
+        require(identity not in cases, path+'.case_id', 'duplicate_id')
+        cases[identity] = case
+    return families, inputs, cases
+
+
+def _arm(arm: dict, path: str, edition: str) -> dict:
+    fields(arm, path, 'edition harness_version revision plugins instructions_sha256 test_version grader_version '
+           'roles uses_model config_sha256')
+    strings(arm, path, 'harness_version test_version grader_version')
+    require(arm['edition'] == edition, path+'.edition', 'edition_mismatch')
+    sha(arm['revision'], path+'.revision', 40)
+    for key in ('instructions_sha256', 'config_sha256'):
+        sha(arm[key], path+'.'+key)
+    require(isinstance(arm['plugins'], dict), path+'.plugins')
+    for name, plugin in arm['plugins'].items():
+        text(name, path+'.plugins')
+        fields(plugin, path+'.plugins', 'version sha256', 'instructions_sha256')
+        text(plugin['version'], path+'.plugins.version')
+        sha(plugin['sha256'], path+'.plugins.sha256')
+        if 'instructions_sha256' in plugin:
+            sha(plugin['instructions_sha256'], path+'.plugins.instructions_sha256')
+    roles = {}
+    for role in items(arm['roles'], path+'.roles', empty=True):
+        names = 'role requested_model reasoning producer operator billing_source'
+        fields(role, path+'.roles', names)
+        strings(role, path+'.roles', names)
+        require(role['role'] not in roles, path+'.roles', 'duplicate_id')
+        roles[role['role']] = role
+    require(arm['uses_model'] is bool(roles), path+'.uses_model')
+    return dict(arm, roles=roles)
+
+
+def _compare(plan: dict, profile: dict) -> tuple[list, str]:
+    variable = plan['variable']
+    fields(variable, 'plan.variable', 'kind name')
+    plugin = variable['kind'] == 'plugin'
+    name = variable['name']
+    text(name, 'plan.variable.name')
+    require(plugin or variable['kind'] == 'model', 'plan.variable.kind')
+    group = 'plugins' if plugin else 'roles'
+    edition = 'omp' if plan['purpose'] == 'omp_quality' else 'claude'
+    left = _arm(profile['baseline'], 'profile.baseline', edition)
+    right = _arm(plan['candidate'], 'plan.candidate', edition)
+    require(right['revision'] == plan['candidate_sha'], 'plan.candidate_sha', 'stale_sha')
+    require(name in left[group] and name in right[group], 'plan.variable.name')
+    changes = []
+    for key in sorted(left[group][name].keys() | right[group][name].keys()):
+        before, after = left[group][name].get(key), right[group][name].get(key)
+        if before != after:
+            require(key != 'reasoning', 'plan.candidate.reasoning', 'second_variable')
+            changes.append(dict(path=f'{group}.{name}.{key}', before=before, after=after))
+    require(changes and (plugin or left[group][name]['requested_model'] != right[group][name]['requested_model']),
+            'plan.variable', 'no_change')
+    if plugin and left['revision'] != right['revision']:
+        changes.append(dict(path='revision', before=left['revision'], after=right['revision']))
+    for arm in (left, right):
+        arm[group] = {k: v for k, v in arm[group].items() if k != name}
+        if plugin:
+            del arm['revision']
+    require(left == right, 'plan.candidate', 'second_variable')
+    return changes, digest(left)
+
+
+def _rules(plan: dict, profile: dict) -> dict:
+    mid = plan['metric_profile_id']
+    profiles = profile['metric_profiles']
+    require(isinstance(profiles, dict) and mid in profiles, 'plan.metric_profile_id')
+    metrics = profiles[mid]
+    path = 'profile.metric_profiles'
+    fields(metrics, path, 'version work_unit start_event end_event criterion_id p95_min_n aggregation metrics')
+    strings(metrics, path, 'version work_unit criterion_id')
+    require(metrics['start_event'] == 'started_at' and metrics['end_event'] == 'visible_at', path+'.events')
+    positive(metrics['p95_min_n'], path+'.p95_min_n')
+    require(metrics['p95_min_n'] >= 2, path+'.p95_min_n')
+    aggregations = ('sum', 'ratio', 'distribution')
+    require(metrics['aggregation'] in aggregations, path+'.aggregation')
+    definitions = metrics['metrics']
+    require(isinstance(definitions, dict) and definitions, path+'.metrics')
+    for key, spec in definitions.items():
+        text(key, path+'.metrics')
+        fields(spec, path, 'direction unit category', 'aggregation basis')
+        text(spec['unit'], path+'.unit')
+        require(spec['direction'] in DIRECTIONS and spec['category'] in ('quality', 'cost', 'time'), path)
+        require(spec.get('aggregation', metrics['aggregation']) in aggregations, path+'.aggregation')
+        if spec['category'] == 'cost':
+            require(spec.get('basis') in BASES, path+'.basis')
+    seen = set()
+    quality = False
+    for rule in items(plan['rules'], 'plan.rules'):
+        fields(rule, 'plan.rules', 'metric scope direction unit', 'max_regression source')
+        key = rule['metric']
+        text(key, 'plan.rules.metric')
+        require(key in definitions and key not in seen, 'plan.rules.metric')
+        seen.add(key)
+        spec = definitions[key]
+        require(rule['scope'] in SCOPES and all(rule[k] == spec[k] for k in ('direction', 'unit')), 'plan.rules')
+        if rule['scope'] == 'required':
+            require(rule['direction'] != 'neutral' and rule.get('max_regression') is not None, 'plan.rules.threshold')
+            quality |= spec['category'] == 'quality'
+        if rule.get('max_regression') is not None:
+            number(rule['max_regression'], 'plan.rules.max_regression')
+            source = dict(edition=profile['baseline']['edition'], quality_baseline_id=profile['quality_baseline_id'],
+                          metric_profile_id=mid)
+            require(rule.get('source') == source, 'plan.rules.source', 'threshold_mismatch')
+    require(quality, 'plan.rules.quality')
+    return metrics
+
+
+def freeze(catalog: dict, profile: dict, plan: dict, frozen_at: str) -> dict:
+    families, inputs, cases = _index(catalog)
+    document(profile, 'profile')
+    fields(profile, 'profile', 'kind schema_version profile_version approved quality_baseline_id baseline metric_profiles')
+    strings(profile, 'profile', 'profile_version quality_baseline_id')
+    require(profile['approved'] is True, 'profile.approved', 'unapproved')
+    document(plan, 'plan')
+    names = 'series_id goal quality_baseline_id candidate_id metric_profile_id'
+    fields(plan, 'plan', names+' kind schema_version level variable git_base_sha candidate_sha candidate split '
+           'cases rules stop', 'purpose calibration')
+    strings(plan, 'plan', names)
+    plan = {'purpose': 'omp_quality', **plan}
+    require(plan['purpose'] in ('omp_quality', 'claude_control'), 'plan.purpose')
+    require(plan['level'] in ('L0', 'L1', 'L2', 'L3'), 'plan.level')
+    require(plan['split'] in SPLITS, 'plan.split')
+    require(plan['quality_baseline_id'] == profile['quality_baseline_id'], 'plan.quality_baseline_id', 'baseline_mismatch')
+    sha(plan['git_base_sha'], 'plan.git_base_sha', 40)
+    sha(plan['candidate_sha'], 'plan.candidate_sha', 40)
+    changes, common = _compare(plan, profile)
+    metrics = _rules(plan, profile)
+    stop = plan['stop']
+    fields(stop, 'plan.stop', 'max_attempts_per_repetition time cost')
+    positive(stop['max_attempts_per_repetition'], 'plan.stop.max_attempts_per_repetition')
+    for key in ('time', 'cost'):
+        limit = stop[key]
+        if limit is not None:
+            path = 'plan.stop.'+key
+            fields(limit, path, 'amount unit' if key == 'time' else 'amount unit basis')
+            text(limit['unit'], path+'.unit')
+            number(limit['amount'], path+'.amount')
+            require(limit['unit'] == 's' if key == 'time' else limit['basis'] in BASES, path)
+    selected = set()
+    for group in ('cases', 'calibration'):
+        expanded = []
+        for entry in items(plan.get(group, []), 'plan.'+group, empty=group == 'calibration'):
+            fields(entry, 'plan.'+group, 'case_id case_version repetition_ids scope')
+            strings(entry, 'plan.'+group, 'case_id case_version')
+            identity = entry['case_id'], entry['case_version']
+            require(identity in cases and identity not in selected, 'plan.'+group+'.case_id')
+            selected.add(identity)
+            case = cases[identity]
+            require(case['consent'] != 'denied', 'catalog.consent', 'consent_denied')
+            split = plan['split'] if group == 'cases' else 'calibration'
+            require(families[case['family_id']] == split, 'plan.'+group, 'split_conflict')
+            require(entry['scope'] in SCOPES and (group == 'cases' or entry['scope'] == 'informational'), 'plan.scope')
+            reps = items(entry['repetition_ids'], 'plan.repetition_ids')
+            for rep in reps:
+                text(rep, 'plan.repetition_ids')
+            require(len(reps) == len(set(reps)), 'plan.repetition_ids', 'duplicate_id')
+            expanded.append(case | entry)
+        plan[group] = expanded
+    require(any(c['scope'] == 'required' for c in plan['cases']), 'plan.cases.required')
+    require(not timestamp(frozen_at, 'frozen_at').utcoffset(), 'frozen_at')
+    frozen = dict(plan, kind='frozen_plan', frozen_at=frozen_at, profile=profile, metric_profile=metrics,
+                  catalog_sha256=digest(catalog), profile_sha256=digest(profile), family_splits=families,
+                  input_splits=inputs, differences=changes, common_sha256=common,
+                  arm_sha256={k: digest(profile[k] if k == 'baseline' else plan[k]) for k in ARMS})
+    return deepcopy(dict(frozen, plan_sha256=digest(frozen)))
+
+
+def validate_frozen(frozen: dict) -> None:
+    """Revalidate the selected catalog projection without disclosing unused case content."""
+    document(frozen, 'frozen_plan')
+    extra = ('profile metric_profile catalog_sha256 profile_sha256 family_splits input_splits '
+             'differences common_sha256 arm_sha256 plan_sha256 frozen_at').split()
+    for key in extra:
+        require(key in frozen, 'frozen_plan.' + key, 'missing_field')
+    sha(frozen['catalog_sha256'], 'frozen_plan.catalog_sha256')
+    plan = {k: v for k, v in frozen.items() if k not in extra}
+    plan['kind'] = 'plan'
+    catalog = dict(kind='catalog', schema_version=1, catalog_version='projection', families=[], cases=[])
+    for key in ('family_splits', 'input_splits'):
+        require(isinstance(frozen[key], dict), 'frozen_plan.' + key)
+        for name, split in frozen[key].items():
+            require(split in SPLITS, 'frozen_plan.' + key)
+            if key == 'family_splits':
+                catalog['families'].append(dict(family_id=name, split=split))
+            else:
+                sha(name, 'frozen_plan.input_splits')
+    for group in ('cases', 'calibration'):
+        plan[group] = []
+        for entry in items(frozen.get(group), group, empty=True):
+            require(isinstance(entry, dict), group)
+            catalog['cases'].append({k: v for k, v in entry.items() if k not in ('repetition_ids', 'scope')})
+            plan[group].append({k: entry.get(k) for k in ('case_id', 'case_version', 'repetition_ids', 'scope')})
+    rebuilt = freeze(catalog, frozen['profile'], plan, frozen['frozen_at'])
+    require(rebuilt['input_splits'].items() <= frozen['input_splits'].items(), 'input_splits', 'split_conflict')
+    for key in ('catalog_sha256', 'input_splits'):
+        rebuilt[key] = frozen[key]
+    del rebuilt['plan_sha256']
+    require(digest(rebuilt) == frozen['plan_sha256'] and rebuilt == {k: v for k, v in frozen.items()
+            if k != 'plan_sha256'}, 'frozen_plan.plan_sha256', 'plan_mismatch')
+
+
+def validate_bundle(bundle: dict) -> None:
+    document(bundle, 'bundle')
+    fields(bundle, 'bundle', 'kind schema_version series', 'synthetic')
+    require(type(bundle.get('synthetic', False)) is bool, 'bundle.synthetic')
+    seen = set()
+    for series in items(bundle['series'], 'bundle.series'):
+        fields(series, 'bundle.series', 'series_id sources',
+               'frozen_plan git_base_sha candidate_sha started_at ended_at stop_reason')
+        key = series['series_id']
+        text(key, 'bundle.series_id')
+        require(key not in seen, 'bundle.series_id', 'duplicate_id')
+        seen.add(key)
+        items(series['sources'], 'bundle.sources', empty=True)
+        if series.get('stop_reason') is not None:
+            text(series['stop_reason'], 'bundle.stop_reason')
