@@ -580,7 +580,8 @@ test.each([
 	["xd://propose", "feature\n"],
 	["[xd://propose#1A2B]", "feature"],
 	["XD://propose", " feature "],
-])("a write of the slug to %s is blocked until a review approves the plan, then passes", async (path: string, content: string) => {
+])("a write to %s needs a review of the submitted plan's current text in --plan-yolo", async (path: string, content: string) => {
+	vi.spyOn(ctx.sessionManager, "getBranch").mockReturnValue([]);
 	const proposal = { toolName: "write", input: { path, content } };
 	const blocked = (await proposeCall(proposal)) as Blocked;
 	expect(blocked.block).toBe(true);
@@ -589,6 +590,8 @@ test.each([
 	answers.push({ text: NIT_ONLY });
 	expect(await review()).toContain(`round 1 of ${MAX_ROUNDS}: approved`);
 	expect(await proposeCall(proposal)).toBeUndefined();
+	writeFileSync(planPath, "# Feature plan\n\nDo something else.\n");
+	expect(await proposeCall(proposal)).toMatchObject({ block: true, reason: expect.stringContaining("The plan changed") });
 });
 
 test("in a plan-mode session without a mode_change entry (--plan-yolo), the review procedure joins OMP's plan-mode instructions", async () => {
