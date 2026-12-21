@@ -40,3 +40,6 @@ jobs:
 
       - name: Run the change overview script tests
         run: python3 plugins/code-review/tests/test_overview.py
+
+      - name: Run the overview JSON contract tests
+        run: python3 plugins/code-review/tests/test_overview_json.py

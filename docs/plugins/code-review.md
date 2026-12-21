@@ -2,7 +2,7 @@
 
 Security, architecture, and code quality analysis for your codebase.
 
-**Version:** 2.9.3
+**Version:** 2.10.0
 
 ## Commands
 
@@ -246,6 +246,8 @@ Violations appear in a callout on the first screen and come first among the rule
 
 **Rendering and cost.** One model session writes both files and normally dispatches one outside reader. The render check takes screenshots of the page in light and dark and of each figure. In Claude Code it uses a temporary local HTTP server because Playwright MCP blocks `file://` navigation by default. Playwright MCP saves those screenshots and its page snapshots in `.playwright-mcp/` in the repository; the command gives that directory its own `.gitignore`, as it does for `docs/reviews/overviews/`, unless git already ignores it or it has a `.gitignore` of its own. In OMP the browser opens the HTML file directly. If no browser is available, the command can still produce both files and reports `Render: not checked (<reason>)`.
 
+**Overview JSON.** The command does not write JSON yet. The [Overview JSON v1](code-review/overview-json.md) contract describes the format for tools that read a change overview.
+
 #### Lines for automation
 
 On success the command ends with these five lines. Paths are relative to the repository root; the command prints one outcome per line.
@@ -481,6 +483,8 @@ Guides `/overview` in writing for a reader who has no context beyond the task ti
 
 The skill ships `overview.py`: `scope` gathers changes and inputs, `paths` chooses git-ignored filenames, `check` validates both artifacts, `text` extracts the overview for the outside reader, and `serve` starts a temporary local HTTP server for the Claude Code render check and keeps Playwright MCP's `.playwright-mcp/` out of git.
 
+The skill also ships `overview-v1.schema.json` and `overview_json.py`. Run `overview_json.py validate` to check a JSON document against the schema and the repository diff.
+
 ### Developer Plugins Integration
 
 **Skill:** `developer-plugins-integration`
@@ -654,6 +658,8 @@ Each auto-accepted finding is listed under **Auto-accepted** in the run summary,
 
 <a id="upgrade-notes"></a>
 ## Upgrade Notes
+
+**`code-review` 2.10.0 adds the overview JSON v1 contract.** Tools that read change overviews get a schema, a reference validator and a conformance suite. `/overview` and the other commands work as before.
 
 **`code-review` 2.9.3 no longer auto-accepts a decision that edits an instruction file.** In 2.9.2 and earlier the auto-accept policy took a file named `README`, `CHANGELOG` or `CONTRIBUTING`, and any Markdown file under `docs/` or `doc/`, for documentation even when it was an instruction file. Auto-accept rule 7 now sends these decisions to the decision sweep, including for edits to `.claude/commands/README.md`, `.omp/instructions/README.md`, `.opencode/commands/README.md` or `docs/CLAUDE.md`. A recorded `auto@…` decision that edits one fails the documentation-path re-check before its dispatch, like a decision with any other non-documentation path. A file that is an instruction file only through a link elsewhere in the repository, such as `.claude/agents` linked to `../docs/agents`, can still be auto-accepted when the decision edits it under its `docs/` path, as rule 7 describes. Findings that `/fix-all` sends straight to the fixer without a decision are unchanged. Before a finding is rejected because a plan or spec allows the behavior, the auditors and the challenger now check that the allowed exception does not override another guarantee; a conflict keeps the finding.
 
