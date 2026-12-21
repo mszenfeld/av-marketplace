@@ -6,6 +6,8 @@ This page lists user-visible changes per release.
 
 After a resumed review, `/qa:run` could leave automation with only the draft hash or no `QA plan:` line at all. `/qa:run` now includes the saved plan's full hash and review state when it stops before starting tests, including in headless mode. `/qa:create-plan` includes the same line in its final answer.
 
+If a session is interrupted before the assistant prints the line, a runner can read `marker` from the last successful `plan identity` or `plan review` result for that plan and check the hash against the file. See [Lines for automation](../qa.md#lines-for-automation) for review states, causes and retry advice.
+
 ## 3.4.0: only a blocker starts another plan review round
 
 A QA plan review now ends at the first round that finds no blocker. Its concerns no longer send the plan back to the planner: the planner checks each one against the repository and records it as `accepted` (the plan leaves that gap uncovered in this run) or `declined` with its reason, without changing the scenarios, so testers run the plan the reviewer checked. The plan's `Review:` is `open`. A round with a blocker still goes back to the planner, who resolves its blockers and concerns, and the review still stops after three rounds.
