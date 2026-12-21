@@ -37,6 +37,16 @@ BROWSER_IGNORE_TEXT = (
 )
 SHORT_MAX_FILES = 3
 SHORT_MAX_LINES = 50
+# Pin the inexact rename search limit for numstat, name-status and patch output.
+DIFF_OPTIONS = (
+    "--diff-algorithm=myers", "--indent-heuristic", "--inter-hunk-context=0",
+    "--no-ext-diff", "--no-textconv", "-l1000",
+)
+HUNK = re.compile(rb"^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@")
+PATCH_ARGS = (
+    "-c", "core.quotePath=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+    "diff", "--no-color", "-U3", "-M", "--src-prefix=a/", "--dst-prefix=b/", *DIFF_OPTIONS,
+)
 FULL_IDS = ("summary", "toc", "why", "what", "rules", "policies", "changes", "evidence", "risks", "undo",
             "before-merge", "sources")
 SHORT_IDS = ("summary", "rules", "policies", "changes", "evidence", "risks", "undo", "sources")

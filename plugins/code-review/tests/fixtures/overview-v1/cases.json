@@ -36,6 +36,208 @@
       "expect": {"valid": true, "problems": [], "warnings": []}
     },
     {
+      "name": "pull-request-valid",
+      "document": "documents/full.json",
+      "patch": [
+        {"op": "add", "path": "/pullRequest", "value": {
+          "summary": "Checkout rejects an empty cart and adds tax to the discounted total.",
+          "rules": [
+            {"ruleId": "R1", "text": "Code that imports shop.prices keeps working.", "evidence": "The file moved and there is no replacement at the old import path.", "guard": "No compatibility module remains.", "depends": "no setting"},
+            {"ruleId": "R2", "text": "Checkout charges tax at TAX_RATE on the discounted total.", "evidence": "E2 has no result for the tax test.", "guard": "Checkout passes the discounted total to gross().", "depends": "TAX_RATE"},
+            {"ruleId": "R3", "text": "Checkout never accepts an empty cart.", "evidence": "E1 passed the empty-cart test.", "guard": "Checkout raises ValueError when items is empty.", "depends": "no setting"}
+          ],
+          "risks": [
+            {"riskId": "risk-1", "title": "Broken pricing imports", "action": "Update imports to shop.pricing."},
+            {"riskId": "risk-2", "title": "Tax result unverified", "action": "Run the tax test before merging."}
+          ],
+          "notChecked": "T1 was not run, so R2 has no result.",
+          "rollback": ["Use git revert on the checkout commit."]
+        }},
+        {"op": "add", "path": "/terms", "value": [{"term": "checkout", "forms": ["Checkout"], "definition": "The step that turns a cart into an order."}]}
+      ],
+      "expect": {"valid": true, "problems": [], "warnings": []}
+    },
+    {
+      "name": "pull-request-missing-rule",
+      "document": "documents/full.json",
+      "patch": [
+        {"op": "add", "path": "/pullRequest", "value": {
+          "summary": "Checkout rejects an empty cart and adds tax to the discounted total.",
+          "rules": [
+            {"ruleId": "R1", "text": "Code that imports shop.prices keeps working.", "evidence": "The file moved and there is no replacement at the old import path.", "guard": "No compatibility module remains.", "depends": "no setting"},
+            {"ruleId": "R2", "text": "Checkout charges tax at TAX_RATE on the discounted total.", "evidence": "E2 has no result for the tax test.", "guard": "Checkout passes the discounted total to gross().", "depends": "TAX_RATE"},
+            {"ruleId": "R3", "text": "Checkout never accepts an empty cart.", "evidence": "E1 passed the empty-cart test.", "guard": "Checkout raises ValueError when items is empty.", "depends": "no setting"}
+          ],
+          "risks": [
+            {"riskId": "risk-1", "title": "Broken pricing imports", "action": "Update imports to shop.pricing."},
+            {"riskId": "risk-2", "title": "Tax result unverified", "action": "Run the tax test before merging."}
+          ],
+          "notChecked": "T1 was not run, so R2 has no result.",
+          "rollback": ["Use git revert on the checkout commit."]
+        }},
+        {"op": "add", "path": "/terms", "value": [{"term": "checkout", "forms": ["Checkout"], "definition": "The step that turns a cart into an order."}]},
+        {"op": "remove", "path": "/pullRequest/rules/1"}
+      ],
+      "expect": {"valid": false, "problems": [{"code": "inconsistent", "pointer": "/pullRequest/rules"}], "warnings": []}
+    },
+    {
+      "name": "pull-request-unknown-risk",
+      "document": "documents/full.json",
+      "patch": [
+        {"op": "add", "path": "/pullRequest", "value": {
+          "summary": "Checkout rejects an empty cart and adds tax to the discounted total.",
+          "rules": [
+            {"ruleId": "R1", "text": "Code that imports shop.prices keeps working.", "evidence": "The file moved and there is no replacement at the old import path.", "guard": "No compatibility module remains.", "depends": "no setting"},
+            {"ruleId": "R2", "text": "Checkout charges tax at TAX_RATE on the discounted total.", "evidence": "E2 has no result for the tax test.", "guard": "Checkout passes the discounted total to gross().", "depends": "TAX_RATE"},
+            {"ruleId": "R3", "text": "Checkout never accepts an empty cart.", "evidence": "E1 passed the empty-cart test.", "guard": "Checkout raises ValueError when items is empty.", "depends": "no setting"}
+          ],
+          "risks": [
+            {"riskId": "risk-1", "title": "Broken pricing imports", "action": "Update imports to shop.pricing."},
+            {"riskId": "risk-2", "title": "Tax result unverified", "action": "Run the tax test before merging."}
+          ],
+          "notChecked": "T1 was not run, so R2 has no result.",
+          "rollback": ["Use git revert on the checkout commit."]
+        }},
+        {"op": "replace", "path": "/pullRequest/risks/0/riskId", "value": "risk-9"}
+      ],
+      "expect": {
+        "valid": false,
+        "problems": [
+          {"code": "unknown-id", "pointer": "/pullRequest/risks/0/riskId"},
+          {"code": "inconsistent", "pointer": "/pullRequest/risks"}
+        ],
+        "warnings": []
+      }
+    },
+    {
+      "name": "pull-request-duplicate-rule",
+      "document": "documents/full.json",
+      "patch": [
+        {"op": "add", "path": "/pullRequest", "value": {
+          "summary": "Checkout rejects an empty cart and adds tax to the discounted total.",
+          "rules": [
+            {"ruleId": "R1", "text": "Code that imports shop.prices keeps working.", "evidence": "The file moved and there is no replacement at the old import path.", "guard": "No compatibility module remains.", "depends": "no setting"},
+            {"ruleId": "R2", "text": "Checkout charges tax at TAX_RATE on the discounted total.", "evidence": "E2 has no result for the tax test.", "guard": "Checkout passes the discounted total to gross().", "depends": "TAX_RATE"},
+            {"ruleId": "R3", "text": "Checkout never accepts an empty cart.", "evidence": "E1 passed the empty-cart test.", "guard": "Checkout raises ValueError when items is empty.", "depends": "no setting"}
+          ],
+          "risks": [
+            {"riskId": "risk-1", "title": "Broken pricing imports", "action": "Update imports to shop.pricing."},
+            {"riskId": "risk-2", "title": "Tax result unverified", "action": "Run the tax test before merging."}
+          ],
+          "notChecked": "T1 was not run, so R2 has no result.",
+          "rollback": ["Use git revert on the checkout commit."]
+        }},
+        {"op": "add", "path": "/pullRequest/rules/-", "value": {"ruleId": "R1", "text": "Code that imports shop.prices keeps working.", "evidence": "The file moved and there is no replacement at the old import path.", "guard": "No compatibility module remains.", "depends": "no setting"}}
+      ],
+      "expect": {"valid": false, "problems": [{"code": "duplicate-id", "pointer": "/pullRequest/rules/3/ruleId"}], "warnings": []}
+    },
+    {
+      "name": "pull-request-rollback-count",
+      "document": "documents/full.json",
+      "patch": [
+        {"op": "add", "path": "/pullRequest", "value": {
+          "summary": "Checkout rejects an empty cart and adds tax to the discounted total.",
+          "rules": [
+            {"ruleId": "R1", "text": "Code that imports shop.prices keeps working.", "evidence": "The file moved and there is no replacement at the old import path.", "guard": "No compatibility module remains.", "depends": "no setting"},
+            {"ruleId": "R2", "text": "Checkout charges tax at TAX_RATE on the discounted total.", "evidence": "E2 has no result for the tax test.", "guard": "Checkout passes the discounted total to gross().", "depends": "TAX_RATE"},
+            {"ruleId": "R3", "text": "Checkout never accepts an empty cart.", "evidence": "E1 passed the empty-cart test.", "guard": "Checkout raises ValueError when items is empty.", "depends": "no setting"}
+          ],
+          "risks": [
+            {"riskId": "risk-1", "title": "Broken pricing imports", "action": "Update imports to shop.pricing."},
+            {"riskId": "risk-2", "title": "Tax result unverified", "action": "Run the tax test before merging."}
+          ],
+          "notChecked": "T1 was not run, so R2 has no result.",
+          "rollback": ["Use git revert on the checkout commit."]
+        }},
+        {"op": "add", "path": "/pullRequest/rollback/-", "value": "Restore the old pricing module."}
+      ],
+      "expect": {"valid": false, "problems": [{"code": "inconsistent", "pointer": "/pullRequest/rollback"}], "warnings": []}
+    },
+    {
+      "name": "pull-request-missing-not-checked",
+      "document": "documents/full.json",
+      "patch": [
+        {"op": "add", "path": "/pullRequest", "value": {
+          "summary": "Checkout rejects an empty cart and adds tax to the discounted total.",
+          "rules": [
+            {"ruleId": "R1", "text": "Code that imports shop.prices keeps working.", "evidence": "The file moved and there is no replacement at the old import path.", "guard": "No compatibility module remains.", "depends": "no setting"},
+            {"ruleId": "R2", "text": "Checkout charges tax at TAX_RATE on the discounted total.", "evidence": "E2 has no result for the tax test.", "guard": "Checkout passes the discounted total to gross().", "depends": "TAX_RATE"},
+            {"ruleId": "R3", "text": "Checkout never accepts an empty cart.", "evidence": "E1 passed the empty-cart test.", "guard": "Checkout raises ValueError when items is empty.", "depends": "no setting"}
+          ],
+          "risks": [
+            {"riskId": "risk-1", "title": "Broken pricing imports", "action": "Update imports to shop.pricing."},
+            {"riskId": "risk-2", "title": "Tax result unverified", "action": "Run the tax test before merging."}
+          ],
+          "notChecked": "T1 was not run, so R2 has no result.",
+          "rollback": ["Use git revert on the checkout commit."]
+        }},
+        {"op": "remove", "path": "/pullRequest/notChecked"}
+      ],
+      "expect": {"valid": false, "problems": [{"code": "inconsistent", "pointer": "/pullRequest/notChecked"}], "warnings": []}
+    },
+    {
+      "name": "pull-request-missing-rules-none",
+      "document": "documents/short.json",
+      "patch": [
+        {"op": "replace", "path": "/rules", "value": []},
+        {"op": "add", "path": "/rulesNone", "value": "The discount only changes a value."},
+        {"op": "replace", "path": "/topics/0/ruleIds", "value": []},
+        {"op": "replace", "path": "/tests/0/ruleIds", "value": []},
+        {"op": "replace", "path": "/verification/checks/0/ruleIds", "value": []},
+        {"op": "add", "path": "/pullRequest", "value": {
+          "summary": "Discounts lower the cart total.",
+          "rules": [],
+          "risks": [{"riskId": "risk-1", "title": "Unexpected discounts", "action": "Check the discount first."}],
+          "rollback": ["Use git revert on the discount commit."]
+        }}
+      ],
+      "expect": {"valid": false, "problems": [{"code": "inconsistent", "pointer": "/pullRequest/rulesNone"}], "warnings": []}
+    },
+    {
+      "name": "pull-request-missing-summary",
+      "document": "documents/full.json",
+      "patch": [
+        {"op": "add", "path": "/pullRequest", "value": {
+          "summary": "Checkout rejects an empty cart and adds tax to the discounted total.",
+          "rules": [
+            {"ruleId": "R1", "text": "Code that imports shop.prices keeps working.", "evidence": "The file moved and there is no replacement at the old import path.", "guard": "No compatibility module remains.", "depends": "no setting"},
+            {"ruleId": "R2", "text": "Checkout charges tax at TAX_RATE on the discounted total.", "evidence": "E2 has no result for the tax test.", "guard": "Checkout passes the discounted total to gross().", "depends": "TAX_RATE"},
+            {"ruleId": "R3", "text": "Checkout never accepts an empty cart.", "evidence": "E1 passed the empty-cart test.", "guard": "Checkout raises ValueError when items is empty.", "depends": "no setting"}
+          ],
+          "risks": [
+            {"riskId": "risk-1", "title": "Broken pricing imports", "action": "Update imports to shop.pricing."},
+            {"riskId": "risk-2", "title": "Tax result unverified", "action": "Run the tax test before merging."}
+          ],
+          "notChecked": "T1 was not run, so R2 has no result.",
+          "rollback": ["Use git revert on the checkout commit."]
+        }},
+        {"op": "remove", "path": "/pullRequest/summary"}
+      ],
+      "expect": {"valid": false, "problems": [{"code": "schema", "pointer": "/pullRequest/summary"}], "warnings": []}
+    },
+    {
+      "name": "pull-request-with-checks",
+      "document": "documents/full.json",
+      "patch": [
+        {"op": "add", "path": "/pullRequest", "value": {
+          "summary": "Checkout rejects an empty cart and adds tax to the discounted total.",
+          "rules": [
+            {"ruleId": "R1", "text": "Code that imports shop.prices keeps working.", "evidence": "The file moved and there is no replacement at the old import path.", "guard": "No compatibility module remains.", "depends": "no setting"},
+            {"ruleId": "R2", "text": "Checkout charges tax at TAX_RATE on the discounted total.", "evidence": "E2 has no result for the tax test.", "guard": "Checkout passes the discounted total to gross().", "depends": "TAX_RATE"},
+            {"ruleId": "R3", "text": "Checkout never accepts an empty cart.", "evidence": "E1 passed the empty-cart test.", "guard": "Checkout raises ValueError when items is empty.", "depends": "no setting"}
+          ],
+          "risks": [
+            {"riskId": "risk-1", "title": "Broken pricing imports", "action": "Update imports to shop.pricing."},
+            {"riskId": "risk-2", "title": "Tax result unverified", "action": "Run the tax test before merging."}
+          ],
+          "notChecked": "T1 was not run, so R2 has no result.",
+          "rollback": ["Use git revert on the checkout commit."]
+        }},
+        {"op": "add", "path": "/pullRequest/checks", "value": []}
+      ],
+      "expect": {"valid": true, "problems": [], "warnings": [{"code": "unknown-field", "pointer": "/pullRequest/checks"}]}
+    },
+    {
       "name": "local-valid",
       "document": "documents/full.json",
       "patch": [

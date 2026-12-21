@@ -6,14 +6,19 @@ import json
 import re
 import subprocess
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
 from overview import (
     ARTIFACT_DIRS,
+    DIFF_OPTIONS,
+    HUNK,
     MAX_FILE_BYTES,
+    PATCH_ARGS,
     PRIVATE_KEY_MARKER,
+    ChangedFile,
     OverviewError,
     Parser,
     Totals,
@@ -32,12 +37,6 @@ from overview import (
 
 SCHEMA_PATH = Path(__file__).resolve().parents[1] / "overview-v1.schema.json"
 MAX_DOCUMENT_BYTES = 1024 * 1024
-# Pin the inexact rename search limit for numstat, name-status and patch output.
-DIFF_OPTIONS = (
-    "--diff-algorithm=myers", "--indent-heuristic", "--inter-hunk-context=0",
-    "--no-ext-diff", "--no-textconv", "-l1000",
-)
-HUNK = re.compile(rb"^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@")
 KEYWORDS = frozenset((
     "$schema", "$id", "$defs", "$ref", "title", "description", "type", "properties", "required",
     "items", "enum", "const", "pattern", "minLength", "maxLength", "minItems", "maxItems", "minimum",
@@ -53,6 +52,7 @@ SidePath = tuple[str, str]
 HunkRanges = dict[SidePath, list[tuple[int, int]]]
 ID_GROUPS = (("topics",), ("rules",), ("changes",), ("tests",), ("verification", "checks"), ("risks",), ("figures",))
 LOCATION_GROUPS = (("topics",), ("rules",), ("tests",), ("verification", "checks"))
+PR_REFERENCES = (("rules", "ruleId"), ("risks", "riskId"))
 
 
 class Diagnostic(NamedTuple):
@@ -60,10 +60,30 @@ class Diagnostic(NamedTuple):
     pointer: Pointer
     message: str
 
-    def print_line(self) -> None:
+    @property
+    def level(self) -> str:
+        return "warning" if self.code == "unknown-field" else "problem"
+
+    def describe(self) -> str:
         pointer = "".join("/" + piece.replace("~", "~0").replace("/", "~1") for piece in self.pointer)
-        level = "warning" if self.code == "unknown-field" else "problem"
-        print(f"{level}: {self.code} {json.dumps(pointer)}: {self.message}")
+        return f"{self.code} {json.dumps(pointer)}: {self.message}"
+
+    def print_line(self) -> None:
+        print(f"{self.level}: {self.describe()}")
+
+
+@dataclass(frozen=True)
+class ScopedDiff:
+    files: list[ChangedFile]
+    excluded: int
+    untracked: frozenset[str]
+
+
+class Validation(NamedTuple):
+    document: dict | None
+    issues: list[Diagnostic]
+    secrets: dict[str, str]
+    diff: ScopedDiff | None
 
 
 def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -255,6 +275,12 @@ def identifier_issues(document: dict) -> list[Diagnostic]:
             (((*pointer, "effects", str(i), "ruleId"), effect["ruleId"]) for i, effect in enumerate(policy["effects"])),
             groups[("rules",)],
         ))
+    if "pullRequest" in document:
+        for field, key in PR_REFERENCES:
+            issues.extend(reference_issues(
+                (((*pointer, key), item[key]) for pointer, item in entries(document, ("pullRequest", field))),
+                groups[(field,)],
+            ))
     return in_document_order(issues, document)
 
 
@@ -276,6 +302,29 @@ def consistency_issues(document: dict) -> Iterator[Diagnostic]:
         if verdict == "at-risk" and next(linked_risks, None) is None:
             yield Diagnostic("inconsistent", pointer, "An at-risk rule must have a risk that references it.")
 
+    if "pullRequest" in document:
+        pull_request = document["pullRequest"]
+        for field, key in PR_REFERENCES:
+            translated = {item[key] for item in pull_request[field]}
+            for item in document[field]:
+                identifier = item["id"]
+                if identifier not in translated:
+                    yield Diagnostic(
+                        "inconsistent", ("pullRequest", field),
+                        f"Pull request {field} must cover {json.dumps(identifier)}.",
+                    )
+        if len(pull_request["rollback"]) != len(document["rollback"]["steps"]):
+            yield Diagnostic(
+                "inconsistent", ("pullRequest", "rollback"),
+                "Pull request rollback must have one step per rollback step.",
+            )
+        if not document["rules"] and "rulesNone" not in pull_request:
+            yield Diagnostic("inconsistent", ("pullRequest", "rulesNone"), "Required when rules is empty.")
+        if "notChecked" in document["verification"] and "notChecked" not in pull_request:
+            yield Diagnostic(
+                "inconsistent", ("pullRequest", "notChecked"), "Required when verification.notChecked is present.",
+            )
+
 
 def verify_commit(repo: Path, sha: str) -> bool:
     result = subprocess.run(
@@ -295,12 +344,9 @@ def _patch_text(line: bytes, offset: int) -> str:
 
 
 def patch_evidence(
-    repo: Path, revisions: tuple[str, ...], sides: set[SidePath], cited: set[SidePath], candidates: set[str],
+    repo: Path, revisions: tuple[str, ...], sides: set[SidePath], cited: set[SidePath], candidates: dict[str, str],
 ) -> HunkRanges:
-    command = [
-        "git", "-c", "core.quotePath=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
-        "diff", "--no-color", "-U3", "-M", "--src-prefix=a/", "--dst-prefix=b/", *DIFF_OPTIONS, *revisions, "--",
-    ]
+    command = ["git", *PATCH_ARGS, *revisions, "--"]
     ranges: HunkRanges = defaultdict(list)
     old_key: SidePath | None = None
     new_key: SidePath | None = None
@@ -342,7 +388,8 @@ def patch_evidence(
                         if key in sides:
                             scan_path = path
             elif scan_path is not None and line.startswith(b"+"):
-                candidates.update(secrets_in_line(scan_path, _patch_text(line, 1)))
+                for value in secrets_in_line(scan_path, _patch_text(line, 1)):
+                    candidates.setdefault(value, scan_path)
         status = diff.wait()
 
     if status:
@@ -412,63 +459,77 @@ def location_issues(
             yield Diagnostic("bad-lines", pointer, "Location does not overlap a diff hunk.")
 
 
-def git_issues(repo: Path, document: dict, candidates: set[str]) -> Iterator[Diagnostic]:
+def scoped_diff(
+    repo: Path, document: dict, inspect_untracked: Callable[[str, bytes], None] | None = None,
+) -> ScopedDiff:
+    revision = document["revision"]
+    local = revision["state"] == "local"
+    untracked = untracked_paths(repo) if local else []
+    changed = changed_files(
+        repo, revision["base"], untracked, None if local else revision["head"], DIFF_OPTIONS,
+        inspect_untracked=inspect_untracked,
+    )
+    files = [entry for entry in changed if not all(path.startswith(ARTIFACT_DIRS) for path in entry.paths())]
+    return ScopedDiff(files, len(changed) - len(files), frozenset(untracked))
+
+
+def git_issues(
+    repo: Path, document: dict, candidates: dict[str, str],
+) -> tuple[list[Diagnostic], ScopedDiff | None]:
+    issues = []
     revision = document["revision"]
     base, head = revision["base"], revision["head"]
-    foreign = False
     for field, sha in (("base", base), ("head", head)):
         if not verify_commit(repo, sha):
-            foreign = True
-            yield Diagnostic(
+            issues.append(Diagnostic(
                 "foreign-sha", ("revision", field), f"No commit with SHA {json.dumps(sha)} exists in this repository.",
-            )
-    if foreign:
-        return
+            ))
+    if issues:
+        return issues, None
 
     current_head = git(repo, "rev-parse", "--verify", "--quiet", "HEAD").rstrip("\n")
     local = revision["state"] == "local"
     if local:
         if current_head != head:
-            yield Diagnostic("stale-local", ("revision", "head"), "Repository HEAD has changed.")
-            return
+            issues.append(Diagnostic("stale-local", ("revision", "head"), "Repository HEAD has changed."))
+            return issues, None
         if sorted(revision["uncommitted"]) != uncommitted_paths(repo):
-            yield Diagnostic("stale-local", ("revision", "uncommitted"), "Uncommitted paths do not match the working tree.")
-            return
+            issues.append(Diagnostic(
+                "stale-local", ("revision", "uncommitted"), "Uncommitted paths do not match the working tree.",
+            ))
+            return issues, None
     elif current_head == head and uncommitted_paths(repo):
-        yield Diagnostic("local-as-committed", ("revision", "state"), "This HEAD has uncommitted changes in scope.")
+        issues.append(Diagnostic("local-as-committed", ("revision", "state"), "This HEAD has uncommitted changes in scope."))
 
     if document["sources"]["commits"]:
         commit_range = set(git(repo, "rev-list", f"{base}..{head}").splitlines())
         for i, commit in enumerate(document["sources"]["commits"]):
             if commit["sha"] not in commit_range:
-                yield Diagnostic(
+                issues.append(Diagnostic(
                     "foreign-sha", ("sources", "commits", str(i), "sha"), "Commit is not in the revision range.",
-                )
+                ))
 
     def inspect_untracked(path: str, data: bytes) -> None:
         if not path.startswith(ARTIFACT_DIRS):
             for line in data.decode("utf-8", errors="surrogateescape").split("\n"):
-                candidates.update(secrets_in_line(path, line))
+                for value in secrets_in_line(path, line):
+                    candidates.setdefault(value, path)
 
-    untracked = untracked_paths(repo) if local else []
+    diff = scoped_diff(repo, document, inspect_untracked=inspect_untracked)
     new_revision = None if local else head
-    files = changed_files(repo, base, untracked, new_revision, DIFF_OPTIONS, inspect_untracked=inspect_untracked)
     totals = Totals()
     tracked_additions = False
     paths: set[str] = set()
     sides: set[SidePath] = set()
-    untracked_names = set(untracked)
     line_counts: dict[SidePath, int | None] = {}
-    for entry in files:
-        if all(path.startswith(ARTIFACT_DIRS) for path in entry.paths()):
-            continue
+    for entry in diff.files:
         totals.include(entry)
         paths.update(entry.paths())
         if entry.status != "D":
             sides.add(("new", entry.path))
         if not entry.status.startswith("A"):
             sides.add(("old", entry.old_path or entry.path))
-        if entry.path in untracked_names:
+        if entry.path in diff.untracked:
             # changed_files already read untracked files to count their lines.
             line_counts["new", entry.path] = entry.added
         elif entry.added:
@@ -476,11 +537,13 @@ def git_issues(repo: Path, document: dict, candidates: set[str]) -> Iterator[Dia
 
     mode = choose_mode(totals)
     if mode != document["mode"]:
-        yield Diagnostic("mode-mismatch", ("mode",), f"Diff requires mode {json.dumps(mode)}.")
+        issues.append(Diagnostic("mode-mismatch", ("mode",), f"Diff requires mode {json.dumps(mode)}."))
     for pointer, change in entries(document, ("changes",)):
         for i, path in enumerate(change["paths"]):
             if path not in paths:
-                yield Diagnostic("path-not-in-diff", (*pointer, "paths", str(i)), "Path is not in the scoped diff.")
+                issues.append(Diagnostic(
+                    "path-not-in-diff", (*pointer, "paths", str(i)), "Path is not in the scoped diff.",
+                ))
 
     cited = {
         key for _, location in location_entries(document)
@@ -494,7 +557,8 @@ def git_issues(repo: Path, document: dict, candidates: set[str]) -> Iterator[Dia
         count = line_counts.get(key)
         if count:
             ranges[key] = [(1, count)]
-    yield from location_issues(repo, location_entries(document), sides, ranges, base, new_revision, line_counts)
+    issues.extend(location_issues(repo, location_entries(document), sides, ranges, base, new_revision, line_counts))
+    return issues, diff
 
 
 def secret_issues(value: object, pattern: re.Pattern[str] | None, pointer: Pointer = ()) -> Iterator[Diagnostic]:
@@ -511,28 +575,30 @@ def secret_issues(value: object, pattern: re.Pattern[str] | None, pointer: Point
             yield Diagnostic("secret", pointer, "String quotes a credential from the diff. Redact it before export.")
 
 
-def validate(document_path: Path, directory: Path | None) -> list[Diagnostic]:
-    with document_path.open("rb") as stream:
-        data = stream.read(MAX_DOCUMENT_BYTES + 1)
+def validate(data: bytes, directory: Path | None) -> Validation:
+    """Validate bounded JSON bytes and keep the diff and credentials used for validation."""
     if len(data) > MAX_DOCUMENT_BYTES:
-        return [Diagnostic("too-large", (), "Document exceeds 1048576 bytes.")]
+        return Validation(None, [Diagnostic("too-large", (), "Document exceeds 1048576 bytes.")], {}, None)
     try:
         document = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=reject_constant)
     except (ValueError, RecursionError):
-        return [Diagnostic("invalid-json", (), "Document is not valid UTF-8 JSON.")]
+        return Validation(None, [Diagnostic("invalid-json", (), "Document is not valid UTF-8 JSON.")], {}, None)
     if not isinstance(document, dict):
-        return [Diagnostic("invalid-json", (), "Document root must be a JSON object.")]
+        return Validation(None, [Diagnostic("invalid-json", (), "Document root must be a JSON object.")], {}, None)
     if not strict_equal(document.get("schemaVersion"), 1):
-        return [Diagnostic("unsupported-version", ("schemaVersion",), "Only integer schema version 1 is supported.")]
+        issue = Diagnostic("unsupported-version", ("schemaVersion",), "Only integer schema version 1 is supported.")
+        return Validation(None, [issue], {}, None)
 
     schema = Schema(json.loads(SCHEMA_PATH.read_text(encoding="utf-8")))
     issues = in_document_order(list(schema.diagnose(document, schema.schema, ())), document)
     if any(issue.code == "schema" for issue in issues):
-        return issues
+        return Validation(document, issues, {}, None)
+
     issues.extend(identifier_issues(document))
     issues.extend(in_document_order(list(consistency_issues(document)), document))
-    candidates: set[str] = set()
-    issues.extend(in_document_order(list(git_issues(repo_root(directory), document, candidates)), document))
+    candidates: dict[str, str] = {}
+    repository_issues, diff = git_issues(repo_root(directory), document, candidates)
+    issues.extend(in_document_order(repository_issues, document))
     pattern = secret_pattern(candidates)
     issues.extend(secret_issues(document, pattern))
     if pattern is not None:
@@ -548,9 +614,9 @@ def validate(document_path: Path, directory: Path | None) -> list[Diagnostic]:
                     return pointer[:index] + tuple(pattern.sub(redact, part) for part in pointer[index:])
             return pointer
 
-        return [Diagnostic(issue.code, redact_pointer(issue.pointer), pattern.sub(redact, issue.message))
-                for issue in issues]
-    return issues
+        issues = [Diagnostic(issue.code, redact_pointer(issue.pointer), pattern.sub(redact, issue.message))
+                  for issue in issues]
+    return Validation(document, issues, candidates, diff)
 
 
 def main() -> int:
@@ -562,17 +628,19 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        issues = validate(args.document, args.repo)
+        with args.document.open("rb") as stream:
+            data = stream.read(MAX_DOCUMENT_BYTES + 1)
+        issues = validate(data, args.repo).issues
     except (OSError, ValueError, RecursionError) as error:
         print(f"error: {error}")
         return 2
 
     for issue in issues:
-        if issue.code == "unknown-field":
+        if issue.level == "warning":
             issue.print_line()
     has_problems = False
     for issue in issues:
-        if issue.code != "unknown-field":
+        if issue.level == "problem":
             has_problems = True
             issue.print_line()
     if has_problems:
