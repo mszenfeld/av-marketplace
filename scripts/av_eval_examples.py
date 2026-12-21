@@ -11,160 +11,357 @@ from eval_contract import ARMS, digest, encode, freeze
 
 
 def _time(seconds: int) -> str:
-    return f'2026-01-02T00:00:{seconds:02d}Z'
+    return f"2026-01-02T00:00:{seconds:02d}Z"
 
 
 def _save(root: Path, name: str, data: object) -> dict:
     body = encode(data)
-    path = root/name
+    path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open('xb') as stream:
+    with path.open("xb") as stream:
         stream.write(body)
-    return dict(root='demo', path=name, sha256=hashlib.sha256(body).hexdigest())
+    return {"root": "demo", "path": name, "sha256": hashlib.sha256(body).hexdigest()}
 
 
 def _profile() -> dict:
-    baseline = dict(edition='omp', harness_version='demo-1', revision='a'*40, uses_model=True,
-                    plugins={'inspector':dict(version='1',sha256=digest('inspector'))},
-                    test_version='demo-1', grader_version='demo-1', instructions_sha256=digest('instructions'),
-                    config_sha256=digest('settings'), roles=[dict(role='reviewer', requested_model='demo-a',
-                    producer='example', operator='offline', billing_source='subscription', reasoning='high')])
-    quality = dict(work_unit='review', version='1', criterion_id='detect', start_event='started_at',
-                   end_event='visible_at', aggregation='ratio', p95_min_n=20, metrics={
-                       'success_rate':dict(direction='higher',unit='fraction',category='quality'),
-                       'cost':dict(direction='lower',unit='USD',basis='tariff',category='cost',aggregation='sum'),
-                       'wait_s':dict(direction='lower',unit='s',category='time',aggregation='distribution')})
-    return dict(kind='profile',schema_version=1,approved=True,profile_version='1',quality_baseline_id='demo-only',
-                baseline=baseline,metric_profiles={'review':quality})
+    baseline = {
+        "edition": "omp",
+        "harness_version": "demo-1",
+        "revision": "a" * 40,
+        "uses_model": True,
+        "plugins": {"inspector": {"version": "1", "sha256": digest("inspector")}},
+        "test_version": "demo-1",
+        "grader_version": "demo-1",
+        "instructions_sha256": digest("instructions"),
+        "config_sha256": digest("settings"),
+        "roles": [
+            {
+                "role": "reviewer",
+                "requested_model": "demo-a",
+                "producer": "example",
+                "operator": "offline",
+                "billing_source": "subscription",
+                "reasoning": "high",
+            }
+        ],
+    }
+    quality = {
+        "work_unit": "review",
+        "version": "1",
+        "criterion_id": "detect",
+        "start_event": "started_at",
+        "end_event": "visible_at",
+        "aggregation": "ratio",
+        "p95_min_n": 20,
+        "metrics": {
+            "success_rate": {
+                "direction": "higher",
+                "unit": "fraction",
+                "category": "quality",
+            },
+            "cost": {
+                "direction": "lower",
+                "unit": "USD",
+                "basis": "tariff",
+                "category": "cost",
+                "aggregation": "sum",
+            },
+            "wait_s": {
+                "direction": "lower",
+                "unit": "s",
+                "category": "time",
+                "aggregation": "distribution",
+            },
+        },
+    }
+    return {
+        "kind": "profile",
+        "schema_version": 1,
+        "approved": True,
+        "profile_version": "1",
+        "quality_baseline_id": "demo-only",
+        "baseline": baseline,
+        "metric_profiles": {"review": quality},
+    }
 
 
 def _plan(profile: dict, name: str, count: int) -> dict:
-    candidate = deepcopy(profile['baseline'])
-    candidate['roles'][0]['requested_model'] = 'demo-b'
-    source = dict(quality_baseline_id='demo-only', edition='omp', metric_profile_id='review')
-    return dict(kind='plan', schema_version=1, series_id=name, purpose='omp_quality', level='L0',
-                goal='Compare detection on synthetic evidence', variable=dict(kind='model',name='reviewer'),
-                quality_baseline_id='demo-only', git_base_sha='b'*40, candidate_id='demo-b',
-                candidate_sha=candidate['revision'], candidate=candidate, split='holdout', metric_profile_id='review',
-                cases=[dict(case_id='example', case_version='1', scope='required',
-                            repetition_ids=[str(i+1) for i in range(count)])],
-                rules=[dict(metric='success_rate', scope='required', direction='higher', unit='fraction',
-                            max_regression=0, source=source)],
-                stop=dict(max_attempts_per_repetition=2, time=None, cost=None))
+    candidate = deepcopy(profile["baseline"])
+    candidate["roles"][0]["requested_model"] = "demo-b"
+    source = {
+        "quality_baseline_id": "demo-only",
+        "edition": "omp",
+        "metric_profile_id": "review",
+    }
+    return {
+        "kind": "plan",
+        "schema_version": 1,
+        "series_id": name,
+        "purpose": "omp_quality",
+        "level": "L0",
+        "goal": "Compare detection on synthetic evidence",
+        "variable": {"kind": "model", "name": "reviewer"},
+        "quality_baseline_id": "demo-only",
+        "git_base_sha": "b" * 40,
+        "candidate_id": "demo-b",
+        "candidate_sha": candidate["revision"],
+        "candidate": candidate,
+        "split": "holdout",
+        "metric_profile_id": "review",
+        "cases": [
+            {
+                "case_id": "example",
+                "case_version": "1",
+                "scope": "required",
+                "repetition_ids": [str(i + 1) for i in range(count)],
+            }
+        ],
+        "rules": [
+            {
+                "metric": "success_rate",
+                "scope": "required",
+                "direction": "higher",
+                "unit": "fraction",
+                "max_regression": 0,
+                "source": source,
+            }
+        ],
+        "stop": {"max_attempts_per_repetition": 2, "time": None, "cost": None},
+    }
 
 
-def _trial(root: Path, plan: dict, material: dict, arm: str, rep: int, status: str, amount: int | None,
-           start: int, end: int, previous: str | None = None) -> dict:
-    name = plan['series_id']
-    aid = f'{name}/{arm}-{rep}' + ('-retry' if previous else '')
-    observed = deepcopy(plan['candidate'] if arm=='candidate' else plan['profile']['baseline'])
-    for key in ('initial_sha','tools','input_sha256','limits'):
-        observed[key] = plan['cases'][0][key]
-    role = observed['roles'][0]
-    role['actual_models'] = [dict(model=role['requested_model'],reasoning=role['reasoning'])]
-    run = dict(attempt_id=aid, started_at=_time(start), ended_at=_time(end), amount=amount)
-    execution = _save(root, aid+'.run.json', run)
-    if name == 'reused-evidence' and arm == 'candidate' and rep == 2:
-        original = f'{name}/candidate-1.run.json'
-        execution = dict(root='demo',path=original,sha256=hashlib.sha256((root/original).read_bytes()).hexdigest())
-    proof = dict(input=material, execution=execution)
-    completed = status in ('success','failure')
+def _trial(
+    root: Path,
+    plan: dict,
+    material: dict,
+    arm: str,
+    rep: int,
+    status: str,
+    amount: int | None,
+    start: int,
+    end: int,
+    previous: str | None = None,
+) -> dict:
+    name = plan["series_id"]
+    aid = f"{name}/{arm}-{rep}" + ("-retry" if previous else "")
+    observed = deepcopy(
+        plan["candidate"] if arm == "candidate" else plan["profile"]["baseline"]
+    )
+    for key in ("initial_sha", "tools", "input_sha256", "limits"):
+        observed[key] = plan["cases"][0][key]
+    role = observed["roles"][0]
+    role["actual_models"] = [
+        {"model": role["requested_model"], "reasoning": role["reasoning"]}
+    ]
+    run = {
+        "attempt_id": aid,
+        "started_at": _time(start),
+        "ended_at": _time(end),
+        "amount": amount,
+    }
+    execution = _save(root, aid + ".run.json", run)
+    if name == "reused-evidence" and arm == "candidate" and rep == 2:
+        original = f"{name}/candidate-1.run.json"
+        execution = {
+            "root": "demo",
+            "path": original,
+            "sha256": hashlib.sha256((root / original).read_bytes()).hexdigest(),
+        }
+    proof = {"input": material, "execution": execution}
+    completed = status in ("success", "failure")
     if completed:
-        proof['output'] = _save(root, aid+'.out.json', dict(detected=status=='success'))
-        proof['judgment'] = _save(root, aid+'.grade.json', dict(attempt_id=aid, output_sha256=proof['output']['sha256'],
-                                  criterion_id='detect', grader_version='demo-1', outcome=status, metrics={}))
+        proof["output"] = _save(
+            root, aid + ".out.json", {"detected": status == "success"}
+        )
+        proof["judgment"] = _save(
+            root,
+            aid + ".grade.json",
+            {
+                "attempt_id": aid,
+                "output_sha256": proof["output"]["sha256"],
+                "criterion_id": "detect",
+                "grader_version": "demo-1",
+                "outcome": status,
+                "metrics": {},
+            },
+        )
     charges = []
-    amounts = {'work':amount}
+    amounts = {"work": amount}
     if previous:
-        amounts.update(setup=1,calibration=2,judging=3)
+        amounts.update(setup=1, calibration=2, judging=3)
     for scope, value in amounts.items():
         if value is not None:
-            charges.append(dict(charge_id=aid+':'+scope, amount=value, unit='USD', billing_source='subscription',
-                                scope=scope, basis='tariff', tariff_version='example', evidence='execution'))
-    version = 2 if name=='incompatible-version' and arm=='candidate' and rep==2 else 1
-    attempt = dict(kind='attempt',schema_version=version,series_id=name,plan_sha256=plan['plan_sha256'],
-                   quality_baseline_id=plan['quality_baseline_id'],arm=arm,case_id='example',case_version='1',
-                   repetition_id=str(rep),attempt_id=aid,retry_of=previous,started_at=_time(start),ended_at=_time(end),
-                   visible_at=_time(end) if completed and name!='missing-time' else None,
-                   queue_s=1,human_wait_s=2,human_active_s=0,observed=observed,
-                   usage=dict(input=100,output=8,cache_read=50,cache_write=0),charges=charges,observations={},
-                   evidence=proof,execution_status='completed' if completed else status)
-    return dict(adapter='native', consent='public', **_save(root, aid+'.json', attempt))
+            charges.append(
+                {
+                    "charge_id": aid + ":" + scope,
+                    "amount": value,
+                    "unit": "USD",
+                    "billing_source": "subscription",
+                    "scope": scope,
+                    "basis": "tariff",
+                    "tariff_version": "example",
+                    "evidence": "execution",
+                }
+            )
+    version = (
+        2 if name == "incompatible-version" and arm == "candidate" and rep == 2 else 1
+    )
+    attempt = {
+        "kind": "attempt",
+        "schema_version": version,
+        "series_id": name,
+        "plan_sha256": plan["plan_sha256"],
+        "quality_baseline_id": plan["quality_baseline_id"],
+        "arm": arm,
+        "case_id": "example",
+        "case_version": "1",
+        "repetition_id": str(rep),
+        "attempt_id": aid,
+        "retry_of": previous,
+        "started_at": _time(start),
+        "ended_at": _time(end),
+        "visible_at": _time(end) if completed and name != "missing-time" else None,
+        "queue_s": 1,
+        "human_wait_s": 2,
+        "human_active_s": 0,
+        "observed": observed,
+        "usage": {"input": 100, "output": 8, "cache_read": 50, "cache_write": 0},
+        "charges": charges,
+        "observations": {},
+        "evidence": proof,
+        "execution_status": "completed" if completed else status,
+    }
+    return dict(
+        adapter="native", consent="public", **_save(root, aid + ".json", attempt)
+    )
 
 
-def _series(root: Path, name: str, catalog: dict, profile: dict, material: dict) -> dict:
-    count = {'percentiles':20, 'below-p95':19, 'single':1}.get(name,2)
+def _series(
+    root: Path, name: str, catalog: dict, profile: dict, material: dict
+) -> dict:
+    count = {"percentiles": 20, "below-p95": 19, "single": 1}.get(name, 2)
     plan = _plan(profile, name, count)
-    if name == 'improvement':
-        _save(root,'plan.json',plan)
-    lock = freeze(catalog,profile,plan,'2026-01-01T00:00:00Z')
+    if name == "improvement":
+        _save(root, "plan.json", plan)
+    lock = freeze(catalog, profile, plan, "2026-01-01T00:00:00Z")
     sources = []
-    series = dict(series_id=name, frozen_plan=_save(root,name+'/lock.json',lock), sources=sources,
-                  git_base_sha=plan['git_base_sha'],candidate_sha=plan['candidate_sha'],started_at=_time(0),
-                  ended_at=_time(max(10,count)))
-    if name == 'stale-sha':
-        series['candidate_sha'] = '0'*40
-    if name == 'interrupted':
-        series['stop_reason'] = 'interrupted'
+    series = {
+        "series_id": name,
+        "frozen_plan": _save(root, name + "/lock.json", lock),
+        "sources": sources,
+        "git_base_sha": plan["git_base_sha"],
+        "candidate_sha": plan["candidate_sha"],
+        "started_at": _time(0),
+        "ended_at": _time(max(10, count)),
+    }
+    if name == "stale-sha":
+        series["candidate_sha"] = "0" * 40
+    if name == "interrupted":
+        series["stop_reason"] = "interrupted"
     for arm in ARMS:
-        candidate = arm == 'candidate'
-        if name == 'missing-baseline' and not candidate:
+        candidate = arm == "candidate"
+        if name == "missing-baseline" and not candidate:
             continue
-        for index in range(count + int(name=='extra-repetition' and candidate)):
-            rep = index+1
-            start,end = (0,rep) if count > 2 else ((2,8) if index else (0,10))
+        for index in range(count + int(name == "extra-repetition" and candidate)):
+            rep = index + 1
+            start, end = (0, rep) if count > 2 else ((2, 8) if index else (0, 10))
             previous = None
-            status = 'success'
+            status = "success"
             price = 3
-            if name == 'improvement' and not candidate and index:
-                status = 'failure'
-            elif name == 'cheaper-regression':
+            if name == "improvement" and not candidate and index:
+                status = "failure"
+            elif name == "cheaper-regression":
                 price = 2 if candidate else 4
                 if candidate and index:
-                    status = 'failure'
-            elif name == 'interrupted' and candidate and index:
-                status = 'timeout'
-            elif name == 'retry' and candidate:
+                    status = "failure"
+            elif name == "interrupted" and candidate and index:
+                status = "timeout"
+            elif name == "retry" and candidate:
                 if rep == 1:
-                    sources.append(_trial(root,lock,material,arm,rep,'error',2,0,2))
-                    previous = 'retry/candidate-1'
+                    sources.append(
+                        _trial(root, lock, material, arm, rep, "error", 2, 0, 2)
+                    )
+                    previous = "retry/candidate-1"
                     start = 3
                 else:
-                    status,price = 'failure',1
-            elif name == 'no-successes' and candidate:
-                status = 'failure'
-            elif name == 'missing-tariff' or name == 'partial-cost' and index:
+                    status, price = "failure", 1
+            elif name == "no-successes" and candidate:
+                status = "failure"
+            elif name == "missing-tariff" or name == "partial-cost" and index:
                 price = None
-            elif name == 'zero-baseline':
+            elif name == "zero-baseline":
                 price = int(candidate)
-            sources.append(_trial(root,lock,material,arm,rep,status,price,start,end,previous))
-    if name == 'retry':
+            sources.append(
+                _trial(
+                    root, lock, material, arm, rep, status, price, start, end, previous
+                )
+            )
+    if name == "retry":
         sources.append(sources[-1])
     return series
 
 
 def generate(root: Path) -> None:
-    material = _save(root, 'input.json', {'fixture':'synthetic defect'})
-    catalog = dict(kind='catalog',schema_version=1,catalog_version='1',families=[dict(family_id='demo',split='holdout')],
-                   cases=[dict(case_id='example',case_version='1',family_id='demo',family_version='1',task_id='review',
-                               task_version='1',source_id='demo',consent='public',initial_sha='c'*40,
-                               input_sha256=material['sha256'],tools=['read'],limits={'seconds':30},
-                               expected='Detect the synthetic defect',does_not_prove='Real release quality')])
+    material = _save(root, "input.json", {"fixture": "synthetic defect"})
+    catalog = {
+        "kind": "catalog",
+        "schema_version": 1,
+        "catalog_version": "1",
+        "families": [{"family_id": "demo", "split": "holdout"}],
+        "cases": [
+            {
+                "case_id": "example",
+                "case_version": "1",
+                "family_id": "demo",
+                "family_version": "1",
+                "task_id": "review",
+                "task_version": "1",
+                "source_id": "demo",
+                "consent": "public",
+                "initial_sha": "c" * 40,
+                "input_sha256": material["sha256"],
+                "tools": ["read"],
+                "limits": {"seconds": 30},
+                "expected": "Detect the synthetic defect",
+                "does_not_prove": "Real release quality",
+            }
+        ],
+    }
     profile = _profile()
-    _save(root,'catalog.json',catalog)
-    _save(root,'profile.json',profile)
-    names = ('improvement cheaper-regression missing-baseline stale-sha interrupted incompatible-version '
-             'retry no-successes missing-tariff partial-cost missing-time zero-baseline reused-evidence '
-             'extra-repetition single percentiles below-p95').split()
-    bundle = dict(kind='bundle',schema_version=1,synthetic=True,
-                  series=[_series(root,name,catalog,profile,material) for name in names])
-    _save(root,'bundle.json',bundle)
-    report(root/'bundle.json',root/'profile.json',{'demo':root},root/'report')
+    _save(root, "catalog.json", catalog)
+    _save(root, "profile.json", profile)
+    names = [
+        "improvement",
+        "cheaper-regression",
+        "missing-baseline",
+        "stale-sha",
+        "interrupted",
+        "incompatible-version",
+        "retry",
+        "no-successes",
+        "missing-tariff",
+        "partial-cost",
+        "missing-time",
+        "zero-baseline",
+        "reused-evidence",
+        "extra-repetition",
+        "single",
+        "percentiles",
+        "below-p95",
+    ]
+    bundle = {
+        "kind": "bundle",
+        "schema_version": 1,
+        "synthetic": True,
+        "series": [_series(root, name, catalog, profile, material) for name in names],
+    }
+    _save(root, "bundle.json", bundle)
+    report(root / "bundle.json", root / "profile.json", {"demo": root}, root / "report")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--out',type=Path,required=True)
+    parser.add_argument("--out", type=Path, required=True)
     try:
         generate(parser.parse_args().out)
     except OSError as error:
