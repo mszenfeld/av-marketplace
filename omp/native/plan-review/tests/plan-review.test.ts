@@ -275,6 +275,14 @@ test("a record attributes reviewer turns to their own models across a fallback a
 	});
 });
 
+test("usage without a model identity is not attributed to the final reviewer", async () => {
+	userConfig(RECORDS_ON);
+	const first = { type: "message_end", message: { role: "assistant", usage: USAGE[0] } };
+	answers.push({ text: "", stdout: `${JSON.stringify(first)}\n${reviewerStdout(NIT_ONLY)}` });
+	await review();
+	expect(newRecord().usage).toEqual([{ ...USAGE[0], provider: null, model: null }, ...SAVED_USAGE]);
+});
+
 test("with records turned on, calls that end without a review still save one record each", async () => {
 	userConfig(RECORDS_ON);
 	const records: SavedRecord[] = [];
@@ -862,16 +870,21 @@ test("review progress updates immediately and every 15 seconds, then stops when 
 	expect(updates).toHaveLength(updateCount);
 });
 
-test("a review round that cannot run keeps propose blocked until a later round reviews the plan", async () => {
-	answers.push({ text: "", code: 1 });
+test("an unavailable round blocks every proposal route without passing raw diagnostics to the planner", async () => {
+	answers.push({ text: "", code: 1, stderr: REJECTED_DIAGNOSTIC });
 	const failed = await review();
 	expect(failed).toStartWith(`Plan review could not run (round 1 of ${MAX_ROUNDS}). Run \`plan_review feature\` again`);
-	expect(failed).toContain("exited with code 1: reviewer failed");
-	expect(notifications.at(-1)?.level).toBe("warning");
+	expect(failed).toContain("the reviewer exited with code 1.");
+	expect(failed).not.toContain(REJECTED_DIAGNOSTIC);
+	expect(notifications.at(-1)).toMatchObject({ level: "warning", message: expect.stringContaining(REJECTED_DIAGNOSTIC) });
 	expect(readFileSync(planPath, "utf8")).toBe("# Feature plan\n\nChange the code.\n");
-	const blocked = (await propose()) as Blocked;
-	expect(blocked.block).toBe(true);
-	expect(blocked.reason).toContain(`could not run (round 1 of ${MAX_ROUNDS})`);
+	for (const event of [
+		{ toolName: "propose", input: { title: "feature" } },
+		{ toolName: "bash", input: { command: "propose feature" } },
+		{ toolName: "write", input: { path: "xd://propose", content: "feature" } },
+	]) {
+		expect(await proposeCall(event)).toMatchObject({ block: true, reason: expect.stringContaining(`could not run (round 1 of ${MAX_ROUNDS})`) });
+	}
 
 	answers.push({ text: NIT_ONLY });
 	expect(await review()).toContain(`round 2 of ${MAX_ROUNDS}: approved.`);

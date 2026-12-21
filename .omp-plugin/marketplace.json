@@ -46,8 +46,8 @@
     {
       "name": "plan-review",
       "source": "./plan-review",
-      "description": "Reviews every plan-mode plan with the advisor-role model before it reaches the approval dialog: propose stays blocked until a review finds no blockers, 2 review rounds are used, or you skip a running review with Esc or another interrupt of the turn; after the last round only that round's text goes to approval, with later edits listed; open concerns go to approval in the plan file. Oh My Pi only.",
-      "version": "0.7.1",
+      "description": "Reviews plan-mode plans with the advisor-role model before approval. Blockers and unavailable reviews keep propose blocked for up to 2 rounds. After the last round only that round's text goes to approval, with open findings, warnings and later edits listed. Esc skips a running review. Oh My Pi only.",
+      "version": "0.7.3",
       "category": "development"
     },
     {

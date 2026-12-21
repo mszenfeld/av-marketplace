@@ -828,7 +828,7 @@ export default function planReviewExtension(pi: ExtensionAPI): void {
 						record.proposeSha256 = hash;
 						ctx.ui.notify(`Plan review could not run (round ${round} of ${MAX_ROUNDS}); the plan needs another review round.\n${diagnostic}`, "warning");
 						return textResult(
-							`Plan review could not run (round ${round} of ${MAX_ROUNDS}). Run \`plan_review ${slugWord}\` again: \`propose\` stays blocked until a review finds no blockers in the plan or all ${MAX_ROUNDS} rounds are used.\n${diagnostic}`,
+							`Plan review could not run (round ${round} of ${MAX_ROUNDS}). Run \`plan_review ${slugWord}\` again: \`propose\` stays blocked until a review finds no blockers in the plan or all ${MAX_ROUNDS} rounds are used.\n${reason}`,
 							{ url: plan.url, round, outcome: "unavailable" },
 						);
 					}
