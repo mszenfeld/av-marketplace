@@ -1,0 +1,36 @@
+<svg viewBox="0 0 760 236" width="100%" role="img" aria-label="Before and after: the new login check counts failed attempts.">
+  <defs>
+    <marker id="arrow-what" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrow-head" d="M0 0 L8 4 L0 8 Z"/></marker>
+    <marker id="arrow-what-hot" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrow-head hot" d="M0 0 L8 4 L0 8 Z"/></marker>
+  </defs>
+  <rect class="lane" x="8" y="8" width="744" height="100"/>
+  <text class="lane-label" x="20" y="30">BEFORE</text>
+  <rect class="box" x="20" y="42" width="218" height="50" rx="8"/>
+  <rect class="box" x="270" y="42" width="218" height="50" rx="8"/>
+  <rect class="box" x="520" y="42" width="218" height="50" rx="8"/>
+  <path class="edge" d="M238 67 H267" marker-end="url(#arrow-what)"/>
+  <path class="edge" d="M488 67 H517" marker-end="url(#arrow-what)"/>
+  <text class="t-title" x="129" y="63" text-anchor="middle">Login form</text>
+  <text class="t-sub" x="129" y="80" text-anchor="middle">Enter credentials</text>
+  <text class="t-title" x="379" y="63" text-anchor="middle">Check password</text>
+  <text class="t-sub" x="379" y="80" text-anchor="middle">No attempt limit</text>
+  <text class="t-title" x="629" y="63" text-anchor="middle">Signed in</text>
+  <text class="t-sub" x="629" y="80" text-anchor="middle">Or try again</text>
+  <rect class="lane" x="8" y="124" width="744" height="100"/>
+  <text class="lane-label" x="20" y="146">AFTER</text>
+  <rect class="box" x="20" y="158" width="166" height="50" rx="8"/>
+  <rect class="box" x="204" y="158" width="166" height="50" rx="8"/>
+  <rect class="box new" x="388" y="158" width="166" height="50" rx="8"/>
+  <rect class="box" x="572" y="158" width="166" height="50" rx="8"/>
+  <path class="edge" d="M186 183 H201" marker-end="url(#arrow-what)"/>
+  <path class="edge hot" d="M370 183 H385" marker-end="url(#arrow-what-hot)"/>
+  <path class="edge hot" d="M554 183 H569" marker-end="url(#arrow-what-hot)"/>
+  <text class="t-title" x="103" y="179" text-anchor="middle">Login form</text>
+  <text class="t-sub" x="103" y="196" text-anchor="middle">Enter credentials</text>
+  <text class="t-title" x="287" y="179" text-anchor="middle">Check password</text>
+  <text class="t-sub" x="287" y="196" text-anchor="middle">Try again below 5</text>
+  <text class="t-title" x="471" y="179" text-anchor="middle">Count failures</text>
+  <text class="t-sub" x="471" y="196" text-anchor="middle">New: lock at 5</text>
+  <text class="t-title" x="655" y="179" text-anchor="middle">Signed in</text>
+  <text class="t-sub" x="655" y="196" text-anchor="middle">Or locked for 15 min</text>
+</svg>
