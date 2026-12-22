@@ -18,6 +18,7 @@ from eval_contract import (
     require,
     strings,
     text,
+    timestamp,
 )
 from eval_evidence import load_evidence, native, proof_key, read_local
 
@@ -165,6 +166,109 @@ def _qa(source: dict, roots: dict) -> list[dict]:
         _cost(row, raw.get("cost_usd"), "setup" if n == 0 else "work")
         rows.append(row)
     return rows
+
+
+def _judge_entry(line: bytes) -> dict:
+    try:
+        entry = loads(line, "judge_session")
+    except Invalid as error:
+        code = error.issue["code"]
+    else:
+        require(isinstance(entry, dict), "judge_session")
+        return entry
+    # A chained decoder error can retain the original transcript line.
+    raise Invalid(code, "judge_session")
+
+
+def _judge_session(source: dict, roots: dict) -> list[dict]:
+    data, ref = _read(source, roots, Path(source["path"]))
+    session_id = started_at = ended_at = stop = None
+    seen = set()
+    responded = missing_cost = False
+    usage: dict[str, dict[str, Decimal]] = {}
+    counts = ("input", "output", "cacheRead", "cacheWrite")
+    total = Decimal(0)
+    for line in io.BytesIO(data):
+        if not line.strip():
+            continue
+        entry = _judge_entry(line)
+        kind = entry.get("type")
+        if kind == "session":
+            strings(entry, "judge_session.session", "id timestamp")
+            require(
+                session_id is None or session_id == entry["id"],
+                "judge_session.session.id",
+                "source_mismatch",
+            )
+            if session_id is None:
+                session_id, started_at = entry["id"], entry["timestamp"]
+                timestamp(started_at, "judge_session.session.timestamp")
+            continue
+        if kind == "message":
+            record = entry.get("message")
+            if not isinstance(record, dict) or record.get("role") != "assistant":
+                continue
+        elif kind == "model_usage":
+            record = entry
+        else:
+            continue
+
+        strings(entry, "judge_session.event", "id timestamp")
+        key = entry["id"], entry["timestamp"]
+        if key in seen:
+            continue
+        seen.add(key)
+        if kind == "message":
+            responded = True
+            stop = record.get("stopReason")
+
+        details = record.get("usage")
+        if details is None:
+            missing_cost = True
+            continue
+        require(isinstance(details, dict), "judge_session.usage")
+        strings(record, "judge_session.usage", "provider model")
+        model = f"{record['provider']}/{record['model']}"
+        if model not in usage:
+            usage[model] = dict.fromkeys(counts, Decimal(0))
+        for name in counts:
+            if name in details:
+                usage[model][name] += number(
+                    details[name], f"judge_session.usage.{name}"
+                )
+        ended_at = entry["timestamp"]
+        timestamp(ended_at, "judge_session.event.timestamp")
+
+        cost = details.get("cost")
+        require(cost is None or isinstance(cost, dict), "judge_session.usage.cost")
+        amount = cost.get("total") if cost is not None else None
+        if amount is None:
+            missing_cost = True
+        else:
+            total += number(amount, "judge_session.usage.cost.total")
+
+    require(responded, "judge_session.usage", "missing_field")
+    require(session_id is not None, "judge_session.session.id", "missing_field")
+    row = _row(source, "unassigned", "judge", "judging", session_id, ref)
+    row.update(
+        repetition_id=None,
+        observed={"edition": "omp"},
+        usage=usage,
+        started_at=started_at,
+        ended_at=ended_at,
+        execution_status=(
+            "completed"
+            if stop == "stop"
+            else "error"
+            if stop in ("error", "aborted")
+            else "interrupted"
+        ),
+    )
+    if missing_cost:
+        _missing(row, "usage.cost.total")
+    else:
+        _cost(row, total, scope="judging")
+    return [row]
 
 
 def _csv_value(value: str) -> object:
@@ -704,6 +808,7 @@ def _link(rows: list[dict], ref: dict, roots: dict) -> None:
 
 READERS = {
     "qa": _qa,
+    "judge_session": _judge_session,
     "plan_bench": _bench,
     "slow_bench": _bench,
     "cards": _cards,

@@ -1,10 +1,16 @@
-"""Offline pricing and coverage for a frozen evaluation plan."""
+"""Offline evaluation pricing, coverage and waiting-time forecasts."""
 
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from copy import deepcopy
+from datetime import datetime
 from decimal import Decimal
+from heapq import heappop, heappush
+from itertools import product
+from pathlib import Path
+from statistics import median
 
+from eval_adapters import read_source
 from eval_contract import (
     ARMS,
     Invalid,
@@ -19,22 +25,20 @@ from eval_contract import (
     strings,
     text,
     timestamp,
+    validate_bundle,
     validate_frozen,
 )
+from eval_evidence import reconcile
+from eval_metrics import cost_totals, duration
+from eval_result import distinct_rows
 
 DIMENSIONS = ("api_usd", "plan_usd", "tokens", "turns", "calls", "attempts", "seconds")
 _STAGES = ("baseline", "candidate", "calibration", "judging")
 _SCOPES = ("series", "case")
 _ROUTE_FIELDS = ("model", "operator", "billing_source")
 _RATES = ("input", "output", "cache_read", "cache_write")
-_RUN_COUNTS = (
-    "max_parallel_calls",
-    "context_tokens",
-    "output_tokens",
-    "tokens",
-    "turns",
-    "calls",
-)
+_REQUEST_COUNTS = ("max_parallel_calls", "context_tokens", "output_tokens")
+_RUN_COUNTS = (*_REQUEST_COUNTS, "tokens", "turns", "calls")
 _RUN_NUMBERS = ("cap_usd", "timeout_s", "grace_s")
 _RUN_FIELDS = (*_RUN_COUNTS, *_RUN_NUMBERS, "fallbacks", "auto_top_up")
 
@@ -88,7 +92,7 @@ def _validate_run(run: dict, path: str, *, uses_model: bool) -> None:
     for name in _RUN_COUNTS:
         value = run[name]
         if value is not None:
-            minimum = 1 if uses_model and name == "max_parallel_calls" else 0
+            minimum = 1 if uses_model and name in _REQUEST_COUNTS else 0
             require(type(value) is int and value >= minimum, f"{path}.{name}")
     for name in _RUN_NUMBERS:
         if run[name] is not None:
@@ -604,3 +608,290 @@ def coverage(quote: dict, runs: list[dict]) -> dict:
         missing=missing,
         complete=all(state in ("completed", "reused") for state in states.values()),
     )
+
+
+def read_history(bundle: dict, roots: dict[str, Path]) -> list[dict]:
+    """Read comparable attempts without attributing disputed rows or charges."""
+    validate_bundle(bundle)
+    history = []
+    for series in bundle["series"]:
+        sid = series["series_id"]
+        issues, imports = [], []
+        for index, source in enumerate(series["sources"]):
+            try:
+                imports.extend(read_source(source, roots))
+            except Invalid as error:
+                issues.append(dict(error.issue, source=index))
+
+        rows, source_issues = distinct_rows(imports)
+        issues.extend(source_issues)
+        accepted = []
+        for row in rows:
+            aid = row["attempt_id"]
+            issues.extend(dict(issue, attempt_id=aid) for issue in row["issues"])
+            if "adapter" in row:
+                row["series_id"] = sid
+            elif row["series_id"] != sid:
+                issues.append(
+                    {
+                        "code": "source_mismatch",
+                        "field": "attempt.series_id",
+                        "attempt_id": aid,
+                    }
+                )
+                continue
+
+            if any(
+                issue["code"] == "source_mismatch" and issue.get("proof") != "judgment"
+                for issue in row["issues"]
+            ):
+                continue
+
+            # Keep the recorded execution, but withhold charges that rely on a failed proof.
+            invalid_proofs = {
+                issue["proof"] for issue in row["issues"] if "proof" in issue
+            }
+            if invalid_proofs and any(
+                charge["evidence"] in invalid_proofs for charge in row["charges"]
+            ):
+                row["charges"] = [
+                    charge
+                    for charge in row["charges"]
+                    if charge["evidence"] not in invalid_proofs
+                ]
+            accepted.append(row)
+
+        rows, conflicts = reconcile(accepted, None)
+        issues.extend(conflicts)
+        history.append({"series_id": sid, "rows": rows, "issues": issues})
+    return history
+
+
+def price_history(entry: dict) -> dict:
+    """Price the observed case/arm/repetition grid, not a quality verdict."""
+    rows, issues = entry["rows"], entry["issues"]
+    cases, arms, reps, completed = set(), set(), set(), set()
+    uncosted = judged = False
+    transcripts = 0
+    for row in rows:
+        charges = row["charges"]
+        if any(c["scope"] == "judging" for c in charges):
+            judged = True
+            transcripts += row.get("adapter") == "judge_session"
+        rep = row["repetition_id"]
+        if rep is None or row.get("preflight"):
+            uncosted |= not charges
+            continue
+        uncosted = uncosted or not any(c["scope"] != "judging" for c in charges)
+        source_id = row.get("source_id", row.get("archive", {}).get("source_id", ""))
+        case = (source_id, row["case_id"], row["case_version"])
+        arm = row["arm"]
+        cases.add(case)
+        arms.add(arm)
+        reps.add(rep)
+        if row["execution_status"] == "completed":
+            completed.add((case, arm, rep))
+
+    grid = product(
+        sorted(cases, key=lambda case: (*case[:2], case[2] or "")),
+        sorted(arms),
+        sorted(reps),
+    )
+    missing = [cell for cell in grid if cell not in completed]
+    judging = (
+        {"state": "measured", "transcripts": transcripts}
+        if judged
+        else {"state": "not_recorded"}
+    )
+    return {
+        "series_id": entry["series_id"],
+        "basis": "observed_grid",
+        "cases": len(cases),
+        "arms": len(arms),
+        "repetitions": len(reps),
+        "expected": len(cases) * len(arms) * len(reps),
+        "completed": len(completed),
+        "missing": missing,
+        "costs": cost_totals(rows),
+        "judging": judging,
+        "issues": issues,
+        "state": "incomplete" if not cases or missing or issues or uncosted else "complete",
+    }
+
+
+_SampleGroup = tuple[str, frozenset[str], str | None]
+
+
+def _sample_duration(row: dict) -> Decimal | None:
+    try:
+        elapsed = duration(row.get("started_at"), row.get("ended_at"))
+        if elapsed is not None:
+            return elapsed
+        for name in ("wall_s", "elapsed_s"):
+            if row.get(name) is not None:
+                return number(row[name], name)
+    except Invalid:
+        return None
+    return None
+
+
+def _samples(
+    history: list[dict],
+) -> tuple[list[tuple[Decimal, dict]], dict[_SampleGroup, list[int]]]:
+    samples: list[tuple[Decimal, dict]] = []
+    groups: dict[_SampleGroup, list[int]] = defaultdict(list)
+    for entry in history:
+        for row in entry["rows"]:
+            if (
+                row["execution_status"] != "completed"
+                or row.get("model_status") == "substituted"
+                or row.get("preflight")
+                or ("adapter" in row and not row["usage"])
+            ):
+                continue
+            judge = row.get("adapter") == "judge_session"
+            if not judge and row["observed"].get("edition") != "omp":
+                continue
+            seconds = _sample_duration(row)
+            if seconds is None:
+                continue
+            models = (
+                frozenset(row["usage"])
+                if "adapter" in row
+                else frozenset(r["requested_model"] for r in row["observed"]["roles"])
+            )
+            index = len(samples)
+            samples.append((seconds, row))
+            if judge:
+                groups["judging", models, None].append(index)
+            else:
+                groups["same_case", models, row["case_id"]].append(index)
+                groups["other_cases", models, None].append(index)
+    return samples, groups
+
+
+def _finish_time(trials: list[dict], spans: list[Decimal], parallel: int) -> Decimal:
+    """Schedule in quote order among all trials ready at each completion time."""
+    positions = {trial["trial_id"]: i for i, trial in enumerate(trials)}
+    waiting = [0] * len(trials)
+    followers: dict[int, list[int]] = defaultdict(list)
+    ready = []
+    for index, trial in enumerate(trials):
+        for dep in trial["depends_on"]:
+            if dep in positions:  # Completed dependencies are not in trials.
+                waiting[index] += 1
+                followers[positions[dep]].append(index)
+        if not waiting[index]:
+            ready.append(index)  # Already in heap order.
+
+    clock = Decimal(0)
+    running: list[tuple[Decimal, int]] = []
+    while ready or running:
+        while ready and len(running) < parallel:
+            index = heappop(ready)
+            heappush(running, (clock + spans[index], index))
+        clock = running[0][0]
+        while running and running[0][0] == clock:
+            _, index = heappop(running)
+            for follower in followers.get(index, ()):
+                waiting[follower] -= 1
+                if not waiting[follower]:
+                    heappush(ready, follower)
+    return clock
+
+
+def _sample_date(value: str | None) -> tuple[datetime, str] | None:
+    if value is not None:
+        try:
+            return timestamp(value, "sample.timestamp"), value
+        except Invalid:
+            pass
+    return None
+
+
+def _sample_provenance(samples: list[tuple[Decimal, dict]], used: set[int]) -> dict:
+    sources = set()
+    first = last = None
+    for index in used:
+        _, row = samples[index]
+        origin = row.get("archive", row)
+        sources.add(
+            (
+                row["series_id"],
+                origin.get("adapter", "native"),
+                origin.get("source_id", ""),
+            )
+        )
+        start = _sample_date(row.get("started_at"))
+        end = _sample_date(row.get("ended_at"))
+        lower, upper = start or end, end or start
+        if lower is not None and (first is None or lower < first):
+            first = lower
+        if upper is not None and (last is None or upper > last):
+            last = upper
+    return {
+        "sources": [
+            {"series_id": sid, "adapter": adapter, "source_id": source_id}
+            for sid, adapter, source_id in sorted(sources)
+        ],
+        "observed_from": first[1] if first is not None else None,
+        "observed_to": last[1] if last is not None else None,
+    }
+
+
+def forecast(quote: dict, done: set[str], history: list[dict]) -> dict:
+    """Estimate three schedules from elapsed times of comparable completed runs."""
+    trials = [trial for trial in quote["trials"] if trial["trial_id"] not in done]
+    if trials and not history:
+        return {
+            "state": "no_estimate",
+            "reason": "no_history",
+            "uncovered": [trial["trial_id"] for trial in trials],
+        }
+
+    samples, groups = _samples(history) if trials else ([], {})
+    used: set[int] = set()
+    basis = dict.fromkeys(("same_case", "other_cases", "judging"), 0)
+    statistics: dict[_SampleGroup, tuple[Decimal, Decimal, Decimal]] = {}
+    estimates, uncovered = [], []
+    for trial in trials:
+        models = frozenset(route["model"] for route in trial["routes"])
+        if trial["stage"] == "judging":
+            key = ("judging", models, None)
+        else:
+            key = ("same_case", models, trial["case_id"])
+            if key not in groups:
+                key = ("other_cases", models, None)
+        if key not in groups:
+            uncovered.append(trial["trial_id"])
+            continue
+        if key not in statistics:
+            indices = groups[key]
+            used.update(indices)
+            spans = [samples[index][0] for index in indices]
+            statistics[key] = (min(spans), median(spans), max(spans))
+        estimates.append(statistics[key])
+        basis[key[0]] += 1
+
+    if uncovered:
+        return {
+            "state": "no_estimate",
+            "reason": "no_comparable_runs",
+            "uncovered": uncovered,
+        }
+    parallel = quote["parallel"]
+    low, expected, high = (
+        _finish_time(trials, [estimate[i] for estimate in estimates], parallel)
+        for i in range(3)
+    )
+    return {
+        "state": "estimated",
+        "low_s": low,
+        "expected_s": expected,
+        "high_s": high,
+        "parallel": parallel,
+        "trials": len(trials),
+        "samples": len(used),
+        "basis": basis,
+        **_sample_provenance(samples, used),
+    }

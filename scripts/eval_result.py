@@ -169,6 +169,42 @@ def _limits(
     return problems
 
 
+def distinct_rows(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Remove bare copies superseded by linked attempts and report conflicting origins."""
+    # A shared CSV/JSONL can be listed once per attached v1 record. Remove only
+    # the corresponding bare imports; genuinely unplanned attempts must remain.
+    linked = {
+        (
+            r["archive"]["adapter"],
+            r["archive"]["source_id"],
+            proof_key(r["evidence"]["execution"]),
+        )
+        for r in rows
+        if "archive" in r
+    }
+    if not linked:
+        return rows, []
+
+    rows = [
+        r
+        for r in rows
+        if "adapter" not in r
+        or (r["adapter"], r["source_id"], proof_key(r["evidence"]["execution"]))
+        not in linked
+    ]
+    issues, origins = [], {}
+    for row in rows:
+        if "archive" in row:
+            source = row["archive"]
+            origin = (source["adapter"], source["source_id"], source["case_id"])
+            if (
+                origins.setdefault((row["case_id"], row["case_version"]), origin)
+                != origin
+            ):
+                issues.append({"code": "source_mismatch", "field": "archive.case_id"})
+    return rows, issues
+
+
 def _collect(series: dict, roots: dict, profile: dict | None) -> dict:
     sid = series["series_id"]
     issues, rows = [], []
@@ -214,37 +250,8 @@ def _collect(series: dict, roots: dict, profile: dict | None) -> dict:
             rows.extend(read_source(source, roots))
         except Invalid as error:
             issues.append(dict(error.issue, source=index))
-    # A shared CSV/JSONL can be listed once per attached v1 record. Remove only
-    # the corresponding bare imports; genuinely unplanned attempts must remain.
-    linked = {
-        (
-            r["archive"]["adapter"],
-            r["archive"]["source_id"],
-            proof_key(r["evidence"]["execution"]),
-        )
-        for r in rows
-        if "archive" in r
-    }
-    if linked:
-        rows = [
-            r
-            for r in rows
-            if "adapter" not in r
-            or (r["adapter"], r["source_id"], proof_key(r["evidence"]["execution"]))
-            not in linked
-        ]
-        origins = {}
-        for row in rows:
-            if "archive" in row:
-                source = row["archive"]
-                origin = (source["adapter"], source["source_id"], source["case_id"])
-                if (
-                    origins.setdefault((row["case_id"], row["case_version"]), origin)
-                    != origin
-                ):
-                    issues.append(
-                        {"code": "source_mismatch", "field": "archive.case_id"}
-                    )
+    rows, source_issues = distinct_rows(rows)
+    issues.extend(source_issues)
     matrix = _matrix(plan) if plan else {}
     for row in rows:
         if "adapter" in row:

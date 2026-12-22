@@ -1,10 +1,24 @@
+import tempfile
 import unittest
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
-from eval_budget import DIMENSIONS, add, build_quote, ceiling, coverage, zero
+from eval_budget import (
+    DIMENSIONS,
+    add,
+    build_quote,
+    ceiling,
+    coverage,
+    forecast,
+    price_history,
+    read_history,
+    zero,
+)
 from eval_contract import Invalid, digest, freeze
+from test_av_eval_adapters import judge_records, linked_qa_sources, save_jsonl
 from test_av_eval_contract import STAMP, inputs
+from test_av_eval_evidence import save, trial
 
 
 def tariff_entry(model: str, **changes: Any) -> dict:
@@ -352,16 +366,14 @@ class QuoteTests(unittest.TestCase):
             ("candidate", "arms.candidate"),
             ("judging", "judging.run"),
         ):
-            with self.subTest(run=name):
-                with self.assertRaises(Invalid) as error:
-                    offer(**{f"{name}_run": {"max_parallel_calls": 0}})
-                self.assertEqual(
-                    error.exception.issue,
-                    {
-                        "code": "invalid_field",
-                        "field": f"budget.{path}.max_parallel_calls",
-                    },
-                )
+            for field in ("max_parallel_calls", "context_tokens", "output_tokens"):
+                with self.subTest(run=name, field=field):
+                    with self.assertRaises(Invalid) as error:
+                        offer(**{f"{name}_run": {field: 0}})
+                    self.assertEqual(
+                        error.exception.issue,
+                        {"code": "invalid_field", "field": f"budget.{path}.{field}"},
+                    )
 
     def test_model_free_work_allows_zero_parallel_calls(self) -> None:
         catalog, profile, plan = inputs()
@@ -468,6 +480,13 @@ class QuoteTests(unittest.TestCase):
         self.assertEqual(model_free["api_usd"], 0)
         self.assertEqual(model_free["plan_usd"], 0)
         self.assertEqual(model_free["calls"], 4)
+
+    def test_ceiling_uses_uncached_input_when_it_has_the_highest_rate(self) -> None:
+        frozen, budget, _ = documents()
+        roles = frozen["profile"]["baseline"]["roles"]
+        entries = {("a", "o", "subscription"): tariff_entry("a", input=4)}
+        vector, _ = ceiling(roles, budget["arms"]["baseline"], entries)
+        self.assertEqual(vector["plan_usd"], 6)
 
     def test_quota_uses_the_most_expensive_conversion_for_a_shared_window(self) -> None:
         frozen, budget, tariff = documents()
@@ -594,3 +613,473 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(snapshot["states"][runs[0]["trial_id"]], "invalid")
         self.assertEqual(snapshot["costs"]["avoided"], zero())
         self.assertFalse(snapshot["complete"])
+
+
+def source(adapter: str, name: str, **extra: object) -> dict:
+    return {"adapter": adapter, "root": "r", "path": name, "consent": "public", **extra}
+
+
+def bundle(series_id: str, sources: list[dict]) -> dict:
+    return {
+        "kind": "bundle",
+        "schema_version": 1,
+        "series": [{"series_id": series_id, "sources": sources}],
+    }
+
+
+class HistoryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.frozen, _, _ = documents()
+
+    def history(self, sources: list[dict]) -> dict:
+        (entry,) = read_history(
+            bundle(self.frozen["series_id"], sources), {"r": self.root}
+        )
+        return entry
+
+    def native_source(self, record: dict) -> dict:
+        ref = save(self.root, record["attempt_id"] + ".json", record)
+        return source("native", ref["path"], sha256=ref["sha256"])
+
+    def review_source(self, run_id: str, rep: int = 1, **facts: object) -> dict:
+        folder = f"results/{run_id}"
+        (self.root / folder).mkdir(parents=True)
+        (self.root / "cases").mkdir(exist_ok=True)
+        save(self.root, "cases/test.json", {"id": "test"})
+        save(
+            self.root,
+            f"{folder}/meta.json",
+            {
+                "run_id": run_id,
+                "case": "test",
+                "rep": rep,
+                "arm": {"sha": "b" * 40, "plugin_version": "1"},
+                "cost_usd": 2,
+                "wall_s": 10 * rep,
+                "started": STAMP,
+                "series": self.frozen["series_id"],
+                "is_error": False,
+                "facts": {"harness": {"name": "omp", "version": "1"}, **facts},
+            },
+        )
+        save(
+            self.root,
+            f"{folder}/judged.json",
+            {
+                "run_id": run_id,
+                "important_found": [],
+                "important_total": 0,
+                "km_found": 0,
+                "km_total": 0,
+                "false_alarms": 0,
+                "harmful_fix": False,
+            },
+        )
+        return source("review", folder)
+
+    def test_prices_observed_grid_with_one_missing_cell(self) -> None:
+        sources = []
+        for case, rep in (("first", "1"), ("first", "2"), ("second", "1")):
+            record = trial(self.root, self.frozen, rep=rep, name=f"{case}-{rep}")
+            sources.append(self.native_source(dict(record, case_id=case)))
+        price = price_history(self.history(sources))
+        self.assertEqual(price["basis"], "observed_grid")
+        self.assertEqual(
+            [
+                price[k]
+                for k in ("cases", "arms", "repetitions", "completed", "expected")
+            ],
+            [2, 1, 2, 3, 4],
+        )
+        self.assertEqual(price["missing"], [(("", "second", "1"), "candidate", "2")])
+        self.assertEqual(price["state"], "incomplete")
+        self.assertEqual(price["judging"], {"state": "not_recorded"})
+
+    def test_missing_proofs_keep_grid_and_only_withhold_dependent_charges(self) -> None:
+        for proof, work_cost in (("input", 4), ("execution", 2)):
+            with self.subTest(proof=proof):
+                second_input = save(self.root, "second-input", {"file": 1})
+                sources = []
+                missing_files = set()
+                for case in ("first", "second"):
+                    for rep in ("1", "2"):
+                        record = trial(
+                            self.root, self.frozen, rep=rep, name=f"{case}-{rep}"
+                        )
+                        record["case_id"] = case
+                        if case == "second":
+                            record["evidence"]["input"] = second_input
+                            missing_files.add(
+                                self.root / record["evidence"][proof]["path"]
+                            )
+                        sources.append(self.native_source(record))
+                for path in missing_files:
+                    path.unlink()
+
+                price = price_history(self.history(sources))
+                self.assertEqual(
+                    (price["cases"], price["completed"], price["expected"]), (2, 4, 4)
+                )
+                self.assertEqual(price["missing"], [])
+                self.assertEqual(price["costs"][0]["scopes"], {"work": work_cost})
+                self.assertCountEqual(
+                    [(i["code"], i["proof"], i["attempt_id"]) for i in price["issues"]],
+                    [
+                        ("evidence_missing", proof, aid)
+                        for aid in ("second-1", "second-2")
+                    ],
+                )
+                self.assertEqual(price["state"], "incomplete")
+
+    def test_linked_sources_count_each_attempt_and_charge_once(self) -> None:
+        sources = linked_qa_sources(self.root, self.frozen)
+        price = price_history(self.history(sources))
+        self.assertEqual(price["expected"], 2)
+        self.assertEqual(price["completed"], 2)
+        self.assertEqual(price["costs"][0]["scopes"], {"work": 2})
+        self.assertEqual(price["state"], "complete")
+
+    def test_conflicting_charge_is_not_priced_but_other_sources_are_read(self) -> None:
+        first = trial(self.root, self.frozen, rep="1")
+        second = trial(self.root, self.frozen, rep="2")
+        second["charges"][0].update(
+            charge_id=first["charges"][0]["charge_id"], amount=2
+        )
+        price = price_history(
+            self.history(
+                [
+                    self.native_source(first),
+                    source("qa", "missing"),
+                    self.native_source(second),
+                ]
+            )
+        )
+        self.assertEqual(price["completed"], 2)
+        self.assertFalse(price["costs"])
+        self.assertCountEqual(
+            [(i["code"], i["field"]) for i in price["issues"]],
+            [("identity_conflict", "charge_id"), ("evidence_missing", "evidence.path")],
+        )
+        self.assertEqual(price["state"], "incomplete")
+
+    def test_disputed_ledger_amount_does_not_remove_completed_run_or_time(self) -> None:
+        review = self.review_source("one", model_usage={"a": {}})
+        self.review_source("two", rep=2, model_usage={"a": {}})
+        save_jsonl(
+            self.root,
+            "ledger",
+            [
+                {"run_id": "one", "event": "end", "cost_usd": 2},
+                {"run_id": "two", "event": "end", "cost_usd": 3},
+            ],
+        )
+        entry = self.history([dict(review, ledger="ledger")])
+        price = price_history(entry)
+        self.assertEqual((price["completed"], price["expected"]), (2, 2))
+        self.assertEqual(price["costs"][0]["scopes"], {"work": 2})
+        disputed = next(row for row in entry["rows"] if row["run_id"] == "two")
+        self.assertEqual(disputed["charges"], [])
+        self.assertIn(
+            {
+                "code": "identity_conflict",
+                "field": "ledger.cost_usd",
+                "attempt_id": disputed["attempt_id"],
+            },
+            price["issues"],
+        )
+        self.assertEqual(price["state"], "incomplete")
+
+        quote = offer(judging_per=None, repetitions=("1",))
+        done = {quote["trials"][1]["trial_id"]}
+        self.assertEqual(forecast(quote, done, [entry])["expected_s"], 15)
+
+    def test_foreign_archive_judgment_does_not_remove_work(self) -> None:
+        review = self.review_source("one", model_usage={"a": {}})
+        save(self.root, "results/one/judged.json", {"run_id": "foreign"})
+        price = price_history(self.history([review]))
+        self.assertEqual((price["completed"], price["expected"]), (1, 1))
+        self.assertEqual(price["costs"][0]["scopes"], {"work": 2})
+        self.assertEqual(price["state"], "incomplete")
+        self.assertEqual(
+            [
+                (issue["code"], issue["field"], issue["proof"])
+                for issue in price["issues"]
+            ],
+            [("source_mismatch", "judged.run_id", "judgment")],
+        )
+
+    def test_work_without_a_charge_is_incomplete_even_with_full_coverage(self) -> None:
+        work = trial(self.root, self.frozen)
+        work["charges"] = []
+        price = price_history(self.history([self.native_source(work)]))
+        self.assertEqual(price["completed"], price["expected"])
+        self.assertEqual(price["issues"], [])
+        self.assertEqual(price["state"], "incomplete")
+
+    def test_judging_charge_does_not_cover_work(self) -> None:
+        work = trial(self.root, self.frozen)
+        work["charges"][0].update(scope="judging", evidence="judgment")
+        price = price_history(self.history([self.native_source(work)]))
+        self.assertEqual((price["completed"], price["expected"]), (1, 1))
+        self.assertEqual(price["issues"], [])
+        self.assertEqual(price["costs"][0]["scopes"], {"judging": 1})
+        self.assertEqual(price["state"], "incomplete")
+
+    def test_judge_only_history_is_incomplete(self) -> None:
+        save_jsonl(self.root, "judge", judge_records())
+        price = price_history(self.history([source("judge_session", "judge")]))
+
+        self.assertEqual(price["expected"], 0)
+        self.assertEqual(price["costs"][0]["scopes"], {"judging": Decimal("0.40")})
+        self.assertEqual(price["state"], "incomplete")
+
+    def test_qa_preflight_is_priced_separately_and_outside_the_grid(self) -> None:
+        qa = {
+            "agent": "be",
+            "selector": "model",
+            "resolved_model": "model",
+            "wall_s": 1,
+            "elapsed_s": 1,
+            "tokens": 1,
+            "n": 1,
+            "k": 1,
+            "accepted": True,
+            "timeout": False,
+            "format_ok": True,
+            "disqualified": False,
+            "points": 1,
+            "model_ok": True,
+            "cost_usd": 2,
+        }
+        save_jsonl(self.root, "qa", [qa, dict(qa, n=0, agent="fe", cost_usd=1)])
+        save_jsonl(self.root, "judge", judge_records())
+        price = price_history(
+            self.history([source("qa", "qa"), source("judge_session", "judge")])
+        )
+        self.assertEqual(price["completed"], 1)
+        self.assertEqual(price["expected"], 1)
+        self.assertEqual(price["state"], "complete")
+        self.assertEqual(price["judging"], {"state": "measured", "transcripts": 1})
+        self.assertEqual(
+            price["costs"][0]["scopes"],
+            {"setup": 1, "work": 2, "judging": Decimal("0.40")},
+        )
+
+    def test_same_case_id_in_two_versions_and_two_sets_counts_separately(self) -> None:
+        sources = []
+        for version in ("1", "2"):
+            record = trial(self.root, self.frozen, name=f"version-{version}")
+            record["case_version"] = version
+            sources.append(self.native_source(record))
+        for name, cost in (("x", "0.07"), ("y", "0.08")):
+            (self.root / name).write_text(
+                "task,arm,rep,attempt,valid,cost_total_usd,wall_min,planted_found,accepted\n"
+                f"test,candidate,1,1,True,{cost},1.5,2,True\n"
+            )
+            sources.append(source("slow_bench", name, source_id=name))
+        price = price_history(self.history(sources))
+        self.assertEqual(price["completed"], 4)
+        self.assertEqual(price["cases"], 4)
+
+    def test_misfiled_native_and_linked_attempts_cannot_fill_history(self) -> None:
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                foreign = dict(self.frozen, series_id="another")
+                if linked:
+                    sources = linked_qa_sources(self.root, foreign)
+                else:
+                    sources = [self.native_source(trial(self.root, foreign))]
+                entry = self.history(sources)
+                self.assertFalse(entry["rows"])
+                self.assertTrue(entry["issues"])
+                self.assertEqual(
+                    {(i["code"], i["field"]) for i in entry["issues"]},
+                    {("source_mismatch", "attempt.series_id")},
+                )
+                self.assertEqual(price_history(entry)["state"], "incomplete")
+
+    def test_completed_archive_with_disputed_source_contributes_no_cost_or_time(
+        self,
+    ) -> None:
+        (self.root / "cases").mkdir()
+        (self.root / "results" / "bad").mkdir(parents=True)
+        save(self.root, "cases/test.json", {"id": "another"})
+        save(
+            self.root,
+            "results/bad/meta.json",
+            {
+                "run_id": "bad",
+                "case": "test",
+                "rep": 1,
+                "arm": {"sha": "b" * 40, "plugin_version": "1"},
+                "cost_usd": 2,
+                "wall_s": 7,
+                "started": STAMP,
+                "is_error": False,
+                "facts": {
+                    "harness": {"name": "omp", "version": "1"},
+                    "model_usage": {"a": {}},
+                },
+            },
+        )
+        entry = self.history([source("review", "results/bad")])
+        self.assertIn(
+            ("source_mismatch", "case.id"),
+            [(i["code"], i["field"]) for i in entry["issues"]],
+        )
+        self.assertFalse(price_history(entry)["costs"])
+        quote = offer(judging_per=None, repetitions=("1",))
+        done = {quote["trials"][1]["trial_id"]}
+        self.assertEqual(forecast(quote, done, [entry])["reason"], "no_comparable_runs")
+
+    def timed_history(
+        self,
+        seconds: tuple[int, ...] = (100, 200, 300),
+        *,
+        edition: str = "omp",
+        case_id: str = "test",
+    ) -> list[dict]:
+        sources = []
+        for arm in ("baseline", "candidate"):
+            for rep, span in enumerate(seconds, 1):
+                record = trial(self.root, self.frozen, arm, str(rep))
+                record.update(
+                    case_id=case_id,
+                    started_at=STAMP,
+                    ended_at=f"2026-01-01T00:{span // 60:02}:{span % 60:02}Z",
+                    visible_at=None,
+                )
+                record["observed"]["edition"] = edition
+                sources.append(self.native_source(record))
+        save_jsonl(self.root, "judge", judge_records())
+        sources.append(source("judge_session", "judge"))
+        return [self.history(sources)]
+
+    def test_forecast_schedules_measured_work_and_judging(self) -> None:
+        quote = offer()
+        history = self.timed_history()
+        prediction = forecast(quote, set(), history)
+        self.assertEqual(prediction["state"], "estimated")
+        self.assertEqual(
+            [prediction[k] for k in ("low_s", "expected_s", "high_s")],
+            [300, 500, 700],
+        )
+        self.assertEqual(
+            prediction["basis"], {"same_case": 4, "other_cases": 0, "judging": 4}
+        )
+        self.assertEqual(prediction["trials"], 8)
+        self.assertEqual(prediction["samples"], 7)
+        self.assertEqual(prediction["observed_from"], STAMP)
+        self.assertEqual(prediction["observed_to"], "2026-01-01T00:05:00Z")
+        self.assertEqual(
+            {s["adapter"] for s in prediction["sources"]}, {"native", "judge_session"}
+        )
+        done = {t["trial_id"] for t in quote["trials"][:2]}
+        self.assertEqual(forecast(quote, done, history)["expected_s"], 300)
+
+    def test_forecast_falls_back_to_other_cases_for_the_same_model(self) -> None:
+        prediction = forecast(offer(), set(), self.timed_history(case_id="other"))
+        self.assertEqual(prediction["expected_s"], 500)
+        self.assertEqual(
+            prediction["basis"], {"same_case": 0, "other_cases": 4, "judging": 4}
+        )
+
+    def test_forecast_separates_judges_and_claude_code_from_omp_work(self) -> None:
+        save_jsonl(self.root, "judge", judge_records(model="work"))
+        quote = offer(baseline_model="p/work", judging_per=None)
+        only_judge = [self.history([source("judge_session", "judge")])]
+        baseline = [t["trial_id"] for t in quote["trials"] if t["arm"] == "baseline"]
+        other = {t["trial_id"] for t in quote["trials"] if t["arm"] == "candidate"}
+        self.assertEqual(
+            forecast(quote, other, only_judge),
+            {
+                "state": "no_estimate",
+                "reason": "no_comparable_runs",
+                "uncovered": baseline,
+            },
+        )
+        quote = offer()
+        prediction = forecast(quote, set(), self.timed_history(edition="claude"))
+        self.assertEqual(prediction["reason"], "no_comparable_runs")
+        self.assertEqual(
+            prediction["uncovered"], [t["trial_id"] for t in quote["trials"][:4]]
+        )
+
+    def test_forecast_without_history_lists_every_pending_trial(self) -> None:
+        quote = offer()
+        first, *pending = quote["trials"]
+        self.assertEqual(
+            forecast(quote, {first["trial_id"]}, []),
+            {
+                "state": "no_estimate",
+                "reason": "no_history",
+                "uncovered": [t["trial_id"] for t in pending],
+            },
+        )
+
+    def test_forecast_distinguishes_unknown_usage_from_model_free_work(self) -> None:
+        catalog, profile, plan = inputs()
+        for arm in (profile["baseline"], plan["candidate"]):
+            arm.update(uses_model=False, roles=[])
+        plan["variable"] = {"kind": "plugin", "name": "review"}
+        plan["candidate"]["plugins"]["review"]["version"] = "2"
+        frozen = freeze(catalog, profile, plan, STAMP)
+        _, budget, tariff = documents(judging_per=None)
+        quote = build_quote(frozen, budget, tariff, STAMP)
+
+        review = self.review_source("one")
+        self.assertEqual(
+            forecast(quote, set(), [self.history([review])]),
+            {
+                "state": "no_estimate",
+                "reason": "no_comparable_runs",
+                "uncovered": [t["trial_id"] for t in quote["trials"]],
+            },
+        )
+
+        work = trial(self.root, frozen)
+        work["usage"] = None
+        work["observed"]["edition"] = "omp"
+        entry = self.history([review, self.native_source(work)])
+        prediction = forecast(quote, set(), [entry])
+        self.assertEqual(
+            (prediction["state"], prediction["expected_s"]), ("estimated", 2)
+        )
+
+    def test_forecast_uses_only_exact_routes_and_prefers_same_case_wall_time(
+        self,
+    ) -> None:
+        quote = offer(judging_per=None)
+        history = self.timed_history((100,))
+        entry = history[0]
+        baseline = next(row for row in entry["rows"] if row["arm"] == "baseline")
+        baseline.update(ended_at=None, wall_s=70, elapsed_s=80)
+        entry["rows"].extend(
+            [
+                dict(baseline, case_id="other", wall_s=900),
+                dict(baseline, model_status="substituted", wall_s=900),
+                dict(baseline, preflight=True, wall_s=900),
+                dict(
+                    baseline,
+                    adapter="review",
+                    usage={"a": {}, "helper": {}},
+                    wall_s=900,
+                ),
+            ]
+        )
+        done = {t["trial_id"] for t in quote["trials"] if t["arm"] == "candidate"}
+        self.assertEqual(forecast(quote, done, history)["expected_s"], 70)
+        del baseline["wall_s"]
+        self.assertEqual(forecast(quote, done, history)["expected_s"], 80)
+
+    def test_case_judging_waits_for_both_repetitions(self) -> None:
+        history = self.timed_history((100,))
+        for row in history[0]["rows"]:
+            if row["arm"] == "candidate":
+                row["ended_at"] = "2026-01-01T00:05:00Z"
+        quote = offer(judging_per="case")
+        prediction = forecast(quote, set(), history)
+        self.assertEqual(prediction["expected_s"], 550)

@@ -11,6 +11,106 @@ from test_av_eval_contract import STAMP, inputs
 from test_av_eval_evidence import save, trial
 
 
+def save_jsonl(root: Path, name: str, records: list[dict]) -> dict:
+    body = b"\n".join(map(encode, records))
+    (root / name).write_bytes(body)
+    return {"root": "r", "path": name, "sha256": hashlib.sha256(body).hexdigest()}
+
+
+def judge_records(*, provider: str = "p", model: str = "j") -> list[dict]:
+    first = {
+        "type": "message",
+        "id": "m",
+        "timestamp": "2026-01-01T00:00:25Z",
+        "message": {
+            "role": "assistant",
+            "provider": provider,
+            "model": model,
+            "content": [{"type": "text", "text": "PRIVATE"}],
+            "stopReason": "toolUse",
+            "usage": {
+                "input": 1,
+                "output": 2,
+                "cacheRead": 3,
+                "cacheWrite": 4,
+                "cost": {"total": Decimal("0.12")},
+            },
+        },
+    }
+    last = {
+        **first,
+        "id": "m2",
+        "timestamp": "2026-01-01T00:00:40Z",
+        "message": {
+            **first["message"],
+            "stopReason": "stop",
+            "usage": {
+                "input": 2,
+                "output": 1,
+                "cacheRead": 2,
+                "cacheWrite": 0,
+                "cost": {"total": Decimal("0.23")},
+            },
+        },
+    }
+    extra = {
+        "type": "model_usage",
+        "id": "m",
+        "timestamp": "2026-01-01T00:00:50Z",
+        "provider": provider,
+        "model": model,
+        "usage": {
+            "input": 4,
+            "output": 5,
+            "cacheRead": 6,
+            "cacheWrite": 7,
+            "cost": {"total": Decimal("0.05")},
+        },
+    }
+    return [
+        {"type": "title", "title": "PRIVATE"},
+        {"type": "session", "id": "judge-id", "timestamp": STAMP},
+        {"type": "message", "message": {"role": "user", "content": "PRIVATE"}},
+        first,
+        last,
+        extra,
+        first,
+        extra,
+    ]
+
+
+def linked_qa_sources(root: Path, frozen: dict, *, accepted: bool = True) -> list[dict]:
+    data = [
+        {
+            "agent": "be",
+            "selector": model,
+            "resolved_model": model,
+            "n": 1,
+            "k": 1,
+            "cost_usd": 1,
+            "accepted": selected,
+            "model_ok": True,
+            "timeout": False,
+        }
+        for model, selected in (("a", True), ("b", accepted))
+    ]
+    ref = save_jsonl(root, "both", data)
+    sources = []
+    for i, arm in enumerate(("baseline", "candidate"), 1):
+        record = trial(root, frozen, arm)
+        record["evidence"]["execution"] = dict(ref, selector=f"line:{i}")
+        sources.append(
+            {
+                "adapter": "qa",
+                "root": "r",
+                "path": "both",
+                "consent": "public",
+                "attempt_ref": save(root, arm, record),
+            }
+        )
+    return sources
+
+
 class ArchiveTests(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -300,21 +400,6 @@ class ArchiveTests(unittest.TestCase):
     def test_two_linked_rows_in_one_file_do_not_create_extra_attempts(self) -> None:
         catalog, profile, plan = inputs()
         frozen = freeze(catalog, profile, plan, STAMP)
-        data = [
-            {
-                "agent": "be",
-                "selector": model,
-                "resolved_model": model,
-                "n": 1,
-                "k": 1,
-                "cost_usd": 1,
-                "accepted": True,
-                "model_ok": True,
-                "timeout": False,
-            }
-            for model in ("a", "b")
-        ]
-        sources = []
         series = {
             "series_id": plan["series_id"],
             "frozen_plan": save(self.root, "lock", frozen),
@@ -322,35 +407,93 @@ class ArchiveTests(unittest.TestCase):
             "ended_at": "2026-01-01T00:00:10Z",
             "git_base_sha": plan["git_base_sha"],
             "candidate_sha": plan["candidate_sha"],
-            "sources": sources,
         }
         bundle = {"kind": "bundle", "schema_version": 1, "series": [series]}
         for accepted in (True, False):
-            sources.clear()
-            data[1]["accepted"] = accepted
-            body = b"\n".join(map(encode, data))
-            (self.root / "both").write_bytes(body)
-            for i, arm in enumerate(("baseline", "candidate"), 1):
-                record = trial(self.root, frozen, arm)
-                record["evidence"]["execution"] = {
-                    "root": "r",
-                    "path": "both",
-                    "selector": f"line:{i}",
-                    "sha256": hashlib.sha256(body).hexdigest(),
-                }
-                sources.append(
-                    {
-                        "adapter": "qa",
-                        "root": "r",
-                        "path": "both",
-                        "consent": "public",
-                        "attempt_ref": save(self.root, arm, record),
-                    }
-                )
+            series["sources"] = linked_qa_sources(self.root, frozen, accepted=accepted)
             (result,) = build_result(bundle, {"r": self.root}, profile)["series"]
             self.assertEqual(result["verdict"], "PASS" if accepted else "INCOMPLETE")
             self.assertEqual(result["totals"][0]["total"], 2)
             self.assertEqual(len(result["execution"]["attempts"]), 2)
+
+    def test_judge_session_prices_unique_usage_events_without_message_text(
+        self,
+    ) -> None:
+        save_jsonl(self.root, "judge", judge_records())
+        (row,) = self.read("judge_session", "judge")
+        self.assertIsNone(row["repetition_id"])
+        self.assertEqual(row["observed"], {"edition": "omp"})
+        self.assertEqual(row["started_at"], STAMP)
+        self.assertEqual(row["ended_at"], "2026-01-01T00:00:50Z")
+        self.assertEqual(row["execution_status"], "completed")
+        self.assertEqual(
+            row["usage"],
+            {"p/j": {"input": 7, "output": 8, "cacheRead": 11, "cacheWrite": 11}},
+        )
+        self.assertNotIn(b"PRIVATE", encode(row))
+
+        bundle = {
+            "kind": "bundle",
+            "schema_version": 1,
+            "series": [
+                {
+                    "series_id": "archive",
+                    "sources": [
+                        {
+                            "adapter": "judge_session",
+                            "path": "judge",
+                            "root": "r",
+                            "consent": "local_only",
+                        }
+                    ],
+                }
+            ],
+        }
+        (total,) = build_result(bundle, {"r": self.root}, None)["totals"]
+        self.assertEqual(total["scopes"], {"judging": Decimal("0.40")})
+
+    def test_judge_session_does_not_report_a_partial_cost(self) -> None:
+        records = judge_records()
+        del records[5]["usage"]["cost"]
+        save_jsonl(self.root, "judge", records)
+        (row,) = self.read("judge_session", "judge")
+        self.assertFalse(row["charges"])
+        self.assertIn(
+            {"code": "missing_field", "field": "judge_session.usage.cost.total"},
+            row["issues"],
+        )
+
+    def test_judge_session_uses_last_assistant_stop_reason(self) -> None:
+        for reason, status in (
+            ("error", "error"),
+            ("aborted", "error"),
+            ("length", "interrupted"),
+        ):
+            with self.subTest(reason=reason):
+                records = judge_records()
+                records[4]["message"]["stopReason"] = reason
+                save_jsonl(self.root, "judge", records)
+                (row,) = self.read("judge_session", "judge")
+                self.assertEqual(row["execution_status"], status)
+
+    def test_judge_session_requires_an_assistant_response(self) -> None:
+        records = judge_records()
+        save_jsonl(self.root, "judge", records[:3] + [records[5]])
+        with self.assertRaises(Invalid) as error:
+            self.read("judge_session", "judge")
+        self.assertEqual(
+            error.exception.issue,
+            {"code": "missing_field", "field": "judge_session.usage"},
+        )
+        self.assertNotIn("PRIVATE", str(error.exception))
+
+    def test_judge_session_error_does_not_retain_a_malformed_message(self) -> None:
+        (self.root / "judge").write_bytes(b'{"message":{"content":"PRIVATE"')
+        with self.assertRaises(Invalid) as error:
+            self.read("judge_session", "judge")
+        self.assertNotIn("PRIVATE", str(error.exception))
+        self.assertIsNone(error.exception.__cause__)
+        self.assertIsNone(error.exception.__context__)
 
     def test_bench_minutes_and_card_cost(self) -> None:
         (self.root / "csv").write_text(
