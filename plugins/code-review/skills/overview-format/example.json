@@ -1,0 +1,152 @@
+{
+  "schemaVersion": 1,
+  "language": "en",
+  "mode": "full",
+  "task": "SHOP-142",
+  "repository": "example/shop",
+  "revision": {
+    "base": "1111111111111111111111111111111111111111",
+    "head": "2222222222222222222222222222222222222222",
+    "state": "local",
+    "uncommitted": ["shop/login.py", "tests/test_login.py"],
+    "branch": "feature/login-lockout"
+  },
+  "date": "2026-12-04",
+  "title": "Lock an account after failed logins",
+  "summary": {
+    "role": "fix",
+    "roleNote": "Closes SHOP-142",
+    "lead": "Today anyone can guess a password without limit. After this change, 5 failed attempts trigger a lock for 15 minutes. An administrator can unlock the account sooner.",
+    "goal": "Someone who knows a customer's email can keep guessing their password until they get in. A short lock interrupts repeated guessing.",
+    "impact": "Customers get five tries before they have to wait. An administrator can let a customer back in sooner.",
+    "risk": "high"
+  },
+  "beforeAfter": [
+    {"situation": "5 wrong passwords in a row", "before": "Can keep guessing", "after": "Account locked for 15 min"},
+    {"situation": "Customer with a lock", "before": "—", "after": "Sees when the lock ends"},
+    {"situation": "Administrator", "before": "No tool", "after": "Unlocks the account in the admin panel"}
+  ],
+  "topics": [
+    {
+      "id": "login-form",
+      "title": "Login form and attempt limit",
+      "question": "When does the customer see a lock message?",
+      "ruleIds": ["R1", "R2"],
+      "locations": [
+        {"path": "shop/login.py", "side": "new", "start": 43, "end": 58, "role": "implementation", "label": "Attempt limit and failed-login message"},
+        {"path": "tests/test_login.py", "side": "new", "start": 20, "end": 27, "role": "test", "label": "Fifth failure locks the account"}
+      ]
+    },
+    {
+      "id": "admin-unlock",
+      "title": "Remove an account lock",
+      "ruleIds": ["R3"],
+      "locations": [
+        {"path": "shop/admin.py", "side": "new", "start": 19, "end": 34, "role": "implementation", "label": "Staff-only unlock handler"},
+        {"path": "tests/test_admin.py", "side": "new", "start": 15, "end": 23, "role": "test", "label": "An administrator can unlock an account"}
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "id": "R1", "status": "kept", "verdict": "violated", "origin": "change",
+      "text": "A password never reaches the logs.",
+      "evidence": "With debug logging, the failed-login message in shop/login.py:58 includes the typed password. The password test passed only at INFO.",
+      "guard": "redact_password() and test_password_never_logged (INFO only)",
+      "depends": "LOG_LEVEL",
+      "findingIds": ["SEC-001"],
+      "locations": [{"path": "shop/login.py", "side": "new", "start": 58, "end": 58, "role": "implementation", "label": "Failed-login message"}]
+    },
+    {
+      "id": "R2", "status": "changed", "verdict": "holds",
+      "text": "After 5 failed attempts the account locks for 15 minutes.",
+      "evidence": "test_locks_after_max_attempts passed, and the QA lock scenario passed.",
+      "before": "There was no limit.",
+      "guard": "LoginGuard.check() and test_locks_after_max_attempts",
+      "depends": "LOGIN_MAX_ATTEMPTS, LOCKOUT_MINUTES",
+      "locations": [{"path": "shop/login.py", "side": "new", "start": 43, "end": 51, "role": "implementation", "label": "Where the lock starts"}]
+    },
+    {
+      "id": "R3", "status": "new", "verdict": "holds",
+      "text": "An administrator can unlock any locked account.",
+      "evidence": "test_admin_unlocks passed, and the QA unlock scenario passed.",
+      "guard": "POST /admin/users/{id}/unlock and test_admin_unlocks",
+      "depends": "Role admin"
+    }
+  ],
+  "policies": [
+    {"key": "LOGIN_MAX_ATTEMPTS", "value": "5", "where": "Login settings", "isDefault": true, "effects": [{"ruleId": "R2", "effect": "holds"}]},
+    {"key": "LOGIN_MAX_ATTEMPTS", "value": "0", "where": "Login settings", "isDefault": false, "effects": [{"ruleId": "R2", "effect": "off", "note": "People can keep guessing without a pause."}]},
+    {"key": "LOCKOUT_MINUTES", "value": "1", "where": "Login settings (default is 15)", "isDefault": false, "effects": [{"ruleId": "R2", "effect": "weaker", "note": "People can start guessing again after a minute."}]},
+    {"key": "Role admin", "value": "granted", "where": "Admin panel (customers do not have this role)", "isDefault": false, "effects": [{"ruleId": "R3", "effect": "holds"}]},
+    {"key": "LOG_LEVEL", "value": "INFO", "where": "Logging settings", "isDefault": true, "effects": [{"ruleId": "R1", "effect": "holds"}]},
+    {"key": "LOG_LEVEL", "value": "DEBUG", "where": "Logging settings", "isDefault": false, "effects": [{"ruleId": "R1", "effect": "off", "note": "With debug logging, a failed login logs the typed password (SEC-001)."}]}
+  ],
+  "changes": [
+    {
+      "id": "C1", "title": "Login checks",
+      "description": "Customers used to see the same message for every wrong password. Now a locked customer sees when they can try again.",
+      "audience": "Customers see the change after five failed attempts.",
+      "topicIds": ["login-form"], "paths": ["shop/login.py", "tests/test_login.py"]
+    },
+    {
+      "id": "C2", "title": "Admin panel",
+      "description": "Administrators used to have no way to unlock an account. They can now remove the lock from the customer's account page.",
+      "audience": "Administrators can help a customer without waiting for the lock to expire.",
+      "topicIds": ["admin-unlock"], "paths": ["shop/admin.py", "tests/test_admin.py"]
+    }
+  ],
+  "tests": [
+    {"id": "T1", "name": "test_locks_after_max_attempts", "ruleIds": ["R2"], "locations": [{"path": "tests/test_login.py", "side": "new", "start": 20, "end": 27, "role": "test", "label": "Fifth failure locks the account"}]},
+    {"id": "T2", "name": "test_admin_unlocks", "ruleIds": ["R3"], "locations": [{"path": "tests/test_admin.py", "side": "new", "start": 15, "end": 23, "role": "test", "label": "Staff unlock"}]},
+    {"id": "T3", "name": "test_password_never_logged", "ruleIds": ["R1"], "locations": [{"path": "tests/test_login.py", "side": "new", "start": 30, "end": 37, "role": "test", "label": "No password at INFO"}]}
+  ],
+  "verification": {
+    "summary": "Tests and QA confirmed the lock and the administrator's unlock. The password test passed at INFO, but review found a leak at DEBUG.",
+    "qa": {"report": "docs/testing/reports/shop-142.md", "total": 4, "passed": 4, "failed": 0, "noResult": 0},
+    "checks": [
+      {"id": "E1", "check": "test_locks_after_max_attempts", "proves": "The fifth failure locks the account.", "ruleIds": ["R2"], "testIds": ["T1"], "result": "passed", "status": "pass"},
+      {"id": "E2", "check": "test_admin_unlocks", "proves": "An administrator can unlock an account.", "ruleIds": ["R3"], "testIds": ["T2"], "result": "passed", "status": "pass"},
+      {"id": "E3", "check": "test_password_never_logged", "proves": "The password does not reach the logs at the default INFO level.", "ruleIds": ["R1"], "testIds": ["T3"], "result": "passed at INFO", "status": "partial"},
+      {"id": "E4", "check": "Code review", "proves": "A failed login logs the password at DEBUG.", "ruleIds": ["R1"], "findingIds": ["SEC-001"], "result": "1 open finding; 2 fixes uncommitted", "status": "fail"}
+    ],
+    "notChecked": "Whether customer support gets more calls after the change."
+  },
+  "risks": [
+    {"id": "risk-1", "level": "high", "title": "Passwords in logs", "description": "With debug logging, a failed login logs the typed password (SEC-001).", "action": "Remove the password from the new log message and run test_password_never_logged at DEBUG too.", "ruleIds": ["R1"]},
+    {"id": "risk-2", "level": "medium", "title": "Lock switched off", "description": "LOGIN_MAX_ATTEMPTS = 0 silently switches the lock off.", "action": "Confirm the value is 5 before release.", "ruleIds": ["R2"]},
+    {"id": "risk-3", "level": "medium", "title": "Uncommitted review fixes", "description": "A merge now could leave out two review fixes.", "action": "Commit both fixes and rerun the login and admin tests.", "ruleIds": []},
+    {"id": "risk-4", "level": "low", "title": "Intentional account lock", "description": "Anyone who knows a customer's email can lock that account on purpose for 15 minutes.", "action": "Tell support how to verify the customer and unlock the account.", "ruleIds": ["R2"]}
+  ],
+  "beforeMerge": [
+    "Fix SEC-001 so a failed login never logs the password, also at DEBUG.",
+    "Commit the two review fixes.",
+    "Run the login and admin tests once more.",
+    "Confirm that LOGIN_MAX_ATTEMPTS is 5 and LOCKOUT_MINUTES is 15."
+  ],
+  "rollback": {
+    "summary": "Remove active locks before rolling back so customers do not have to wait to sign in again.",
+    "steps": [
+      "Temporarily set LOGIN_MAX_ATTEMPTS = 0 to stop new locks.",
+      "Clear active locks in the admin panel.",
+      "Revert the merge with git revert -m 1 <merge-sha> and redeploy."
+    ]
+  },
+  "sources": {
+    "plans": ["docs/plans/shop-142.md"],
+    "review": "docs/reviews/shop-142.md",
+    "qaReport": "docs/testing/reports/shop-142.md",
+    "commits": [{"sha": "2222222222222222222222222222222222222222", "subject": "Limit failed logins and add an administrator unlock"}]
+  },
+  "terms": [
+    {"term": "lock", "forms": ["locks"], "definition": "A temporary block on signing in."},
+    {"term": "debug logging", "forms": ["Debug logging"], "definition": "A log level that records extra detail for troubleshooting."},
+    {"term": "rule", "forms": ["Rules", "rules"], "definition": "Something the software must keep true."},
+    {"term": "setting", "forms": ["Setting", "settings"], "definition": "A value an operator can change without rewriting the software."},
+    {"term": "admin panel", "forms": ["Admin panel"], "definition": "The page staff use to manage customer accounts."}
+  ],
+  "figures": [
+    {"id": "F1", "kind": "diagram", "section": "what", "caption": "After five wrong passwords in a row, the account pauses new login attempts.", "alt": "Before and after: the new login check counts failed attempts.", "topicIds": ["login-form"]},
+    {"id": "F2", "kind": "mockup", "section": "changes", "caption": "Mockup of the login form after five wrong passwords in a row: the message now says when the customer can try again.", "alt": "The login form before and after, with the new lock message.", "topicIds": ["login-form"]}
+  ]
+}

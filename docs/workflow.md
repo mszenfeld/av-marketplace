@@ -167,7 +167,7 @@ reports), or fix everything except `needs-decision` issues with `/fix-all`.
 **Next stage consumes:** the working tree with every accepted fix applied —
 still uncommitted; `/commit` picks the changes up.
 
-`/code-review:overview` writes a [change overview](plugins/code-review.md#overview) for the reviewer (what changes, which rules must hold, and which settings affect them) and a section for the PR description in `docs/reviews/overviews/`. A standalone `/review` of branch changes runs it unless `overview_after_review` is `false`. [Delivery](plugins/delivery.md#change-overview) runs the overview once after the post-review action and includes the plan, verification results and QA outcome. The standalone setting does not affect Delivery.
+`/code-review:overview` writes a [change overview](plugins/code-review.md#overview) for the reviewer (what changes, which rules must hold, and which settings affect them) as one JSON document and renders it into an HTML overview and a section for the PR description in `docs/reviews/overviews/`. A standalone `/review` of branch changes runs it unless `overview_after_review` is `false`. [Delivery](plugins/delivery.md#change-overview) runs the overview once after the post-review action and includes the plan, verification results and QA outcome. The standalone setting does not affect Delivery.
 
 ### Stage 6 — Commit & PR *(commit)*
 

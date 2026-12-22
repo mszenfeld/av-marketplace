@@ -2,7 +2,7 @@
 
 Security, architecture, and code quality analysis for your codebase.
 
-**Version:** 2.10.0
+**Version:** 2.11.0
 
 ## Commands
 
@@ -227,7 +227,7 @@ Each rule has a status and a verdict. The status says what the change did to the
 
 Violations appear in a callout on the first screen and come first among the rule cards. Each violation gets a High risk, so the Risk tile also shows High. The PR bullets put violated rules first and include their evidence.
 
-**Output.** The command writes a self-contained HTML overview and a Markdown section to paste into the PR description. They go in `docs/reviews/overviews/` as `<YYYY-MM-DD>-<branch-slug>-overview.html` and `<YYYY-MM-DD>-<branch-slug>-pr.md`. If either name is taken, the same suffix (`-2`, `-3`, …) is added to the stem of both names. The helper creates a `.gitignore` with `*` if none exists, so it ignores itself as well as both artifacts. It leaves an existing `.gitignore` alone and writes neither artifact unless Git ignores both paths. Nothing is committed. `/fix-all`, `/fix-report`, `/fix` and `/analyze-feedback` still select code review reports directly from `docs/reviews/`. Besides running on its own, the command runs at the end of every `/review` of a branch (see [`/review`](#review)) and in Delivery's step 8.
+**Output.** The command writes `<stem>-overview.json` and renders `<stem>-overview.html` and `<stem>-pr.md` beside it in `docs/reviews/overviews/`. Illustrations use `<stem>-F<n>.<ext>`. The helper starts with `<YYYY-MM-DD>-<branch-slug>` and reserves it by creating the empty JSON file. If a member already exists, it uses the next free suffix (`-2`, `-3`, …) for the whole set. Everything stays out of Git: the helper creates the directory's catch-all `.gitignore` if missing and refuses to reserve a stem unless an existing `.gitignore` matches it exactly. `/fix-all`, `/fix-report`, `/fix` and `/analyze-feedback` still select code review reports directly from `docs/reviews/`. Besides running on its own, the command can run at the end of a branch review (see [`/review`](#review)) and in Delivery's step 8.
 
 **Scope.** Like `/review`'s change scope, an explicit `<rev>..HEAD` or `<rev>...HEAD` sets the base. Without a usable range, the command uses the merge base with the default branch. The overview includes commits since the base, uncommitted edits and untracked files, but leaves out artifacts under `docs/plans/`, `docs/reviews/`, `docs/testing/` and `docs/superpowers/`.
 
@@ -240,13 +240,13 @@ Violations appear in a callout on the first screen and come first among the rule
 | `short` | `summary`, `rules`, `policies`, `changes`, `evidence`, `risks`, `undo`, `sources` |
 | `full` | `summary`, `toc`, `why`, `what`, `rules`, `policies`, `changes`, `evidence`, `risks`, `undo`, `before-merge`, `sources` |
 
-**Appearance and language.** The HTML uses Tern design tokens for both light and dark themes. In `full`, the figure follows what changes for people. A change on a screen gets a mockup, or a screenshot when the evidence already has one. A change in the steps people or data go through gets a before-and-after flow, and a change nobody notices gets a map of the changed parts. A change that only alters values gets no figure, because the comparison table shows it. There is no glossary section. Each technical term is underlined where it first appears in a section, and hovering over it or focusing it with the keyboard shows a one-sentence definition. This works without JavaScript, and in print the definition follows the term in parentheses. The prose follows the language of the conversation, or the plan's language when the description has a `Plan:` line, as the description Delivery passes always does. The PR section is always in English and has exactly five level-two headings in this order: `Summary`, `What must stay true`, `Risk`, `Verification`, `How to revert`.
+**Appearance and language.** The HTML uses Tern design tokens for both light and dark themes. In `full`, the figure follows what changes for people. A change on a screen gets a mockup, or a screenshot when the evidence already has one. A change in the steps people or data go through gets a before-and-after flow, and a change nobody notices gets a map of the changed parts. A change that only alters values gets no figure, because the comparison table shows it. The renderer marks the first use of a defined term in each section's prose; hovering over it or focusing it with the keyboard shows the definition. This works without JavaScript, and in print the definition follows the term in parentheses. The prose follows the plan's language, then the conversation's language, then English. English and Polish have their own HTML labels; other languages use English labels. The PR section is always in English, with quoted check names and results left as recorded. It has exactly five level-two headings in order: `Summary`, `What must stay true`, `Risk`, `Verification`, `How to revert`.
 
-**Checks.** Before writing either file, the command masks every secret value to its first four characters followed by `…[REDACTED]`. The helper's `check` validates both formats, catches known secret values copied from the change, and warns about readability issues such as long sentences. Warnings alone do not reject the overview. The `overview-reader` agent sees only the title, feature description and extracted overview text. It retells the change and flags unclear passages; the command checks that retelling against its evidence and revises the text if needed.
+**Checks.** The command masks credential values before writing JSON and SVGs. The helper validates the JSON against its schema and scoped diff, then checks that the HTML and PR match a fresh render byte for byte. It screens HTML, PR Markdown and SVGs and masks renderer diagnostics using credential candidates from added lines of the cited revision and from nonignored untracked text files. This includes plans, review reports and QA reports, but excludes `docs/reviews/overviews/` as a source of candidates. Warnings alone do not block the overview. A final check (`--final`) that finds problems removes the whole set. If the scope cannot be represented in v1, the command stops before writing an overview and reports `Overview: not created (<reason>)`. The `overview-reader` agent sees only the title, feature description and extracted overview text. Its retelling and questions can prompt revisions to the JSON.
 
-**Rendering and cost.** One model session writes both files and normally dispatches one outside reader. The render check takes screenshots of the page in light and dark and of each figure. In Claude Code it uses a temporary local HTTP server because Playwright MCP blocks `file://` navigation by default. Playwright MCP saves those screenshots and its page snapshots in `.playwright-mcp/` in the repository; the command gives that directory its own `.gitignore`, as it does for `docs/reviews/overviews/`, unless git already ignores it or it has a `.gitignore` of its own. In OMP the browser opens the HTML file directly. If no browser is available, the command can still produce both files and reports `Render: not checked (<reason>)`.
+**Rendering and cost.** The model writes one document. The helper renders HTML and PR Markdown from it without another model call. The command normally dispatches one outside reader. The browser check takes screenshots of the page in light and dark and of each figure. In Claude Code it uses a temporary local HTTP server because Playwright MCP blocks `file://` navigation by default. The helper keeps Playwright MCP's screenshots and snapshots in `.playwright-mcp/` out of Git where possible. In OMP the browser opens the HTML file directly. Without a browser, the command can still produce a valid overview and reports `Render: not checked (<reason>)`.
 
-**Overview JSON.** The command does not write JSON yet. The [Overview JSON v1](code-review/overview-json.md) contract describes the format for tools that read a change overview.
+**Overview JSON.** The command writes [Overview JSON v1](code-review/overview-json.md), the source for both rendered files and the exchange format for other overview consumers.
 
 #### Lines for automation
 
@@ -261,6 +261,8 @@ Render: checked (light and dark) | partially checked (<reason>) | not checked (<
 ```
 
 If no rule is touched, the third line is `Rules: none touched`.
+
+Consumers find the JSON by replacing `-overview.html` with `-overview.json` in the path on the `Overview:` line. The HTML carries the JSON byte hash in its `overview-json-sha256` meta tag.
 
 If the command produces no artifacts, the only result line is `Overview: not created (<reason>)`. Delivery prints `Overview: skipped (<reason>)` when it skips the step.
 
@@ -479,11 +481,11 @@ After saving the report, the review runs the post-review action selected by `aft
 
 **Skill:** `overview-format`
 
-Guides `/overview` in writing for a reader who has no context beyond the task title and feature description. It explains how to identify rules and settings, use the HTML template and filled example, choose between a flow, a screen mockup, a screenshot and no figure, draw them in the Tern style, and structure the PR description section.
+Guides `/overview` in writing one document for a reader who has no context beyond the task title and feature description. `example.json` and its two SVGs show how to explain rules and settings, map the changed code, choose figures, and supply the prose the renderer uses.
 
-The skill ships `overview.py`: `scope` gathers changes and inputs, `paths` chooses git-ignored filenames, `check` validates both artifacts, `text` extracts the overview for the outside reader, and `serve` starts a temporary local HTTP server for the Claude Code render check and keeps Playwright MCP's `.playwright-mcp/` out of git.
+The skill ships `overview.py`: `scope` gathers the changes and evidence, `paths` reserves a git-ignored set, `text` extracts the overview for the outside reader, and `serve` starts a temporary local preview for the Claude Code browser check.
 
-The skill also ships `overview-v1.schema.json` and `overview_json.py`. Run `overview_json.py validate` to check a JSON document against the schema and the repository diff.
+`overview_render.py` provides `figure` to copy screenshots into the set, `render` to produce the HTML and PR section, and `check` to verify them. `overview_json.py validate` checks the JSON against `overview-v1.schema.json` and the repository diff.
 
 ### Developer Plugins Integration
 
@@ -658,6 +660,8 @@ Each auto-accepted finding is listed under **Auto-accepted** in the run summary,
 
 <a id="upgrade-notes"></a>
 ## Upgrade Notes
+
+**`code-review` 2.11.0 writes the change overview once as Overview JSON v1 and renders the HTML and the PR section from it.** `pullRequest` supplies English prose when the overview is in another language, and `terms` supplies inline definitions. Use `figure` to copy a screenshot into the set. The five report lines are unchanged. Two changes can stop an overview that 2.10.0 wrote, and each ends with `Overview: not created (<reason>)`. The helper now refuses a `docs/reviews/overviews/.gitignore` that differs from the generated catch-all, with the reason `docs/reviews/overviews/.gitignore must match the generated catch-all ignore file`, where 2.10.0 left an existing file alone; delete a custom one and the helper recreates it. A scope that Overview JSON v1 cannot represent, for example with the reason `only review artifacts changed` or `more than 1000 uncommitted paths`, now stops before anything is written, where 2.10.0 went on to write the overview. `overview_render.py check` replaces `overview.py check`. Its credential screen covers the HTML, the PR Markdown and the SVG figures, with candidates from added lines of the cited revision and from nonignored untracked text files, plans, review reports and QA reports included, and none from `docs/reviews/overviews/`.
 
 **`code-review` 2.10.0 adds the overview JSON v1 contract.** Tools that read change overviews get a schema, a reference validator and a conformance suite. `/overview` and the other commands work as before.
 

@@ -43,3 +43,6 @@ jobs:
 
       - name: Run the overview JSON contract tests
         run: python3 plugins/code-review/tests/test_overview_json.py
+
+      - name: Run the overview render tests
+        run: python3 plugins/code-review/tests/test_overview_render.py

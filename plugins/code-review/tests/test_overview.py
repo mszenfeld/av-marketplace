@@ -1,4 +1,4 @@
-"""Exercise the overview helper through its CLI in isolated Git repositories."""
+"""Exercise the overview helper and its CLI in isolated Git repositories."""
 from __future__ import annotations
 
 import json
@@ -18,6 +18,10 @@ from urllib.request import urlopen
 PLUGIN = Path(__file__).resolve().parents[1]
 SKILL = PLUGIN / "skills/overview-format"
 SCRIPT = SKILL / "scripts/overview.py"
+EXAMPLE = PLUGIN / "tests/fixtures/overview-example.html"
+sys.path.insert(0, str(SCRIPT.parent))
+import overview
+
 BASE_PR = """## Summary
 Lock an account after five failed attempts.
 
@@ -65,7 +69,6 @@ class OverviewTests(unittest.TestCase):
         self.base = self.commit("Base")
         self.git("checkout", "-qb", "feature/x")
         self.html = self.workspace / "overview.html"
-        self.pr = self.workspace / "pr.md"
 
     def git(self, *args: str) -> str:
         return self.run_command("git", *args, check=True).stdout.strip()
@@ -93,22 +96,20 @@ class OverviewTests(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def example(self) -> str:
-        return (SKILL / "example.html").read_text(encoding="utf-8")
+        return EXAMPLE.read_text(encoding="utf-8")
 
     def check(
         self, html: str | None = None, pr: str = BASE_PR, *,
-        mode: str = "full", code: int = 0, final: bool = False,
+        mode: str = "full", code: int = 0,
     ) -> str:
-        if final:
-            paths = json.loads(self.cli("paths", "--slug", "feature-x"))
-            self.html = self.repo / paths["html"]
-            self.pr = self.repo / paths["pr"]
-            check_args = ("--final", paths["html"], paths["pr"])
-        else:
-            check_args = (self.html, self.pr)
-        self.html.write_text(self.example() if html is None else html, encoding="utf-8")
-        self.pr.write_text(pr, encoding="utf-8")
-        return self.cli("check", "--base", self.base, "--mode", mode, *check_args, code=code)
+        problems, warnings, _ = overview.artifact_problems(self.example() if html is None else html, pr, mode)
+        lines = [*(f"problem: {problem}" for problem in problems), *(f"warning: {warning}" for warning in warnings)]
+        if not problems:
+            lines.append("check: ok")
+        output = "\n".join(lines) + "\n"
+        self.assertEqual(int(bool(problems)), code, output)
+
+        return output
 
     def test_explicit_range_and_small_change_is_short(self) -> None:
         self.put("seed.py", "# base\nx = 1\ny = 2\nz = 3\n")
@@ -117,6 +118,103 @@ class OverviewTests(unittest.TestCase):
         self.assertEqual((scope["base"], scope["base_source"], scope["mode"], scope["slug"]),
                          (self.base, "range", "short", "feature-x"))
         self.assertEqual(scope["totals"], {"files": 1, "added": 3, "deleted": 0})
+
+    def test_scope_names_the_repository_and_task(self) -> None:
+        self.put("feature.py", "x = 1\n")
+        head = self.commit("Feature")
+        scope = json.loads(self.cli("scope"))
+        self.assertEqual(scope["repository"], "local/repo")
+        self.assertIsNone(scope["task"])
+
+        self.git("checkout", "-qb", "feat/avh-104-x")
+        self.git("remote", "add", "origin", "https://example.invalid/acme/shop.git")
+        for remote, repository in (
+            ("https://example.invalid/acme/shop.git", "acme/shop"),
+            ("git@example.invalid:acme/shop.git", "acme/shop"),
+            ("https://dev.azure.com/org/proj/_git/My%20Repo", "proj/My-Repo"),
+        ):
+            with self.subTest(remote=remote):
+                self.git("remote", "set-url", "origin", remote)
+                scope = json.loads(self.cli("scope"))
+                self.assertEqual(scope["repository"], repository)
+                self.assertEqual(scope["task"], "AVH-104")
+                self.assertEqual([(commit["full_sha"], commit["sha"]) for commit in scope["commits"]],
+                                 [(head, head[:7])])
+                self.assertEqual(len(scope["commits"][0]["full_sha"]), 40)
+
+        plan = "docs/plans/p.md"
+        for branch, title, task in (
+            ("feat/shop-142-checksums", "Order-27 takes precedence over SHOP-142", "ORDER-27"),
+            ("feat/shop-142-checksums", "Order-27: Check delivery", "ORDER-27"),
+            ("feat/shop-142-checksums", "Order-27", "ORDER-27"),
+            ("feat/shop-142-checksums", "Add SHA-256 checksums", "SHOP-142"),
+            ("fix/shop-142", "Node-18.x compatibility", "SHOP-142"),
+            ("dependabot/pip/requests-2.31.0", "Upgrade dependencies", None),
+            ("renovate/node-18.x", "Upgrade dependencies", None),
+            ("feat/node-18.x", "Upgrade Node", None),
+        ):
+            with self.subTest(branch=branch, title=title):
+                self.git("checkout", "-qB", branch)
+                self.put(plan, f"# {title}\n")
+                scope = json.loads(self.cli("scope", "--plan", plan))
+                self.assertEqual(scope["task"], task)
+
+    def test_scope_reports_scopes_json_cannot_describe(self) -> None:
+        self.put("docs/plans/p.md", "# Plan\n")
+        self.assertEqual(json.loads(self.cli("scope"))["json_unavailable"], "only review artifacts changed")
+
+        invalid = self.put(r"a\b.py", "x = 1\n")
+        self.assertEqual(json.loads(self.cli("scope"))["json_unavailable"],
+                         "an uncommitted path breaks the Overview JSON v1 path rules")
+        invalid.unlink()
+
+        self.put("feature.py", "x = 1\n")
+        self.assertIsNone(json.loads(self.cli("scope"))["json_unavailable"])
+        for number in range(1000):
+            self.put(f"bulk/f{number}.txt", "")
+        self.assertEqual(json.loads(self.cli("scope"))["json_unavailable"], "more than 1000 uncommitted paths")
+
+    def test_scope_requires_a_representable_changed_path(self) -> None:
+        self.put(r"a\b.py", "x = 1\n")
+        self.commit("Add an unrepresentable path")
+        scope = json.loads(self.cli("scope"))
+        self.assertEqual(scope["uncommitted"], [])
+        self.assertEqual(scope["json_unavailable"], "no changed path satisfies the Overview JSON v1 path rules")
+
+        self.put("feature.py", "x = 1\n")
+        self.assertIsNone(json.loads(self.cli("scope"))["json_unavailable"])
+
+    def test_scope_reports_an_unrepresentable_repository_name(self) -> None:
+        self.git("remote", "add", "origin", f"https://example.invalid/{'a' * 100}/{'b' * 100}.git")
+        self.put("feature.py", "x = 1\n")
+        scope = json.loads(self.cli("scope"))
+        self.assertEqual(scope["json_unavailable"], "the repository identifier breaks the Overview JSON v1 rules")
+
+    def test_scope_lists_hunks(self) -> None:
+        lines = [f"value_{number} = {number}\n" for number in range(1, 11)]
+        self.put("ten.py", "".join(lines))
+        removed = self.put("four.py", "x\n" * 4)
+        base = self.commit("Track two files")
+
+        lines[1] = "value_2 = 20\n"
+        self.put("ten.py", "".join(lines))
+        removed.unlink()
+        self.put("three.txt", "a\nb\nc\n")
+        scope = json.loads(self.cli("scope", "--range", f"{base}..HEAD"))
+        self.assertEqual({entry["path"]: entry["hunks"] for entry in scope["files"]}, {
+            "ten.py": {"old": [[1, 5]], "new": [[1, 5]]},
+            "four.py": {"old": [[1, 4]], "new": []},
+            "three.txt": {"old": [], "new": [[1, 3]]},
+        })
+
+    def test_scope_keeps_both_hunks_when_a_removed_path_is_untracked(self) -> None:
+        self.git("rm", "--cached", "seed.py")
+
+        scope = json.loads(self.cli("scope"))
+        self.assertEqual({entry["status"]: entry["hunks"] for entry in scope["files"]}, {
+            "D": {"old": [[1, 1]], "new": []},
+            "A": {"old": [], "new": [[1, 1]]},
+        })
 
     def test_mode_boundaries(self) -> None:
         for name, count in (("a.py", 48), ("b.py", 1), ("c.py", 1)):
@@ -231,10 +329,38 @@ class OverviewTests(unittest.TestCase):
     def test_added_tests_are_named(self) -> None:
         self.put("tests/test_a.py", "def test_locks():\n    pass\n")
         self.put("web/a.test.ts", 'it("unlocks the account", () => {})\n')
+        self.put("docs/plans/lock.md", "Example:\n\n```python\ndef test_from_plan():\n    pass\n```\n")
         self.commit("Add Python and TypeScript tests")
         self.put("tests/UnlockTest.php", "<?php\npublic function testUnlock(): void {}\n")
         scope = json.loads(self.cli("scope"))
         self.assertEqual(scope["tests_added"], ["test_locks", "unlocks the account", "testUnlock"])
+
+    def test_scope_keeps_later_hunks_after_reaching_the_test_name_limit(self) -> None:
+        names = [f"test_case_{number}" for number in range(100)]
+        self.put("a.py", "".join(f"def {name}():\n    pass\n" for name in (*names, "test_overflow")))
+        self.put("z.py", "def test_late():\n    pass\n")
+        self.git("add", "a.py", "z.py")
+
+        scope = json.loads(self.cli("scope"))
+        self.assertEqual(scope["tests_added"], names)
+        self.assertEqual(next(entry["hunks"] for entry in scope["files"] if entry["path"] == "z.py"),
+                         {"old": [], "new": [[1, 2]]})
+
+    def test_scope_does_not_count_unchanged_tests_in_a_rename(self) -> None:
+        self.git("config", "diff.renames", "false")
+        self.put("tests/test_before.py", "def test_existing():\n    pass\n")
+        base = self.commit("Track an existing test")
+        self.git("mv", "tests/test_before.py", "tests/test_after.py")
+
+        args = ("scope", "--range", f"{base}..HEAD")
+        scope = json.loads(self.cli(*args))
+        self.assertEqual([(entry["status"], entry["hunks"]) for entry in scope["files"]],
+                         [("R100", {"old": [], "new": []})])
+        self.assertEqual(scope["tests_added"], [])
+
+        self.put("tests/test_new.py", "def test_new():\n    pass\n")
+        self.git("add", "tests/test_new.py")
+        self.assertEqual(json.loads(self.cli(*args))["tests_added"], ["test_new"])
 
     def test_paths_create_a_self_ignoring_directory_and_avoid_collisions(self) -> None:
         args = ("paths", "--slug", "feature-x", "--date", "2026-12-04")
@@ -242,17 +368,45 @@ class OverviewTests(unittest.TestCase):
         self.assertEqual(paths["dir"], "docs/reviews/overviews")
         self.assertEqual((self.repo / paths["dir"] / ".gitignore").read_text(encoding="utf-8"),
                          "# Created by /code-review:overview: change overviews stay local and are never committed.\n*\n")
-        for kind in ("html", "pr"):
+        for kind in ("json", "html", "pr"):
             self.git("check-ignore", "-q", "--", paths[kind])
             self.assertEqual(Path(paths[f"{kind}_abs"]), Path(os.path.realpath(self.repo / paths[kind])))
-            self.put(paths[kind], "Draft\n")
-        for kind in ("template", "example"):
-            self.assertTrue(Path(paths[kind]).is_file())
+        self.assertEqual((self.repo / paths["json"]).read_bytes(), b"")
+        self.assertTrue(paths["figures"].endswith("-"))
+        self.assertEqual(Path(paths["figures_abs"]), (self.repo / paths["figures"]).resolve())
+        self.assertTrue(Path(paths["schema"]).is_file())
+        self.assertEqual(Path(paths["example"]).name, "example.json")
+        self.assertNotIn("template", paths)
         self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all"), "")
         second = json.loads(self.cli(*args))
-        self.assertEqual(Path(second["html"]).name, "2026-12-04-feature-x-2-overview.html")
-        self.assertEqual(Path(second["pr"]).name, "2026-12-04-feature-x-2-pr.md")
+        self.assertEqual(Path(second["json"]).name, "2026-12-04-feature-x-2-overview.json")
         self.cli("paths", "--slug", "../x", code=2)
+
+    def test_paths_skip_stems_with_only_an_existing_figure_or_pr(self) -> None:
+        for slug, member in (("figure", "F1.svg"), ("section", "pr.md")):
+            with self.subTest(member=member):
+                self.put(f"docs/reviews/overviews/2026-12-04-{slug}-{member}", "Existing artifact\n")
+                paths = json.loads(self.cli("paths", "--slug", slug, "--date", "2026-12-04"))
+                self.assertEqual(Path(paths["json"]).name, f"2026-12-04-{slug}-2-overview.json")
+
+    def test_paths_reject_exceptions_for_future_figures_before_reserving_json(self) -> None:
+        for figure in ("F1.svg", "F2.svg", "F1.png"):
+            with self.subTest(figure=figure):
+                rules = f"*\n!*-{figure}\n"
+                ignore = self.put("docs/reviews/overviews/.gitignore", rules)
+                error = json.loads(self.cli("paths", "--slug", "feature-x", "--date", "2026-12-04", code=2))
+                self.assertIn(".gitignore", error["error"])
+                self.assertEqual(list(ignore.parent.glob("*-overview.json")), [])
+                self.assertEqual(ignore.read_text(encoding="utf-8"), rules)
+
+    def test_ignore_check_rejects_an_exception_for_a_new_figure(self) -> None:
+        self.put("docs/reviews/overviews/.gitignore", "*\n!*-F1.png\n!*-F2.svg\n")
+        root = Path("docs/reviews/overviews")
+        for figure in ("F1.png", "F2.svg"):
+            with self.subTest(figure=figure):
+                output = root / f"2026-12-04-feature-x-{figure}"
+                with self.assertRaisesRegex(overview.OverviewError, "is not ignored by git"):
+                    overview.require_ignored_artifacts(self.repo, iter((output,)))
 
     def test_report_commands_still_pick_the_review_report(self) -> None:
         name = "docs/reviews/2026-12-04-feature-x.md"
@@ -275,89 +429,31 @@ class OverviewTests(unittest.TestCase):
         allocator = PLUGIN / "scripts/allocate-feedback-file.sh"
         self.assertEqual(self.run_command("bash", allocator, "feature-x", check=True).stdout.strip(), name)
 
-    def test_check_blocks_a_secret_from_the_diff_and_never_prints_it(self) -> None:
-        token, password = "ghp_" + "x" * 36, "s3cr3t-value-1"
-        self.put("seed.py", f'API_TOKEN = "{token}"\n')
-        self.put(".env", f"DB_PASSWORD={password}\n")
-        html = self.example().replace("</footer>", f"<code>{token}</code></footer>")
-        pr = BASE_PR + f"\nCheck `{password}`.\n"
-        output = self.check(html, pr, code=1)
-        self.assertEqual(sum(line.startswith("problem: ") for line in output.splitlines()), 2)
-        self.assertIn("ghp_…[REDACTED]", output)
-        self.assertIn("s3cr…[REDACTED]", output)
-        self.assertNotIn(token, output)
-        self.assertNotIn(password, output)
-        self.assertIn("deleted: ", self.check(html, pr, code=1, final=True))
-        self.assertFalse(self.html.exists())
-        self.assertFalse(self.pr.exists())
-        self.assertEqual(self.check(html.replace(token, "ghp_…[REDACTED]"),
-                                    pr.replace(password, "s3cr…[REDACTED]")).strip(), "check: ok")
-
-    def test_final_check_rejects_out_of_scope_paths_before_reading_either_file(self) -> None:
-        paths = json.loads(self.cli("paths", "--slug", "feature-x"))
-        html = self.repo / paths["html"]
-        pr = self.repo / paths["pr"]
-        outside = self.workspace / pr.name
-        unrelated = pr.with_name("notes.md")
-        # Invalid UTF-8 would produce a read error if either path were opened.
-        for path in (html, outside, unrelated):
-            path.write_bytes(b"\xff")
-        pr.symlink_to(outside)
-        wrong_pair = pr.with_name("2026-12-04-other-pr.md")
-        wrong_pair.write_bytes(b"\xff")
-        for disallowed in (outside, unrelated, pr, wrong_pair):
-            with self.subTest(path=disallowed):
-                output = self.cli("check", "--base", self.base, "--mode", "full",
-                                  "--final", html, disallowed, code=2)
-                self.assertIn("--final accepts only artifacts allocated by paths", output)
-                self.assertEqual(html.read_bytes(), b"\xff")
-                self.assertEqual(disallowed.read_bytes(), b"\xff")
-                self.assertEqual(outside.read_bytes(), b"\xff")
-        self.assertTrue(pr.is_symlink())
-
-    def test_final_check_rejects_tracked_artifact_names(self) -> None:
-        paths = json.loads(self.cli("paths", "--slug", "feature-x"))
-        html = self.put(paths["html"], self.example())
-        pr = self.put(paths["pr"], BASE_PR)
-        self.git("add", "-f", "--", paths["pr"])
-
-        output = self.cli("check", "--base", self.base, "--mode", "full", "--final",
-                          paths["html"], paths["pr"], code=2)
-        self.assertIn("is not ignored by git", output)
-        self.assertTrue(html.is_file())
-        self.assertTrue(pr.is_file())
-
     def test_output_directory_must_not_be_a_symlink(self) -> None:
         outside = self.workspace / "external"
         outside.mkdir()
         directory = self.repo / "docs/reviews/overviews"
         directory.parent.mkdir(parents=True)
         directory.symlink_to(outside, target_is_directory=True)
-        html = directory / "2026-12-04-feature-x-overview.html"
-        pr = directory / "2026-12-04-feature-x-pr.md"
-        for path in (html, pr):
-            path.write_bytes(b"\xff")
-
-        output = self.cli("check", "--base", self.base, "--mode", "full", "--final", html, pr, code=2)
-        self.assertIn("must not contain a symbolic link", output)
-        self.assertEqual(html.read_bytes(), b"\xff")
-        self.assertEqual(pr.read_bytes(), b"\xff")
+        error = json.loads(self.cli("paths", "--slug", "feature-x", code=2))
+        self.assertIn("must not contain a symbolic link", error["error"])
         if hasattr(os, "fork"):
             error = json.loads(self.cli("serve", "--repo", self.repo, "--ttl", "1", code=2))
             self.assertIn("must not contain a symbolic link", error["error"])
 
-    def test_check_scans_a_long_diff_line_and_detects_credentials(self) -> None:
+    def test_long_line_credentials_are_detected(self) -> None:
         assignment_value, url_value = "quoted-fixture-value", "url-fixture-value"
-        self.put(
-            "seed.py",
-            "a" * 100_000 + f' API_TOKEN="{assignment_value}" -https://demo:{url_value}@example.invalid\n',
-        )
-        # The CLI runner enforces a ten-second timeout, including credential scanning.
-        output = self.check(pr=BASE_PR + f"\nCheck `{assignment_value}` and `{url_value}`.\n", code=1)
-        self.assertIn(f"secret from seed.py appears in {self.pr}: quot…[REDACTED]", output)
-        self.assertIn(f"secret from seed.py appears in {self.pr}: url-…[REDACTED]", output)
-        self.assertNotIn(assignment_value, output)
-        self.assertNotIn(url_value, output)
+        line = "a" * 100_000 + f' API_TOKEN="{assignment_value}" -https://demo:{url_value}@example.invalid\n'
+        values = list(overview.secrets_in_line("seed.py", line))
+        self.assertIn(assignment_value, values)
+        self.assertIn(url_value, values)
+
+    def test_credential_problems_mask_values(self) -> None:
+        value = "quoted-fixture-value"
+        self.assertEqual(overview.credential_problems([("a.html", f"x {value} y")], {value: "seed.py"}),
+                         ["secret from seed.py appears in a.html: quot…[REDACTED]"])
+        self.assertEqual(overview.credential_problems([("a.html", "PRIVATE KEY-----")], {}),
+                         ["private key marker appears in a.html"])
 
     def test_check_rejects_unsafe_or_incomplete_html(self) -> None:
         example = self.example()
@@ -531,9 +627,11 @@ class OverviewTests(unittest.TestCase):
             'id="changes">', f'id="changes"><details><pre><code>{escaped}</code></pre></details>', 1,
         )
         pr = BASE_PR + f"\n- Quote `{jsx}`.\n"
-        self.assertEqual(self.check(html, pr, final=True).splitlines()[-1], "check: ok")
-        self.assertTrue(self.html.is_file())
-        self.assertTrue(self.pr.is_file())
+        self.assertEqual(self.check(html, pr).splitlines()[-1], "check: ok")
+
+    def test_check_allows_placeholder_shaped_literals_in_pr_commands(self) -> None:
+        pr = BASE_PR.replace("- `tests`", "- `echo '{{TITLE}}'`")
+        self.assertEqual(self.check(pr=pr).strip(), "check: ok")
 
     def test_check_rejects_an_unfilled_pr_placeholder(self) -> None:
         pr = BASE_PR + "\n{{REVERT_STEP_2}}\n"
@@ -653,35 +751,11 @@ class OverviewTests(unittest.TestCase):
         self.assertIn("Staff can remove the lock [A temporary block on signing in.].",
                       self.cli("text", self.html).splitlines())
 
-    def test_template_and_example_pass_check(self) -> None:
-        template = (SKILL / "template.html").read_text(encoding="utf-8")
-        full = re.sub(r"\{\{[A-Z0-9_]+\}\}", "x", template)
-        self.assertNotIn("#glossary", full)
-        template_pr = """## Summary
-x
-
-## What must stay true
-**0 violated · 0 at risk · 0 unverified · 1 hold**
-
-- **Holds · Changed:** x — x; guarded by x; settings: none.
-
-## Risk
-x
-
-## Verification
-x
-
-## How to revert
-x
-"""
-        self.assertEqual(self.check(full, template_pr).strip(), "check: ok")
-        short = re.sub(r"<!-- full only -->\s*<(nav|section)\b.*?</\1>", "", full, flags=re.S)
-        short = short.replace('data-overview-mode="full"', 'data-overview-mode="short"').replace(" with-toc", "")
-        self.assertEqual(self.check(short, template_pr, mode="short").strip(), "check: ok")
+    def test_example_fixture_passes_check(self) -> None:
         self.assertEqual(self.check().strip(), "check: ok")
 
     def test_text_gives_a_readable_outline(self) -> None:
-        outline = self.cli("text", SKILL / "example.html")
+        outline = self.cli("text", EXAMPLE)
         self.assertIn("# Lock an account after failed logins", outline)
         self.assertNotIn("Terms used", outline)
         self.assertIn("## Which rules must always hold?", outline)
