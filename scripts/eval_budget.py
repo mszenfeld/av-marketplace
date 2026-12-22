@@ -1,0 +1,606 @@
+"""Offline pricing and coverage for a frozen evaluation plan."""
+
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
+from copy import deepcopy
+from decimal import Decimal
+
+from eval_contract import (
+    ARMS,
+    Invalid,
+    digest,
+    document,
+    fields,
+    items,
+    normalize_arm,
+    number,
+    positive,
+    require,
+    strings,
+    text,
+    timestamp,
+    validate_frozen,
+)
+
+DIMENSIONS = ("api_usd", "plan_usd", "tokens", "turns", "calls", "attempts", "seconds")
+_STAGES = ("baseline", "candidate", "calibration", "judging")
+_SCOPES = ("series", "case")
+_ROUTE_FIELDS = ("model", "operator", "billing_source")
+_RATES = ("input", "output", "cache_read", "cache_write")
+_RUN_COUNTS = (
+    "max_parallel_calls",
+    "context_tokens",
+    "output_tokens",
+    "tokens",
+    "turns",
+    "calls",
+)
+_RUN_NUMBERS = ("cap_usd", "timeout_s", "grace_s")
+_RUN_FIELDS = (*_RUN_COUNTS, *_RUN_NUMBERS, "fallbacks", "auto_top_up")
+
+
+def zero() -> dict:
+    """Return a fresh zero budget vector."""
+    return dict.fromkeys(DIMENSIONS, 0)
+
+
+def add(left: dict, right: dict, times: int = 1) -> dict:
+    """Add a multiple of one budget vector to another."""
+    return {name: left[name] + times * right[name] for name in DIMENSIONS}
+
+
+def _accumulate(total: dict, vector: dict) -> None:
+    for name in DIMENSIONS:
+        total[name] += vector[name]
+
+
+def _tariff_entries(tariff: dict) -> dict:
+    document(tariff, "tariff")
+    fields(
+        tariff,
+        "tariff",
+        "kind schema_version tariff_version valid_from valid_to entries",
+    )
+    text(tariff["tariff_version"], "tariff.tariff_version")
+    entries = {}
+    path = "tariff.entries"
+    for entry in items(tariff["entries"], path, empty=True):
+        names = " ".join(_ROUTE_FIELDS)
+        fields(entry, path, f"{names} billing {' '.join(_RATES)}", "quota")
+        strings(entry, path, names)
+        key = entry["model"], entry["operator"], entry["billing_source"]
+        if key in entries:
+            raise Invalid("duplicate_id", path)
+        require(entry["billing"] in ("api", "plan"), path + ".billing")
+        rates = {name: number(entry[name], f"{path}.{name}") for name in _RATES}
+        if "quota" in entry:
+            quota_path = path + ".quota"
+            quota = entry["quota"]
+            fields(quota, quota_path, "window points_per_usd source")
+            strings(quota, quota_path, "window source")
+            number(quota["points_per_usd"], quota_path + ".points_per_usd")
+        entries[key] = entry | rates
+    return entries
+
+
+def _validate_run(run: dict, path: str, *, uses_model: bool) -> None:
+    fields(run, path, " ".join(_RUN_FIELDS))
+    for name in _RUN_COUNTS:
+        value = run[name]
+        if value is not None:
+            minimum = 1 if uses_model and name == "max_parallel_calls" else 0
+            require(type(value) is int and value >= minimum, f"{path}.{name}")
+    for name in _RUN_NUMBERS:
+        if run[name] is not None:
+            number(run[name], f"{path}.{name}")
+    if run["fallbacks"] is not None:
+        items(run["fallbacks"], path + ".fallbacks", empty=True)
+    require(
+        run["auto_top_up"] is None or type(run["auto_top_up"]) is bool,
+        path + ".auto_top_up",
+    )
+
+
+def _budget_limits(budget: dict, arm_configs: dict) -> dict:
+    document(budget, "budget")
+    fields(budget, "budget", "kind schema_version parallel arms judging limits human_s")
+    positive(budget["parallel"], "budget.parallel")
+    arms = budget["arms"]
+    fields(arms, "budget.arms", " ".join(ARMS))
+    for arm in ARMS:
+        _validate_run(
+            arms[arm], f"budget.arms.{arm}", uses_model=arm_configs[arm]["uses_model"]
+        )
+    judging = budget["judging"]
+    if judging is not None:
+        fields(judging, "budget.judging", "roles per run")
+        require(judging["per"] in ("trial", "case"), "budget.judging.per")
+        items(judging["roles"], "budget.judging.roles")
+        candidate = arm_configs["candidate"]
+        normalize_arm(
+            dict(candidate, roles=judging["roles"], uses_model=True),
+            "budget.judging",
+            candidate["edition"],
+        )
+        _validate_run(judging["run"], "budget.judging.run", uses_model=True)
+    human = budget["human_s"]
+    fields(human, "budget.human_s", "trial judging")
+    for name in human:
+        number(human[name], f"budget.human_s.{name}")
+    limits = budget["limits"]
+    fields(limits, "budget.limits", " ".join(_SCOPES))
+    result = {}
+    for scope in _SCOPES:
+        path = f"budget.limits.{scope}"
+        vector = limits[scope]
+        fields(vector, path, "", " ".join(DIMENSIONS))
+        result[scope] = {
+            name: (
+                None
+                if vector.get(name) is None
+                else number(vector[name], f"{path}.{name}")
+            )
+            for name in DIMENSIONS
+        }
+    return result
+
+
+def _route(role: dict) -> tuple[str, str, str]:
+    # Model selectors are opaque; older frozen plans contain unqualified names.
+    return role["requested_model"], role["operator"], role["billing_source"]
+
+
+def ceiling(
+    roles: list[dict], run: dict, entries: dict
+) -> tuple[dict | None, list[dict]]:
+    """Bound one run using tariff entries indexed by (model, operator, billing source)."""
+    refuse = [
+        {"code": "unbounded", "field": name}
+        for name in _RUN_FIELDS
+        if name != "cap_usd" and run[name] is None
+    ]
+    priced = []
+    for role in roles:
+        entry = entries.get(_route(role))
+        if entry is None:
+            refuse.append({"code": "missing_tariff", "field": role["requested_model"]})
+        else:
+            priced.append(entry)
+    unknown = bool(refuse)
+    if run["fallbacks"]:
+        refuse.append({"code": "auto_switch", "field": "fallbacks"})
+    if run["auto_top_up"] is not False:
+        refuse.append({"code": "auto_switch", "field": "auto_top_up"})
+    if unknown:
+        return None, refuse
+
+    parallel = run["max_parallel_calls"]
+    context, output = run["context_tokens"], run["output_tokens"]
+    per_call = max(
+        (
+            (
+                context
+                * max(
+                    number(entry[key], key)
+                    for key in ("input", "cache_read", "cache_write")
+                )
+                + output * number(entry["output"], "output")
+            )
+            / 1_000_000
+            for entry in priced
+        ),
+        default=0,
+    )
+    calls = run["calls"] + parallel
+    usd = calls * per_call
+    if run["cap_usd"] is not None and usd:
+        usd = min(usd, number(run["cap_usd"], "cap_usd") + parallel * per_call)
+    billings = {entry["billing"] for entry in priced}
+    return {
+        "api_usd": usd if "api" in billings else 0,
+        "plan_usd": usd if "plan" in billings else 0,
+        "tokens": run["tokens"] + parallel * (context + output),
+        "turns": run["turns"] + parallel,
+        "calls": calls,
+        "attempts": 1,
+        "seconds": number(run["timeout_s"], "timeout_s")
+        + number(run["grace_s"], "grace_s"),
+    }, refuse
+
+
+def _trials(
+    frozen: dict, executions: dict, judging: dict | None
+) -> tuple[list[dict], int]:
+    work, judges = [], []
+    grader_version = frozen["candidate"]["grader_version"]
+    judge_config = (
+        None
+        if judging is None
+        else digest({"grader_version": grader_version, "roles": judging["roles"]})
+    )
+    grading = digest(
+        {
+            "quality_baseline_id": frozen["quality_baseline_id"],
+            "metric_profile": frozen["metric_profile"],
+            "grader_version": grader_version,
+            "per": judging["per"] if judging else None,
+        }
+    )
+    for group in ("calibration", "cases"):
+        for case in frozen[group]:
+            case_input = {
+                k: v for k, v in case.items() if k not in ("scope", "repetition_ids")
+            }
+            case_work = []
+            for rep in case["repetition_ids"]:
+                for arm in ARMS:
+                    execution = executions[arm]
+                    config = frozen["arm_sha256"][arm]
+                    trial_id = digest(
+                        {
+                            "stage": "work",
+                            "config_sha256": config,
+                            "case": case_input,
+                            "repetition_id": rep,
+                            "run": execution["run"],
+                        }
+                    )
+                    case_work.append(
+                        {
+                            "trial_id": trial_id,
+                            "stage": "calibration" if group == "calibration" else arm,
+                            "arm": arm,
+                            "case_id": case["case_id"],
+                            "case_version": case["case_version"],
+                            "repetition_ids": [rep],
+                            "depends_on": [],
+                            "config_sha256": config,
+                            "assessment_sha256": grading,
+                            **execution,
+                        }
+                    )
+            work.extend(case_work)
+            if judging is None:
+                continue
+            groups: Iterable[Sequence[dict]]
+            if judging["per"] == "trial":
+                groups = ((trial,) for trial in case_work)
+            else:
+                groups = (case_work[i :: len(ARMS)] for i in range(len(ARMS)))
+            execution = executions["judging"]
+            for group_work in groups:
+                deps = sorted(trial["trial_id"] for trial in group_work)
+                trial_id = digest(
+                    {
+                        "stage": "judging",
+                        "config_sha256": judge_config,
+                        "depends_on": deps,
+                        "run": execution["run"],
+                    }
+                )
+                # Execution IDs can match even when the reusable assessments cannot.
+                assessment = digest({"grading": grading, "judging_trial_id": trial_id})
+                for trial in group_work:
+                    trial["assessment_sha256"] = assessment
+                judges.append(
+                    {
+                        "trial_id": trial_id,
+                        "stage": "judging",
+                        "arm": group_work[0]["arm"],
+                        "case_id": case["case_id"],
+                        "case_version": case["case_version"],
+                        "repetition_ids": [
+                            trial["repetition_ids"][0] for trial in group_work
+                        ],
+                        "depends_on": deps,
+                        "config_sha256": judge_config,
+                        "assessment_sha256": assessment,
+                        **execution,
+                    }
+                )
+    work_count = len(work)
+    work.extend(judges)
+    return work, work_count
+
+
+def _sum_ceilings(trials: Iterable[dict]) -> dict | None:
+    total = zero()
+    for trial in trials:
+        vector = trial["ceiling"]
+        if vector is None:
+            return None
+        _accumulate(total, vector)
+    return total
+
+
+def _totals(trials: list[dict], max_attempts: int, limit: dict) -> dict:
+    groups = defaultdict(list)
+    for trial in trials:
+        groups[trial["stage"]].append(trial)
+    by_stage = {
+        stage: {"trials": len(groups[stage]), "ceiling": _sum_ceilings(groups[stage])}
+        for stage in _STAGES
+    }
+    first = _sum_ceilings(by_stage.values())
+    retries = maximum = None
+    if first is not None:
+        retries = add(zero(), first, max_attempts)
+        maximum = {
+            name: None if limit[name] is None else min(retries[name], limit[name])
+            for name in DIMENSIONS
+        }
+    return {
+        "by_stage": by_stage,
+        "first_pass": first,
+        "with_retries": retries,
+        "maximum": maximum,
+    }
+
+
+def _required_floor(trials: list[dict]) -> dict:
+    largest, judges = zero(), zero()
+    for trial in trials:
+        vector = trial["ceiling"]
+        if vector is None:
+            # Unknown ceilings already refuse the quote. Still flag provably short limits.
+            continue
+        if trial["stage"] == "judging":
+            _accumulate(judges, vector)
+        else:
+            for name in DIMENSIONS:
+                largest[name] = max(largest[name], vector[name])
+    return add(largest, judges)
+
+
+def _limit_refusals(trials: list[dict], limits: dict, cost: dict | None) -> list[dict]:
+    refuse: list[dict] = []
+    for scope, limit in limits.items():
+        refuse.extend(
+            {"code": "missing_limit", "field": f"limits.{scope}.{name}"}
+            for name in DIMENSIONS
+            if limit[name] is None
+        )
+    groups = defaultdict(list)
+    for trial in trials:
+        groups[trial["case_id"], trial["case_version"]].append(trial)
+    for scope, slots in (("series", [trials]), ("case", groups.values())):
+        for subset in slots:
+            minimum = _required_floor(subset)
+            refuse.extend(
+                {"code": "limit_too_small", "field": f"limits.{scope}.{name}"}
+                for name, limit in limits[scope].items()
+                if limit is not None and limit < minimum[name]
+            )
+    if cost is not None:
+        basis = cost["basis"]
+        series = limits["series"]
+        amount = series["api_usd"] or 0
+        if basis == "tariff":
+            amount += series["plan_usd"] or 0
+        if (
+            cost["unit"] != "USD"
+            or basis not in ("paid", "tariff")
+            or amount > number(cost["amount"], "stop.cost.amount")
+        ):
+            refuse.append({"code": "limit_conflict", "field": "stop.cost"})
+    return refuse
+
+
+def _quota(routes: dict, entries: dict, plan_usd: Decimal | int | None) -> list[dict]:
+    windows: dict[tuple[str, str], Decimal] = {}
+    no_conversion = set()
+    for key in routes:
+        entry = entries.get(key)
+        if entry is None or entry["billing"] != "plan":
+            continue
+        quota = entry.get("quota")
+        if quota is None:
+            no_conversion.add(entry["model"])
+        else:
+            window = quota["window"], quota["source"]
+            rate = number(
+                quota["points_per_usd"], "tariff.entries.quota.points_per_usd"
+            )
+            # A window can be used by multiple models. Reserve at its highest rate.
+            windows[window] = max(windows.get(window, rate), rate)
+    return [
+        {
+            "window": window,
+            "points": None if plan_usd is None else plan_usd * rate,
+            "source": source,
+        }
+        for (window, source), rate in sorted(windows.items())
+    ] + [
+        {"window": None, "points": None, "reason": "no_conversion", "model": model}
+        for model in sorted(no_conversion)
+    ]
+
+
+def build_quote(frozen: dict, budget: dict, tariff: dict, at: str) -> dict:
+    """Validate documents and quote all planned trials without external state."""
+    validate_frozen(frozen)
+    arm_configs = {
+        "baseline": frozen["profile"]["baseline"],
+        "candidate": frozen["candidate"],
+    }
+    limits = _budget_limits(budget, arm_configs)
+    entries = _tariff_entries(tariff)
+    now = timestamp(at, "at")
+    valid_from = timestamp(tariff["valid_from"], "tariff.valid_from")
+    valid_to = timestamp(tariff["valid_to"], "tariff.valid_to")
+    require(valid_from < valid_to, "tariff.valid_to")
+    refuse = []
+    if not valid_from <= now <= valid_to:
+        refuse.append({"code": "stale_tariff", "field": "tariff"})
+
+    roles = {arm: arm_configs[arm]["roles"] for arm in ARMS}
+    runs = {arm: budget["arms"][arm] for arm in ARMS}
+    judging = budget["judging"]
+    if judging is not None:
+        roles["judging"] = judging["roles"]
+        runs["judging"] = judging["run"]
+    executions, routes = {}, {}
+    for name, run in runs.items():
+        bound, issues = ceiling(roles[name], run, entries)
+        run_routes = dict.fromkeys(map(_route, roles[name]))
+        routes.update(run_routes)
+        executions[name] = {
+            "run": deepcopy(run),
+            "routes": [dict(zip(_ROUTE_FIELDS, route)) for route in run_routes],
+            "ceiling": bound,
+        }
+        refuse.extend(issues)
+
+    trials, work_count = _trials(frozen, executions, judging)
+    judge_count = len(trials) - work_count
+    stop = frozen["stop"]
+    max_attempts = stop["max_attempts_per_repetition"]
+    totals = _totals(trials, max_attempts, limits["series"])
+    maximum = totals["maximum"]
+    refuse.extend(_limit_refusals(trials, limits, stop["cost"]))
+    refusals = [
+        {"code": code, "field": field}
+        for code, field in dict.fromkeys(
+            (issue["code"], issue["field"]) for issue in refuse
+        )
+    ]
+    human = budget["human_s"]
+    repetitions = {
+        rep
+        for group in ("calibration", "cases")
+        for case in frozen[group]
+        for rep in case["repetition_ids"]
+    }
+    quote = {
+        "kind": "quote",
+        "schema_version": 1,
+        "series_id": frozen["series_id"],
+        "plan_sha256": frozen["plan_sha256"],
+        "frozen_at": frozen["frozen_at"],
+        "budget_sha256": digest(budget),
+        "tariff_sha256": digest(tariff),
+        "tariff_version": tariff["tariff_version"],
+        "tariff_valid_from": tariff["valid_from"],
+        "tariff_valid_to": tariff["valid_to"],
+        "max_attempts": max_attempts,
+        "stop_time_s": (
+            number(stop["time"]["amount"], "stop.time.amount")
+            if stop["time"] is not None
+            else None
+        ),
+        "parallel": budget["parallel"],
+        "limits": limits,
+        "trials": trials,
+        "refusals": refusals,
+        "startable": not refusals,
+        "counts": {
+            "cases": len(frozen["calibration"]) + len(frozen["cases"]),
+            "arms": len(ARMS),
+            "models": sorted({model for model, _, _ in routes}),
+            "repetitions": len(repetitions),
+            "work": work_count,
+            "judging": judge_count,
+        },
+        "totals": totals,
+        "quota": _quota(
+            routes, entries, maximum["plan_usd"] if maximum is not None else None
+        ),
+        "human_s": (
+            work_count * number(human["trial"], "budget.human_s.trial")
+            + judge_count * number(human["judging"], "budget.human_s.judging")
+        ),
+    }
+    return dict(quote, quote_sha256=digest(quote))
+
+
+def _coverage_section() -> dict:
+    return {
+        "trials": dict.fromkeys(
+            (
+                "planned",
+                "completed",
+                "reused",
+                "running",
+                "ambiguous",
+                "failed",
+                "invalid",
+                "missing",
+            ),
+            0,
+        ),
+        "costs": {
+            name: zero() for name in ("spent", "reserved", "avoided", "to_finish")
+        },
+    }
+
+
+def _merge_cost(costs: dict, name: str, vector: dict | None) -> None:
+    if vector is None:
+        costs[name] = None
+    elif costs[name] is not None:
+        _accumulate(costs[name], vector)
+
+
+def _record_coverage(run_group: Iterable[dict], series_id: str, costs: dict) -> str:
+    own_result = foreign_result = None
+    pending = None
+    failed = False
+    for run in run_group:
+        state = run["state"]
+        own = run["series_id"] == series_id
+        if state == "completed":
+            if own:
+                own_result = run
+            else:
+                foreign_result = run
+        elif state in ("running", "ambiguous"):
+            pending = state
+        elif state == "failed":
+            failed = True
+        if own:
+            bucket = "spent" if state in ("completed", "failed") else "reserved"
+            _accumulate(costs[bucket], run["charged"])
+    result = own_result or foreign_result
+    if result is not None:
+        if not result["evidence_ok"]:
+            return "invalid"
+        if own_result is not None:
+            return "completed"
+        _accumulate(costs["avoided"], result["charged"])
+        return "reused"
+    return pending or ("failed" if failed else "missing")
+
+
+def coverage(quote: dict, runs: list[dict]) -> dict:
+    """Summarize supplied run facts; the ledger decides which foreign results qualify."""
+    by_trial = defaultdict(list)
+    for run in runs:
+        by_trial[run["trial_id"]].append(run)
+    by_stage = {stage: _coverage_section() for stage in _STAGES}
+    states, missing = {}, []
+    summary = _coverage_section()
+    for trial in quote["trials"]:
+        trial_id = trial["trial_id"]
+        section = by_stage[trial["stage"]]
+        counts, costs = section["trials"], section["costs"]
+        state = _record_coverage(by_trial.get(trial_id, ()), quote["series_id"], costs)
+        states[trial_id] = state
+        counts["planned"] += 1
+        counts[state] += 1
+        if state in ("failed", "missing"):
+            missing.append(trial_id)
+            if state == "failed":
+                counts["missing"] += 1
+            _merge_cost(costs, "to_finish", trial["ceiling"])
+    for section in by_stage.values():
+        for name, count in section["trials"].items():
+            summary["trials"][name] += count
+        for name, vector in section["costs"].items():
+            _merge_cost(summary["costs"], name, vector)
+    return dict(
+        summary,
+        by_stage=by_stage,
+        states=states,
+        missing=missing,
+        complete=all(state in ("completed", "reused") for state in states.values()),
+    )
