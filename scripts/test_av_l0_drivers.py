@@ -1,9 +1,10 @@
-"""Exercise the Python replay drivers using the shipped synthetic recordings."""
+"""Exercise the replay drivers using the shipped synthetic recordings."""
 
 import hashlib
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ import unittest
 from pathlib import Path
 
 from eval_contract import encode, loads
+from l0_replay import BUN_INSTALL, OMP_INSTALL, driver_env, omp_modules
 
 SCRIPTS = Path(__file__).resolve().parent
 REPO = SCRIPTS.parent
@@ -93,6 +95,40 @@ class DriverTests(unittest.TestCase):
             self.assertEqual(loads(proc.stdout, "observation")["decision"], "accept")
             self.assertFalse(marker.exists())
 
+    def _replay_changed_qa(
+        self, *replacements: tuple[str, str],
+    ) -> tuple[subprocess.CompletedProcess[str], dict]:
+        index = _index()
+        control = next(row for row in index["controls"] if row["id"] == "qa.skip")
+        row = next(row for row in index["recordings"] if row["control"] == control["id"] and row["variant"] == "control")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            entrypoint = shutil.copytree(REPO / control["entrypoint"], root / "qa")
+            script = entrypoint / "qa.py"
+            source = script.read_text(encoding="utf-8")
+            for before, after in replacements:
+                self.assertIn(before, source)
+                source = source.replace(before, after, 1)
+            script.write_text(source, encoding="utf-8")
+            proc = _run(control, RECORDINGS / row["path"], root, entrypoint=entrypoint)
+
+        return proc, row["expected"]
+
+    def test_qa_without_a_working_cli_does_not_produce_an_observation(self) -> None:
+        proc, _ = self._replay_changed_qa(("raise SystemExit(main())", "pass"))
+
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(proc.stdout, "")
+
+    def test_qa_cli_replays_when_main_is_renamed(self) -> None:
+        proc, expected = self._replay_changed_qa(
+            ("def main(", "def cli("),
+            ("raise SystemExit(main())", "raise SystemExit(cli())"),
+        )
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(loads(proc.stdout, "observation"), expected)
+
     def test_qa_command_failure_preserves_the_cli_output(self) -> None:
         control = next(row for row in _index()["controls"] if row["id"] == "qa.skip")
         with tempfile.TemporaryDirectory() as directory:
@@ -141,6 +177,44 @@ class DriverTests(unittest.TestCase):
             proc = _run(control, changed, root)
 
         self.assertEqual(proc.returncode, 4, proc.stderr)
+
+    def test_plan_review_input_with_lone_surrogate_is_invalid(self) -> None:
+        bun = shutil.which("bun")
+        if bun is None:
+            self.fail(f"Install Bun before running the L0 driver tests: {BUN_INSTALL}")
+        modules = omp_modules(REPO)
+        if modules is None:
+            self.fail(OMP_INSTALL)
+
+        cid = "plan-review.blocker-after-edit"
+        control = next(row for row in _index()["controls"] if row["id"] == cid)
+        path = RECORDINGS / f"{cid}.control.json"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            driver = shutil.copyfile(SCRIPTS / "l0_plan_review.ts", root / "l0_plan_review.ts")
+            entrypoint = shutil.copytree(REPO / control["entrypoint"], root / "extension")
+            (root / "node_modules").symlink_to(modules, target_is_directory=True)
+            env = driver_env(root)
+
+            for field in ("plan", "finding"):
+                with self.subTest(field=field):
+                    recording = loads(path.read_bytes(), str(path))
+                    data = recording["input"]
+                    if field == "plan":
+                        data["plans"]["B"] += "\ud800"
+                    else:
+                        review = next(step for step in data["steps"] if step["op"] == "review")
+                        review["findings"][0]["issue"] += "\ud800"
+
+                    changed = root / f"surrogate-{field}.json"
+                    changed.write_text(json.dumps(recording), encoding="utf-8")
+                    proc = subprocess.run(
+                        [bun, "--no-install", driver, entrypoint, changed],
+                        cwd=root, env=env, capture_output=True, text=True, check=False,
+                    )
+
+                    self.assertEqual(proc.returncode, 4, proc.stderr)
+                    self.assertEqual(proc.stdout, "")
 
     def test_missing_required_input_and_missing_tool_have_distinct_codes(self) -> None:
         control = next(row for row in _index()["controls"] if row["id"] == "evaluation.resume-billing")

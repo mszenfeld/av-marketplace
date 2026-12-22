@@ -41,8 +41,10 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          sudo unshare --net sudo -u "$(id -un)" env "PATH=$PATH" "HOME=$HOME" \
-            "BASE_SHA=$BASE_SHA" "OUT=$RUNNER_TEMP/l0" bash -euo pipefail -c '
+          # Code under test must not leave the namespace: no-new-privs disables the
+          # runner's sudo, and nogroup (65534) alone gives no access to the Docker socket.
+          sudo unshare --net setpriv --reuid "$(id -u)" --regid 65534 --clear-groups --no-new-privs \
+            env "PATH=$PATH" "HOME=$HOME" "BASE_SHA=$BASE_SHA" "OUT=$RUNNER_TEMP/l0" bash -euo pipefail -c '
               python3 -c "import sys; sys.path.insert(0, \"scripts\"); import av_l0; sys.exit(av_l0.network() != \"blocked\")"
               python3 -m unittest discover -s scripts -p "test_av_*.py"
               if [ -n "$BASE_SHA" ]; then

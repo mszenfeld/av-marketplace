@@ -42,11 +42,24 @@ function asObject(value: unknown): Record<string, unknown> | undefined {
 	return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
+function hasWellFormedStrings(value: unknown): boolean {
+	if (typeof value === "string") return value.isWellFormed();
+	if (Array.isArray(value)) return value.every(hasWellFormedStrings);
+	const object = asObject(value);
+	if (object) {
+		for (const key in object) {
+			if (!key.isWellFormed() || !hasWellFormedStrings(object[key])) return false;
+		}
+	}
+	return true;
+}
+
 function readSteps(path: string): Step[] {
 	const recording = asObject(JSON.parse(readFileSync(path, "utf8")));
 	const input = asObject(recording?.input);
 	const plans = asObject(input?.plans);
 	if (!plans || !Array.isArray(input?.steps)) throw new Error("Expected input.plans and input.steps.");
+	if (!hasWellFormedStrings(input)) throw new Error("Recording input contains a lone surrogate.");
 
 	const steps: Step[] = [];
 	let hasProposal = false;

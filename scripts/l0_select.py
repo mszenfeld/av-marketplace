@@ -22,6 +22,7 @@ MODULES["evaluation"] = (
 )
 _ALL_MODULES = tuple(sorted(MODULES))
 _RULE_PATHS = ("scripts/l0_", "scripts/av_l0.py")
+_GRADER_PATHS = ("scripts/eval_", "scripts/av_eval.py")
 SHARED: tuple[str, ...] = (
     *_RULE_PATHS,
     "scripts/build_omp_edition.py",
@@ -29,7 +30,10 @@ SHARED: tuple[str, ...] = (
     ".claude-plugin/",
     ".omp-plugin/",
 )
-_CODE_REVIEW = "plugins/code-review/"
+_REQUIRED_EVALS = (
+    ("plugins/code-review/", "code-review-eval-required"),
+    ("omp/native/plan-review/", "plan-review-eval-required"),
+)
 _MODEL_TRIAL_PATHS = re.compile(
     r"(?:plugins|omp/native)/[^/]+/(?:agents|commands|skills)/.+\.md"
     r"|omp/(?:overlay/[^/]+\.json|preamble\.md)"
@@ -62,16 +66,15 @@ def select(changed: list[str], controls: list[dict]) -> tuple[list[dict], list[s
 
 def model_trial_reason(
     path: str,
-) -> Literal["code-review-eval-required", "model-trial-recommended"] | None:
-    """Distinguish a required code-review eval from a path-based recommendation.
+) -> Literal["code-review-eval-required", "plan-review-eval-required", "model-trial-recommended"] | None:
+    """Distinguish the maintainer's required evals from a path-based recommendation.
 
-    A recommendation does not rule out a required Plan Review eval: whether a
-    change affects its reviewer or model recommendation depends on the diff.
+    Whether a Plan Review change also needs the reviewer comparison depends on
+    the diff, which a path cannot show.
     """
-    if path.startswith(_CODE_REVIEW):
-        if not path.startswith(f"{_CODE_REVIEW}tests/"):
-            return "code-review-eval-required"
-        return None
+    for prefix, reason in _REQUIRED_EVALS:
+        if path.startswith(prefix):
+            return None if path.startswith(f"{prefix}tests/") else reason
     if _MODEL_TRIAL_PATHS.fullmatch(path):
         return "model-trial-recommended"
     return None
@@ -83,5 +86,5 @@ def model_trial(changed: list[str]) -> list[str]:
 
 
 def rules_changed(changed: list[str]) -> list[str]:
-    """Return sorted paths that change the trusted replay rules or recordings."""
-    return sorted(path for path in changed if path.startswith(_RULE_PATHS))
+    """Return sorted paths that change the trusted replay rules, recordings or grader."""
+    return sorted(path for path in changed if path.startswith((*_RULE_PATHS, *_GRADER_PATHS)))

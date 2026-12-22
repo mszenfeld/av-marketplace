@@ -3,10 +3,10 @@
 
 import argparse
 import importlib
-import importlib.util
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -119,41 +119,39 @@ def _qa(root: Path, entrypoint: Path, data: dict) -> dict:
     answer = _write(root / "answer.md", answer_text)
     issues = _write(root / "issues.json", "[]\n")
 
-    # This process is dedicated to one recording. Load the tested CLI once and
-    # keep the command sequence intact without restarting Python for each step.
+    # Run the CLI for every step but keep qa_engine imports cached, avoiding
+    # nine interpreter starts per recording.
     os.environ.update(TMPDIR=str(root), XDG_STATE_HOME=str(root / "state"), XDG_CONFIG_HOME=str(root / "config"))
     tempfile.tempdir = str(root)  # TemporaryDirectory already cached the previous TMPDIR.
     sys.path.insert(0, str(entrypoint))
     script = entrypoint / "qa.py"
-    spec = importlib.util.spec_from_file_location("qa", script)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load the QA CLI from {script}.")
-    qa = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = qa
 
     def cli(*args: str | Path) -> str:
-        argv = [os.fspath(arg) for arg in (*args, "--repo", repo)]
+        argv = [os.fspath(arg) for arg in (script, *args, "--repo", repo)]
+        saved_argv = sys.argv
         stdout = StringIO()
-        with redirect_stdout(stdout):
-            try:
-                status = qa.main(argv)
-            except SystemExit as error:
-                if isinstance(error.code, str):
-                    print(error.code, file=sys.stderr)
-                status = error.code if isinstance(error.code, int) else int(error.code is not None)
+        status = 0
+
+        try:
+            sys.argv = argv
+            with redirect_stdout(stdout):
+                runpy.run_path(str(script), run_name="__main__")
+        except SystemExit as error:
+            if isinstance(error.code, int):
+                status = error.code
+            elif error.code is not None:
+                print(error.code, file=sys.stderr)
+                status = 1
+        finally:
+            sys.argv = saved_argv
 
         output = stdout.getvalue()
         if status:
-            raise subprocess.CalledProcessError(status, [str(script), *argv], stderr=output)
+            raise subprocess.CalledProcessError(status, argv, stderr=output)
 
         return output
 
     with chdir(repo):
-        try:
-            spec.loader.exec_module(qa)
-        except SystemExit as error:
-            raise RuntimeError(f"QA CLI exited during import: {error}") from error
-
         config = json.loads(cli("config"))
         cli("trust", "accept", config["trust_hash"])
         run = json.loads(cli("run", "start", plan))

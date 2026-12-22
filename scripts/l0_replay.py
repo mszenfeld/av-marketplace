@@ -7,12 +7,12 @@ import signal
 import stat
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import IO
 
 from eval_contract import Invalid, digest, encode, fields, loads, require, sha
 from eval_evidence import load_evidence, read_local
@@ -26,6 +26,7 @@ OMP_INSTALL = f"bun install --no-save --cwd omp/native/plan-review {OMP_PACKAGE}
 WITHHELD = "withheld: local_only recording"
 DRIVERS = ("l0_drivers.py", "l0_plan_review.ts")
 _GAPS = {"evidence_missing": "recording_missing", "evidence_mismatch": "recording_damaged"}
+_GIT_REPO_ENV = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"}
 
 # Install an inherited filter before exec, independent of routes and interfaces.
 # If libseccomp is unavailable, the verification step rejects private replay.
@@ -114,8 +115,13 @@ class ReplayWork:
     snapshots: dict[str, Snapshot] = field(default_factory=dict)
 
 
+def _git_env() -> dict[str, str]:
+    # Hooks can export repository selectors that override git -C.
+    return {key: value for key, value in os.environ.items() if key not in _GIT_REPO_ENV}
+
+
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(["git", "-C", repo, *args], capture_output=True, check=False)
+    return subprocess.run(["git", "-C", repo, *args], env=_git_env(), capture_output=True, check=False)
 
 
 def git_bytes(repo: Path, *args: str) -> bytes:
@@ -129,28 +135,95 @@ def resolve_revision(repo: Path, rev: str) -> str:
     return git_bytes(repo, "rev-parse", "--verify", "--end-of-options", rev + "^{commit}").decode().strip()
 
 
-def default_base(repo: Path) -> str:
+def default_base(repo: Path, head: str) -> str:
     has_origin_head = not _git(repo, "rev-parse", "--verify", "--quiet", "origin/HEAD").returncode
-    result = _git(repo, "merge-base", "HEAD", "origin/HEAD" if has_origin_head else "origin/master")
+    result = _git(repo, "merge-base", head, "origin/HEAD" if has_origin_head else "origin/master")
     if result.returncode:
         raise ValueError("Cannot find a merge base with origin/HEAD or origin/master; specify --base.")
     return result.stdout.decode().strip()
 
 
-def export_revision(repo: Path, root: Path, revision: str) -> None:
-    """Use Git's archived contents rather than touching the checkout."""
-    if not hasattr(tarfile, "data_filter"):
-        raise ValueError("Exporting revisions requires Python 3.11.4+ with tarfile's data filter.")
+def _revision_blobs(repo: Path, revision: str) -> list[tuple[Path, bytes, bytes]]:
+    rows = git_bytes(repo, "ls-tree", "-r", "-z", revision, "--").split(b"\0")
+    require(rows.pop() == b"", "Git ls-tree", "invalid_git_tree")
+    blobs = []
+    for row in rows:
+        meta, tab, name = row.partition(b"\t")
+        fields = meta.split(b" ")
+        require(tab and len(fields) == 3, "Git ls-tree", "invalid_git_tree")
+        mode, kind, oid = fields
+        decoded = os.fsdecode(name)
+        require(not any(part.lower() in ("", ".", "..", ".git") for part in decoded.split("/")),
+                decoded, "unsafe_path")
+        if (mode, kind) == (b"160000", b"commit"):
+            continue
+        require(kind == b"blob" and mode in (b"100644", b"100755", b"120000")
+                and len(oid) in (40, 64) and not oid.translate(None, b"0123456789abcdef"),
+                "Git ls-tree", "invalid_git_tree")
+        blobs.append((Path(decoded), mode, oid))
 
-    with tempfile.TemporaryFile() as archive:
-        result = subprocess.run(["git", "-C", repo, "archive", "--format=tar", revision],
-                                stdout=archive, stderr=subprocess.PIPE, check=False)
-        if result.returncode:
-            raise ValueError(f"Git archive failed: {os.fsdecode(result.stderr).strip()}")
-        archive.seek(0)
-        root.mkdir(parents=True)
-        with tarfile.open(fileobj=archive, mode="r:") as tar:
-            tar.extractall(root, filter="data")
+    return blobs
+
+
+def _write_blob(stream: IO[bytes], path: Path, size: int) -> None:
+    with path.open("xb") as file:
+        while size:
+            block = stream.read(min(size, 1024 * 1024))
+            require(block, "Git cat-file", "invalid_git_blob_stream")
+            file.write(block)
+            size -= len(block)
+
+
+def _require_local_link(source: Path, target: Path, root: Path) -> None:
+    require(not target.is_absolute() and (source.parent / target).resolve().is_relative_to(root),
+            str(source.relative_to(root)), "unsafe_symlink")
+
+
+def export_revision(repo: Path, root: Path, revision: str) -> None:
+    """Read Git blobs directly so export attributes cannot hide or rewrite files."""
+    blobs = _revision_blobs(repo, revision)
+    root.mkdir(parents=True)
+    if not blobs:
+        return
+
+    root = root.resolve()
+    created = {root}
+    links = []
+    with subprocess.Popen(["git", "-C", repo, "cat-file", "--batch"], env=_git_env(), stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        stdin, stdout = process.stdin, process.stdout
+        assert stdin is not None and stdout is not None
+        for relative, mode, oid in blobs:
+            stdin.write(oid + b"\n")
+            stdin.flush()
+            header = stdout.readline(128)
+            prefix = oid + b" blob "
+            length = header[len(prefix):-1]
+            require(header.startswith(prefix) and header.endswith(b"\n") and length.isdigit(),
+                    "Git cat-file", "invalid_git_blob_stream")
+            size = int(length)
+            path = root / relative
+            if path.parent not in created:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                created.add(path.parent)
+            if mode == b"120000":
+                require(0 < size <= sys.maxsize, "Git symlink blob", "invalid_git_blob_stream")
+                target = stdout.read(size)
+                require(len(target) == size and b"\0" not in target, "Git symlink blob", "invalid_git_blob_stream")
+                links.append((path, os.fsdecode(target)))
+            else:
+                _write_blob(stdout, path, size)
+                if mode == b"100755":
+                    path.chmod(0o755)
+            require(stdout.read(1) == b"\n", "Git cat-file", "invalid_git_blob_stream")
+        stdin.close()
+        require(not stdout.read(1) and process.wait() == 0, "Git cat-file", "invalid_git_blob_stream")
+
+    # Create all parents and write all files before installing links, even on a case-insensitive filesystem.
+    for path, target in links:
+        path.symlink_to(target)
+    for path, target in links:
+        _require_local_link(path, Path(target), root)
 
 
 def export_worktree(repo: Path, root: Path) -> None:
@@ -171,9 +244,7 @@ def export_worktree(repo: Path, root: Path) -> None:
         except (FileNotFoundError, NotADirectoryError):
             continue
         if stat.S_ISLNK(mode):
-            target = Path(os.readlink(source))
-            require(not target.is_absolute() and (source.parent / target).resolve().is_relative_to(repo),
-                    str(relative), "unsafe_symlink")
+            _require_local_link(source, Path(os.readlink(source)), repo)
         if stat.S_ISLNK(mode) or stat.S_ISREG(mode):
             copy.append((source, root / relative))
 
@@ -349,8 +420,8 @@ def load_index(
     return controls, recordings, hashlib.sha256(body).hexdigest()
 
 
-def verify_trusted(scripts: Path, trusted: dict[Path, bytes | None]) -> None:
-    """Refuse to report if any original rule or recording changed during execution."""
+def verify_trusted(scripts: Path, trusted: dict[Path, bytes | None], modules: Snapshot | None = None) -> None:
+    """Refuse to report if a trusted replay input changed during execution."""
     require(_trusted_paths(scripts) <= trusted.keys(), "trusted replay scripts", "trusted_files_changed")
     for path, before in trusted.items():
         try:
@@ -358,6 +429,12 @@ def verify_trusted(scripts: Path, trusted: dict[Path, bytes | None]) -> None:
         except OSError:
             after = None
         require(before == after, "trusted replay files", "trusted_files_changed")
+    if modules is not None:
+        try:
+            unchanged = _fingerprint(modules.root) == modules.fingerprint
+        except OSError:
+            unchanged = False
+        require(unchanged, "trusted OMP installation", "trusted_files_changed")
 
 
 def _subtree(files: dict[str, str], directory: str) -> dict[str, str]:
@@ -394,16 +471,24 @@ def _invoke(
 
 def _fingerprint(root: Path) -> dict[str, tuple[int, ...]]:
     entries = {}
+    directories = []
 
-    def visit(path: Path) -> None:
-        info = path.lstat()
-        entries[str(path)] = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    def record(path: str, info: os.stat_result) -> None:
+        entries[path] = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
         if stat.S_ISDIR(info.st_mode):
-            for child in path.iterdir():
-                visit(child)
+            directories.append(path)
 
-    visit(root)
+    record(os.fspath(root), root.lstat())
+    while directories:
+        with os.scandir(directories.pop()) as children:
+            for child in children:
+                record(child.path, child.stat(follow_symlinks=False))
+
     return entries
+
+
+def snapshot_modules(modules: Path | None) -> Snapshot | None:
+    return Snapshot(modules, _fingerprint(modules)) if modules is not None else None
 
 
 def _snapshot(tree: Tree, work: ReplayWork) -> Path:
@@ -452,6 +537,7 @@ def _play(
                 link.unlink(missing_ok=True)
                 link.symlink_to(work.modules, target_is_directory=True)
         if is_bun:
+            _restore(arm / "tsconfig.json", b"{}\n")
             bun = shutil.which("bun")
             if bun is None:
                 return None, f"Install Bun for Plan Review replay: {BUN_INSTALL}", "tool_missing"

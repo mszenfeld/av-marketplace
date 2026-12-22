@@ -52,9 +52,9 @@ L0 runs recorded decisions against a base and a candidate in the OMP edition.
 Each control pairs an error that should be rejected with a valid case that
 should be accepted. It makes no model calls and incurs no inference cost.
 
-Run from the root of your checkout. L0 needs Python 3.11.4 or newer with
-`tarfile.data_filter` to export revisions. For Plan Review, have Bun and the
-OMP coding-agent package installed before going offline:
+Run from the root of your checkout with Python 3.11 or newer. For Plan
+Review, have Bun and the OMP coding-agent package installed before going
+offline:
 
 ```sh
 bun install --no-save --cwd omp/native/plan-review @oh-my-pi/pi-coding-agent@latest
@@ -81,7 +81,8 @@ On Linux, use the same network namespace as CI and run as your usual user:
 
 ```sh
 out=$(mktemp -d)/l0
-sudo unshare --net sudo -u "$(id -un)" env "PATH=$PATH" "HOME=$HOME" \
+sudo unshare --net setpriv --reuid "$(id -u)" --regid 65534 --clear-groups --no-new-privs \
+  env "PATH=$PATH" "HOME=$HOME" \
   python3 scripts/av_l0.py run --base origin/master --out "$out"
 ```
 
@@ -114,10 +115,11 @@ disposable container without network access or access to your private files.
 ### Selection and results
 
 - `--repo` defaults to the checkout containing the script. `--base` defaults
-  to the merge base with `origin/HEAD`, or `origin/master` if `origin/HEAD`
-  does not exist. Without `--head`, L0 includes tracked and non-ignored
-  untracked files from the working tree. Set `--head` to compare committed
-  revisions and ignore working-tree edits.
+  to the merge base of the candidate (the `--head` revision, or the
+  checkout's `HEAD`) with `origin/HEAD`, or with `origin/master` if
+  `origin/HEAD` does not exist. Without `--head`, L0 includes tracked and
+  non-ignored untracked files from the working tree. Set `--head` to compare
+  committed revisions and ignore working-tree edits.
 - Changes under a module's source, generated edition, overlay or docs select
   that module's controls. Shared paths (for example `av_config/`, the edition
   generator or replay rules) and unrecognized paths (including the root
@@ -142,8 +144,8 @@ no verified offline boundary for private recordings.
 | `outcome`, `base`, `candidate` | Overall L0 decision; each tree has `id`, `revision`, `tree_sha256` and `dirty`. |
 | `mode`, `paths`, `controls` | `changes` or `requested`; why each changed path selected its modules; each control's `id`, `module`, base (`baseline`) and candidate status, `elapsed_s` and candidate `evidence` paths relative to `--out` (`null` where absent). |
 | `skipped`, `not_checked` | Controls outside the selection (`unaffected`) and gaps or omissions within the affected or selected scope. |
-| `modules`, `elapsed_s`, `hardware` | Module time across both arms, `target_s` (60) and `within_target`; total time and the platform, machine, CPU count and Python version. The 60 s target is advisory. A separate 100 s deadline per module across both arms leaves unfinished replays as `timeout` gaps. |
-| `rules_changed`, `model_trial` | Paths that change trusted replay rules or recordings; model-trial flags, each with a `path` and a `reason`. |
+| `modules`, `elapsed_s`, `hardware` | Module time across both arms, `target_s` (60) and `within_target`; total time and the platform, machine, CPU count and Python version. The 60 s target is advisory. A separate 100 s deadline per module across both arms leaves unfinished replays as `timeout` gaps. Each recording also has a hard limit of 60 s; exceeding it is a `timeout` gap. |
+| `rules_changed`, `model_trial` | Paths that change trusted replay rules, recordings or the evaluation code that grades the run; maintainer-eval and model-trial flags, each with a `path` and a `reason`. |
 | `network`, `model_calls`, `inference_cost` | `network` is a route diagnostic (`open` or `blocked`), not proof of isolation. Both model counters are zero. |
 | `result`, `report` | Relative paths to `result.json` and `report.html`. |
 
@@ -169,10 +171,14 @@ A changed prompt or model needs a model trial: recordings cannot show the
 new behavior. `code-review-eval-required` marks changes under
 `plugins/code-review/` except `tests/`, where the
 [maintainer's code-review eval](../CLAUDE.md#code-review-eval) is mandatory.
-`model-trial-recommended` is a path-based flag. Read the diff to determine
-whether the [Plan Review eval](../CLAUDE.md#plan-review-eval) or its reviewer
-comparison is required. OMP-only source changes do not trigger the mandatory
-Claude Code review eval.
+`plan-review-eval-required` marks changes under `omp/native/plan-review/`
+except `tests/`, where the
+[maintainer's Plan Review replay](../CLAUDE.md#plan-review-eval) is mandatory.
+Read the diff to determine whether its reviewer comparison is also required;
+a change to the `advisor` model recommended in `docs/oh-my-pi.md` or
+`docs/plugins/plan-review.md` requires it too.
+`model-trial-recommended` is a path-based suggestion. OMP-only source changes
+do not trigger the mandatory Claude Code review eval.
 
 ### Readiness and additional recordings
 
@@ -198,21 +204,49 @@ To add a control:
 
 1. Add a `controls` row to the [trusted index](../scripts/l0_recordings/index.json)
    with `id`, `module`, `driver`, `decide`, `entrypoint`, `source`, `criterion`,
-   `does_not_prove` and `known_gaps`. If none of the existing drivers can
-   replay the control, add a new driver.
-2. Create synthetic `error` and `control` recordings and add them to the
-   index with each file's exact-byte `sha256` and expected observation.
-   Keep the expectations in the index.
-3. Add a test with a bad-code variant that the replay catches.
+   `does_not_prove` and `known_gaps`. `module` must be a name in `MODULES` of
+   [`l0_select.py`](../scripts/l0_select.py), or no changed path selects the
+   control. If none of the existing drivers can replay the control, add a new
+   driver.
+2. Create synthetic `error` and `control` recordings and add an entry for
+   each to `recordings` in the index. Keep the expectations in the index.
+3. Add a test with a bad-code variant that the replay catches, then run
+   the tests CI runs. They need the same Bun and OMP installation as the Plan
+   Review control:
+
+   ```sh
+   python3 -m unittest discover -s scripts -p 'test_av_*.py'
+   ```
+
+An entry in `recordings` has exactly these fields:
+
+| Field | Value |
+|---|---|
+| `control` | ID of the control it belongs to |
+| `variant` | `error` (should be rejected) or `control` (should be accepted) |
+| `edition` | `omp` |
+| `path` | Path of the recording file, relative to the directory of `index.json` |
+| `sha256` | SHA-256 of the file's exact bytes |
+| `consent` | `public` or `local_only` |
+| `expected` | Expected observation: an object with exactly `decision` (`accept` or `reject`), `state` and `visible` (both objects) |
+
+The recording file is a JSON object with `kind: "l0_recording"`,
+`schema_version: 1`, `control`, `variant` and `edition` equal to its entry,
+and `input`, whose shape depends on the driver. The public recordings also
+note where the pattern comes from in `source`. See
+[`qa.skip.error.json`](../scripts/l0_recordings/qa.skip.error.json) for an
+example.
 
 If a fix and its replay land separately, whichever change merges second
 must reconcile the recording, `known_gaps` entry and bad-code test with the
 merged behavior.
 
 Keep private recordings outside the repository. Supply them only with
-`--recordings DIR`, whose `index.json` uses `kind: "l0_index"`,
-`schema_version: 1` and `controls: []`. The extra recordings extend existing
-controls; they cannot define new ones. Mark private entries `local_only`.
+`--recordings DIR`, whose `index.json` has exactly `kind: "l0_index"`,
+`schema_version: 1`, `controls: []` and `recordings`, a list of the entries
+described above with paths relative to `DIR`. The extra recordings extend
+existing controls; they cannot define new ones. Set `consent: "local_only"`
+on private entries.
 L0 requires both a blocked route diagnostic and an offline boundary that it
 establishes and verifies itself: Seatbelt on macOS or a libseccomp socket
 filter on Linux. Use the `sandbox-exec` command above on macOS or the

@@ -7,7 +7,6 @@ import platform
 import socket
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 from collections.abc import Callable
@@ -31,6 +30,7 @@ from l0_replay import (
     omp_modules,
     replay,
     resolve_revision,
+    snapshot_modules,
     trusted_scripts,
     verify_trusted,
 )
@@ -42,6 +42,7 @@ STATUSES = {"pass": "PASS", "fail": "FAIL", "gap": "INCOMPLETE"}
 _MODEL_REASONS = {
     "code-review-eval-required": "maintainer's code-review eval required",
     "model-trial-recommended": "model trial recommended; check the diff for mandatory evals",
+    "plan-review-eval-required": "maintainer's Plan Review replay required; check the diff for the reviewer comparison",
 }
 
 
@@ -56,8 +57,8 @@ def network() -> str:
 
 
 def _compare(repo: Path, work: Path, base_rev: str | None, head_rev: str | None) -> tuple[Tree, Tree, list[str]]:
-    base = resolve_revision(repo, base_rev) if base_rev is not None else default_base(repo)
     head = resolve_revision(repo, "HEAD" if head_rev is None else head_rev)
+    base = resolve_revision(repo, base_rev) if base_rev is not None else default_base(repo, head)
     baseline = export_tree(repo, work, "baseline", base)
     candidate = export_tree(repo, work, "candidate", head, worktree=head_rev is None)
     changed = sorted(path for path in baseline.files.keys() | candidate.files.keys()
@@ -107,36 +108,69 @@ def _tree_row(tree: Tree, dirty: bool) -> dict:
     return {"id": tree.id, "revision": tree.revision, "tree_sha256": tree.sha256, "dirty": dirty}
 
 
-def _print(summary: dict, out: Path) -> None:
+def _terminal(text: str) -> str:
+    if text.isprintable():
+        return text
+    return "".join(char if char.isprintable() else ascii(char)[1:-1] for char in text)
+
+
+def _print_failures(runs: list[Run]) -> None:
+    failed = [run for run in runs if run.replay["status"] == "fail"]
+    if not failed:
+        return
+
+    print("\nFailures:")
+    for run in failed:
+        label = f"{run.control['id']} ({run.arm})"
+        if error := run.replay.get("error"):
+            print(_terminal(f"  {label}: {error}"))
+            continue
+
+        for row in run.replay["observations"]:
+            if row["match"]:
+                continue
+            if row["error"] is not None:
+                detail = row["error"]
+            elif row["expected"] is None:
+                detail = "observation mismatch (details withheld)"
+            else:
+                expected = encode(row["expected"]).decode()
+                observed = encode(row["observed"]).decode()
+                detail = f"expected {expected}, observed {observed}"
+            print(_terminal(f"  {label}: {row['recording']}: {detail}"))
+
+
+def _print(summary: dict, out: Path, runs: list[Run]) -> None:
     hardware = summary["hardware"]
-    print(f"L0 {summary['outcome']} · baseline {summary['base']['revision']} · "
-          f"candidate {summary['candidate']['revision']} ({summary['candidate']['id']})")
-    print(f"Model calls: 0 · inference cost: 0 · network: {summary['network']} · "
-          f"{summary['elapsed_s']:.2f} s on {hardware['platform']}, {hardware['machine']}, "
-          f"{hardware['cpu_count']} CPUs, Python {hardware['python']}")
+    print(_terminal(f"L0 {summary['outcome']} · baseline {summary['base']['revision']} · "
+                    f"candidate {summary['candidate']['revision']} ({summary['candidate']['id']})"))
+    print(_terminal(f"Model calls: 0 · inference cost: 0 · network: {summary['network']} · "
+                    f"{summary['elapsed_s']:.2f} s on {hardware['platform']}, {hardware['machine']}, "
+                    f"{hardware['cpu_count']} CPUs, Python {hardware['python']}"))
     print("\nModules (both arms):")
     for item in summary["modules"]:
         target = "within target" if item["within_target"] else "over target"
-        print(f"  {item['module']}: {item['elapsed_s']:.2f} s / {item['target_s']} s ({target})")
+        print(_terminal(f"  {item['module']}: {item['elapsed_s']:.2f} s / {item['target_s']} s ({target})"))
     print("\nControls (baseline → candidate):")
     for item in summary["controls"]:
-        print(f"  {item['id']}: {item['baseline']} → {item['candidate']} ({item['elapsed_s']:.2f} s)")
+        print(_terminal(f"  {item['id']}: {item['baseline']} → {item['candidate']} ({item['elapsed_s']:.2f} s)"))
+    _print_failures(runs)
     print("\nSkipped:")
     for item in summary["skipped"]:
-        print(f"  {item['control']}: {item['reason']}")
+        print(_terminal(f"  {item['control']}: {item['reason']}"))
     print("\nNot checked:")
     for item in summary["not_checked"]:
         arm = f" ({item['arm']})" if "arm" in item else ""
-        print(f"  {item['control']}{arm}: {item['code']} — {item['detail']}")
+        print(_terminal(f"  {item['control']}{arm}: {item['code']} — {item['detail']}"))
     if summary["model_trial"]:
-        print("\nNeeds a model trial (recordings do not show how a changed prompt behaves):")
+        print("\nNeeds a maintainer eval or a model trial (recordings do not show how a changed prompt behaves):")
         for item in summary["model_trial"]:
-            print(f"  {item['path']}: {_MODEL_REASONS[item['reason']]}")
+            print(_terminal(f"  {item['path']}: {_MODEL_REASONS[item['reason']]}"))
     if summary["rules_changed"]:
         print("\nChanged replay rules (this run used the trusted copy next to the script):")
         for path in summary["rules_changed"]:
-            print(f"  {path}")
-    print(f"\nResult: {out / summary['result']}\nReport: {out / summary['report']}")
+            print(_terminal(f"  {path}"))
+    print(f"\nResult: {_terminal(str(out / summary['result']))}\nReport: {_terminal(str(out / summary['report']))}")
 
 
 def _run(args: argparse.Namespace, clock: Callable[[], float], recording_timeout_s: float | None) -> int:
@@ -176,11 +210,12 @@ def _run(args: argparse.Namespace, clock: Callable[[], float], recording_timeout
         selected = requested or set(affected)
         chosen = [row for row in controls if row["id"] in selected]
         recordings = Recordings({cid: [row for row in rows if row.control == cid] for cid in selected}, index_sha)
+        modules_before = snapshot_modules(modules) if chosen else None
         frozen = prepare(out, base, candidate, chosen, recordings, harness_version(modules))
         started_at = stamp()
         runs, timings = _run_replays(base, candidate, chosen, recordings, work)
         ended_at = stamp()
-        verify_trusted(SCRIPTS, trusted)
+        verify_trusted(SCRIPTS, trusted, modules_before)
         series = finish(out, frozen, runs, started_at, ended_at)
 
     control_rows, not_checked = _control_rows(chosen, runs)
@@ -208,7 +243,7 @@ def _run(args: argparse.Namespace, clock: Callable[[], float], recording_timeout
         "result": "result.json", "report": "report.html",
     }
     (out / "l0.json").write_bytes(encode(summary))
-    _print(summary, out)
+    _print(summary, out, runs)
     return 0 if outcome == "PASS" else 1
 
 
@@ -235,8 +270,8 @@ def main(
         print(encode({"kind": "l0_controls", "schema_version": 1,
                       "controls": [{key: row[key] for key in fields}
                                    for row in sorted(controls, key=lambda row: row["id"])]}).decode("utf-8"))
-    except (OSError, ValueError, RuntimeError, tarfile.TarError, subprocess.SubprocessError) as error:
-        print(f"L0: {error}", file=sys.stderr)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"L0: {_terminal(str(error))}", file=sys.stderr)
         return 2
     return 0
 

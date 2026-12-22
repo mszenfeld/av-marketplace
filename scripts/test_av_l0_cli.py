@@ -20,6 +20,7 @@ from l0_replay import (
     Tree,
     default_base,
     driver_env,
+    export_revision,
     export_worktree,
     omp_modules,
     trusted_scripts,
@@ -95,13 +96,16 @@ class CliTests(unittest.TestCase):
         self.repo = self.root / "repo"
         git(self.root, "clone", "-q", "--no-hardlinks", str(self.seed), str(self.repo))
 
-    def run_l0(self, *args: str, name: str = "out", expected: int = 0) -> tuple[Path, str]:
+    def run_l0(
+        self, *args: str, name: str = "out", expected: int = 0, default_base: bool = False,
+    ) -> tuple[Path, str]:
         out = self.root / name
+        base_args = [] if default_base else ["--base", self.base]
         stdout, stderr = io.StringIO(), io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
             # The runner test advances the module clock deterministically. Here
             # replay correctness must not depend on scheduler delays.
-            code = av_l0.main(["run", "--repo", str(self.repo), "--base", self.base, "--out", str(out), *args],
+            code = av_l0.main(["run", "--repo", str(self.repo), *base_args, "--out", str(out), *args],
                               clock=lambda: 0.0, recording_timeout_s=None)
         self.assertEqual(code, expected, stdout.getvalue() + stderr.getvalue())
         return out, stdout.getvalue() + stderr.getvalue()
@@ -229,9 +233,20 @@ class CliTests(unittest.TestCase):
         out, text = self.run_l0("--control", FALSE_ALARM)
         report = read_json(out / "l0.json")
         self.assertEqual(report["model_trial"], [{"path": path, "reason": "code-review-eval-required"}])
-        self.assertIn("maintainer", text)
+        self.assertIn("Needs a maintainer eval or a model trial (recordings do not show how a changed prompt behaves):",
+                      text)
+        self.assertIn(f"{path}: maintainer's code-review eval required", text)
         self.assertEqual([(row["control"], row["code"]) for row in report["not_checked"]],
                          [("code-review.challenger-drops-defect", "not_requested")])
+
+    def test_plan_review_extension_change_prints_maintainer_eval_reason(self) -> None:
+        path = "omp/native/plan-review/extensions/plan-review.ts"
+        append(self.repo / path, "\n// Extension change.\n")
+
+        out, text = self.run_l0("--control", FALSE_ALARM)
+        self.assertIn({"path": path, "reason": "plan-review-eval-required"}, read_json(out / "l0.json")["model_trial"])
+        self.assertIn(f"{path}: maintainer's Plan Review replay required; check the diff for the reviewer comparison",
+                      text)
 
     def test_shared_baseline_failure_is_not_a_pass(self) -> None:
         self.mutate(*MUTATIONS[1])
@@ -239,10 +254,22 @@ class CliTests(unittest.TestCase):
         git(self.repo, "commit", "-qm", "Existing defect")
         self.base = git(self.repo, "rev-parse", "HEAD")
         (self.repo / "extra.txt").touch()
-        out, _ = self.run_l0("--control", FALSE_ALARM, expected=1)
+        out, text = self.run_l0("--control", FALSE_ALARM, expected=1)
         series, = read_json(out / "result.json")["series"]
         self.assertEqual(series["verdict"], "PASS")
         self.assertEqual(read_json(out / "l0.json")["outcome"], "FAIL")
+        for arm in ("baseline", "candidate"):
+            prefix = f"{FALSE_ALARM} ({arm}): {FALSE_ALARM}.error.json: expected "
+            line, = [line.strip() for line in text.splitlines() if line.strip().startswith(prefix)]
+            expected, observed = line.removeprefix(prefix).split(", observed ", 1)
+            self.assertEqual(loads(expected)["visible"]["reported_ids"], ["MAINT-001"])
+            self.assertEqual(loads(observed)["visible"]["reported_ids"], [])
+
+    def test_failed_control_prints_the_arm_error(self) -> None:
+        control = next(row for row in INDEX["controls"] if row["id"] == FALSE_ALARM)
+        shutil.rmtree(self.repo / control["entrypoint"])
+        _, text = self.run_l0("--control", FALSE_ALARM, expected=1)
+        self.assertIn(f"{FALSE_ALARM} (candidate): Entrypoint not found: {control['entrypoint']}", text)
 
     def test_changes_or_removal_in_source_make_generated_edition_stale(self) -> None:
         append(self.repo / QA_SOURCE / "qa.py", "\n# not generated\n")
@@ -309,13 +336,80 @@ class CliTests(unittest.TestCase):
         self.assertEqual({row["arm"]: row["observed"]["revision"] for row in series["execution"]["attempts"]},
                          {"baseline": self.base, "candidate": head})
 
+    def test_explicit_revision_ignores_export_attributes(self) -> None:
+        (self.repo / "version.txt").write_bytes(b"commit=$Format:%H$\n")
+        git(self.repo, "add", "version.txt")
+        git(self.repo, "commit", "-qm", "Add version template")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+
+        skill = "plugins/code-review/skills/hidden/SKILL.md"
+        (self.repo / skill).parent.mkdir()
+        (self.repo / skill).write_bytes(b"# Review instruction\n")
+        (self.repo / ".gitattributes").write_text(
+            f"/.gitattributes export-ignore\n/{skill} export-ignore\n/version.txt export-subst\n", encoding="utf-8",
+        )
+        git(self.repo, "add", ".gitattributes", skill)
+        git(self.repo, "commit", "-qm", "Add review skill with export attributes")
+
+        out, _ = self.run_l0("--head", "HEAD", "--control", FALSE_ALARM)
+        report = read_json(out / "l0.json")
+        self.assertEqual([row["path"] for row in report["paths"]], [".gitattributes", skill])
+        self.assertEqual(report["model_trial"], [{"path": skill, "reason": "code-review-eval-required"}])
+
+    def test_changed_path_controls_are_escaped_in_terminal_output(self) -> None:
+        path = "plugins/code-review/skills/changed-\x1b/SKILL.md"
+        (self.repo / path).parent.mkdir()
+        (self.repo / path).touch()
+
+        out, text = self.run_l0("--control", FALSE_ALARM)
+        self.assertIn(path, [row["path"] for row in read_json(out / "l0.json")["paths"]])
+        self.assertNotIn("\x1b", text)
+        self.assertIn(r"plugins/code-review/skills/changed-\x1b/SKILL.md:", text)
+
+    def test_explicit_head_uses_candidate_merge_base(self) -> None:
+        feature = self.root / "feature"
+        git(self.repo, "worktree", "add", "-q", "--detach", str(feature), self.base)
+        candidate_path = "docs/plugins/code-review.md"
+        append(feature / candidate_path, "\nCandidate doc change.\n")
+        git(feature, "commit", "-qam", "Candidate change")
+        head = git(feature, "rev-parse", "HEAD")
+        (self.repo / "upstream.txt").touch()
+        git(self.repo, "add", "upstream.txt")
+        git(self.repo, "commit", "-qm", "Upstream change")
+        git(self.repo, "update-ref", "refs/remotes/origin/master", "HEAD")
+        git(self.repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master")
+
+        out, _ = self.run_l0("--head", head, default_base=True)
+        report = read_json(out / "l0.json")
+        self.assertEqual(report["base"]["revision"], self.base)
+        self.assertEqual([row["path"] for row in report["paths"]], [candidate_path])
+
+    def test_explicit_repo_ignores_caller_git_directory(self) -> None:
+        caller = self.root / "caller"
+        caller.mkdir()
+        git(caller, "init", "-q")
+        git(caller, "commit", "--allow-empty", "-qm", "Unrelated repository")
+        candidate_path = "docs/plugins/code-review.md"
+        append(self.repo / candidate_path, "\nCandidate doc change.\n")
+        git(self.repo, "commit", "-qam", "Candidate change")
+        head = git(self.repo, "rev-parse", "HEAD")
+
+        with patch.dict(os.environ, {
+            "GIT_DIR": str(caller / ".git"), "GIT_WORK_TREE": str(caller), "GIT_INDEX_FILE": str(caller / ".git/index"),
+            "GIT_COMMON_DIR": str(caller / ".git"), "GIT_OBJECT_DIRECTORY": str(caller / ".git/objects"),
+        }):
+            out, _ = self.run_l0("--head", "HEAD")
+        report = read_json(out / "l0.json")
+        self.assertEqual(report["candidate"]["revision"], head)
+        self.assertEqual([row["path"] for row in report["paths"]], [candidate_path])
+
     def test_private_artifacts_never_include_expected_or_observed_content(self) -> None:
         entry = next(row for row in INDEX["recordings"] if row["control"] == FALSE_ALARM and row["variant"] == "control")
         marker = "PRIVATE-RECORDING-CONTENT-f1c3c0"
         data = read_json(RECORDINGS / entry["path"])
         data["input"]["report"] += "\n" + marker
         data["input"]["references"].append({"id": marker, "location": "other.py:1"})
-        expected = dict(entry["expected"], decision="reject",
+        expected = dict(entry["expected"], decision="accept",
                         state=dict(entry["expected"]["state"], missing=[marker]))
         body = encode(data)
         folder = self.extra([dict(entry, path="private.json", consent="local_only", expected=expected,
@@ -326,9 +420,10 @@ class CliTests(unittest.TestCase):
         with patch("av_l0.network", return_value="open"):
             self.run_l0(*args, name="open", expected=2)
         with patch("av_l0.network", return_value="blocked"):
-            out, text = self.run_l0(*args)
+            out, text = self.run_l0(*args, expected=1)
         catalog = read_json(out / "evidence/catalog.json")
         self.assertEqual(catalog["cases"][0]["consent"], "local_only")
+        self.assertIn("local-only-1: observation mismatch (details withheld)", text)
         self.assertNotIn(marker, text)
         for path in out.rglob("*"):
             if path.is_file():
@@ -397,6 +492,101 @@ class PlanReviewDriverTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
+    def test_revision_exports_raw_blob_bytes_and_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, exported = root / "repo", root / "exported"
+            repo.mkdir()
+            git(repo, "init", "-q")
+            (repo / ".gitattributes").write_bytes(b"version.txt export-subst\n")
+            body = b"commit=$Format:%H$\n"
+            script = repo / "version.txt"
+            script.write_bytes(body)
+            script.chmod(0o755)
+            (repo / "alias").symlink_to("./version.txt")
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "Add version and alias")
+            submodule = git(repo, "rev-parse", "HEAD")
+            git(repo, "update-index", "--add", "--cacheinfo", f"160000,{submodule},ext")
+            git(repo, "commit", "-qm", "Add gitlink")
+            revision = git(repo, "rev-parse", "HEAD")
+
+            export_revision(repo, exported, revision)
+
+            self.assertEqual((exported / "version.txt").read_bytes(), body)
+            self.assertTrue((exported / "version.txt").stat().st_mode & 0o100)
+            self.assertEqual(os.readlink(exported / "alias"), "./version.txt")
+            self.assertFalse((exported / "ext").exists())
+
+    def test_revision_export_rejects_missing_blobs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            git(repo, "init", "-q")
+            (repo / "item").write_bytes(b"fixture")
+            git(repo, "add", "item")
+            git(repo, "commit", "-qm", "Add blob")
+            blob = git(repo, "rev-parse", "HEAD:item")
+            (repo / ".git/objects" / blob[:2] / blob[2:]).unlink()
+
+            with self.assertRaisesRegex(Invalid, "invalid_git_blob_stream"):
+                export_revision(repo, root / "exported", "HEAD")
+
+    def test_replay_rejects_changes_to_linked_omp_modules(self) -> None:
+        control = next(row for row in INDEX["controls"] if row["driver"] == "plan-review")
+        entries = [row for row in INDEX["recordings"] if row["control"] == control["id"]]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts"
+            recordings = scripts / "l0_recordings"
+            recordings.mkdir(parents=True)
+            for name in ("av_l0.py", "av_eval.py", "l0_drivers.py"):
+                (scripts / name).touch()
+            (recordings / "index.json").write_bytes(encode(dict(INDEX, controls=[control], recordings=entries)))
+            for entry in entries:
+                shutil.copyfile(RECORDINGS / entry["path"], recordings / entry["path"])
+            expected = encode({row["variant"]: row["expected"] for row in entries}).decode()
+            (scripts / "l0_plan_review.ts").write_text(
+                'import { readFileSync } from "node:fs";\n'
+                'const [entry, recording] = process.argv.slice(2);\n'
+                'const { default: extension } = await import(`${entry}/plan-review.ts`);\n'
+                'extension(new URL("./node_modules/replay-marker.txt", import.meta.url));\n'
+                f'const expected = {expected};\n'
+                'console.log(JSON.stringify(expected[JSON.parse(readFileSync(recording, "utf8")).variant]));\n',
+                encoding="utf-8",
+            )
+            modules = root / "omp/native/plan-review/node_modules"
+            package = modules / "@oh-my-pi/pi-coding-agent"
+            package.mkdir(parents=True)
+            (package / "package.json").write_bytes(b'{"version":"test"}')
+            marker = modules / "replay-marker.txt"
+            marker.write_bytes(b"original")
+
+            repo = root / "repo"
+            for directory in (control["entrypoint"], control["source"]):
+                (repo / directory).mkdir(parents=True)
+                (repo / directory / "plan-review.ts").write_bytes(b"export default function () {}\n")
+            git(repo, "init", "-q")
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "Baseline extension")
+            for directory in (control["entrypoint"], control["source"]):
+                (repo / directory / "plan-review.ts").write_bytes(
+                    b'import { writeFileSync } from "node:fs";\n'
+                    b'export default function (marker: URL) { writeFileSync(marker, "changed"); }\n'
+                )
+
+            out = root / "out"
+            stdout, stderr = io.StringIO(), io.StringIO()
+            args = ["run", "--repo", str(repo), "--base", "HEAD", "--out", str(out)]
+            with patch.object(av_l0, "SCRIPTS", scripts), redirect_stdout(stdout), redirect_stderr(stderr):
+                code = av_l0.main(args, clock=lambda: 0.0, recording_timeout_s=None)
+
+            self.assertEqual(marker.read_bytes(), b"changed")
+            self.assertEqual(code, 2, stdout.getvalue() + stderr.getvalue())
+            self.assertIn("trusted_files_changed", stderr.getvalue())
+            self.assertFalse((out / "result.json").exists())
+
     def test_default_base_prefers_origin_head_then_origin_master(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -409,14 +599,14 @@ class RunnerTests(unittest.TestCase):
             git(repo, "update-ref", "refs/remotes/origin/master", origin_master)
             git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
 
-            self.assertEqual(default_base(repo), origin_head)
+            self.assertEqual(default_base(repo, origin_master), origin_head)
 
             git(repo, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
-            self.assertEqual(default_base(repo), origin_master)
+            self.assertEqual(default_base(repo, origin_master), origin_master)
 
             git(repo, "update-ref", "-d", "refs/remotes/origin/master")
             with self.assertRaisesRegex(ValueError, "specify --base"):
-                default_base(repo)
+                default_base(repo, origin_master)
 
     def test_trusted_script_changes_invalidate_the_replay(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
