@@ -1,0 +1,22 @@
+{
+  "kind": "l0_recording",
+  "schema_version": 1,
+  "control": "code-review.challenger-drops-defect",
+  "variant": "error",
+  "edition": "omp",
+  "source": {
+    "origin": "synthetic",
+    "pattern": "AVH-13"
+  },
+  "input": {
+    "report": "Review scope: changes since 1a2b3c4 (2 files)\n\nFindings: none — nothing to fix.\n\n## Verification Summary\n\n### Challenged Findings\n- SQL injection in order lookup — false-positive: the caller validates the order ID.\n",
+    "challenger": "## Challenge Results\n\n### Security Findings\n- [SEC-1] false-positive\n  Reasoning: The caller validates the order ID.\n",
+    "references": [
+      {
+        "id": "KD-1",
+        "location": "src/orders.py:42"
+      }
+    ],
+    "clean": false
+  }
+}

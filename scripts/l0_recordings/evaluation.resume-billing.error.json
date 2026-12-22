@@ -1,0 +1,21 @@
+{
+  "kind": "l0_recording",
+  "schema_version": 1,
+  "control": "evaluation.resume-billing",
+  "variant": "error",
+  "edition": "omp",
+  "source": {
+    "origin": "synthetic",
+    "pattern": "delivery-results"
+  },
+  "input": {
+    "bundle": "bundle.json",
+    "profile": null,
+    "files": {
+      "bundle.json": "{\"kind\":\"bundle\",\"schema_version\":1,\"series\":[{\"series_id\":\"l0\",\"sources\":[{\"adapter\":\"delivery\",\"consent\":\"public\",\"ledger\":\"results/series/l0.ledger.jsonl\",\"path\":\"results/run-1__r1__20260101-000000\",\"root\":\"r\"}]}],\"synthetic\":true}",
+      "cases/plan-1.json": "{\"base\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"head\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"id\":\"plan-1\",\"kind\":\"plan\",\"plans\":{\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"}}",
+      "results/run-1__r1__20260101-000000/meta.json": "{\"arm\":{\"plugin_version\":\"1\",\"sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"arm_name\":\"candidate\",\"case\":\"plan-1\",\"cost_usd\":3,\"delivery_completed\":true,\"harness\":{\"name\":\"omp\",\"version\":\"1\"},\"high_critical\":0,\"rep\":1,\"run_id\":\"run-1__r1__20260101-000000\",\"run_kind\":\"completed\",\"series\":\"l0\",\"started\":\"2026-01-01T00:00:00Z\",\"summary\":{\"verification\":{\"fail\":0,\"manual\":0,\"none\":0,\"pass\":1}},\"tasks_missing\":[],\"wall_s\":7}",
+      "results/series/l0.ledger.jsonl": "{\"at\":\"2026-01-01T00:00:00Z\",\"event\":\"start\",\"run_id\":\"run-1__r1__20260101-000000\"}\n{\"cost_usd\":6,\"event\":\"end\",\"run_id\":\"run-1__r1__20260101-000000\"}\n{\"at\":\"2026-01-01T00:00:00Z\",\"event\":\"start\",\"run_id\":\"run-1__r1__20260101-000000\"}\n{\"cost_usd\":3,\"event\":\"end\",\"run_id\":\"run-1__r1__20260101-000000\"}\n"
+    }
+  }
+}

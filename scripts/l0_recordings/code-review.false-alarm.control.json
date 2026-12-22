@@ -1,0 +1,17 @@
+{
+  "kind": "l0_recording",
+  "schema_version": 1,
+  "control": "code-review.false-alarm",
+  "variant": "control",
+  "edition": "omp",
+  "source": {
+    "origin": "synthetic",
+    "pattern": "AVH-13"
+  },
+  "input": {
+    "report": "Review scope: changes since 1a2b3c4 (2 files)\n\nFindings: none — nothing to fix.\n\n## Verification Summary\n\n### Challenged Findings\n- Function is too long — false-positive: the changed line does not make the function harder to maintain.\n",
+    "challenger": "## Challenge Results\n\n### Maintainability Findings\n- [MAINT-1] false-positive\n  Reasoning: The diff does not make maintenance harder.\n",
+    "references": [],
+    "clean": true
+  }
+}

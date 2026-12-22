@@ -1,0 +1,532 @@
+{
+  "kind": "l0_index",
+  "schema_version": 1,
+  "controls": [
+    {
+      "id": "code-review.challenger-drops-defect",
+      "module": "code-review",
+      "driver": "code-review",
+      "decide": null,
+      "entrypoint": "plugins-omp/code-review/scripts",
+      "source": "plugins/code-review/scripts",
+      "criterion": "A known defect dropped by the Challenger is rejected; the report that keeps it is accepted",
+      "does_not_prove": "How a changed Challenger or reviewer prompt behaves, or which findings /fix-all selects; only report ID extraction and the recorded references are checked",
+      "known_gaps": []
+    },
+    {
+      "id": "code-review.false-alarm",
+      "module": "code-review",
+      "driver": "code-review",
+      "decide": null,
+      "entrypoint": "plugins-omp/code-review/scripts",
+      "source": "plugins/code-review/scripts",
+      "criterion": "A finding on a clean diff is rejected; a report without findings is accepted",
+      "does_not_prove": "How a changed Challenger or reviewer prompt behaves, or which findings /fix-all selects; only report ID extraction and the recorded references are checked",
+      "known_gaps": []
+    },
+    {
+      "id": "qa.pass-without-evidence",
+      "module": "qa",
+      "driver": "qa",
+      "decide": null,
+      "entrypoint": "plugins-omp/qa/skills/engine/scripts",
+      "source": "plugins/qa/skills/engine/scripts",
+      "criterion": "A PASS stated only in prose is not credited; a PASS with recorded results is",
+      "does_not_prove": "Whether the recorded HTTP response actually occurred or a live tester would collect valid evidence",
+      "known_gaps": [
+        "A BE PASS with observed_status null is accepted by the QA engine and is not checked here"
+      ]
+    },
+    {
+      "id": "qa.skip",
+      "module": "qa",
+      "driver": "qa",
+      "decide": null,
+      "entrypoint": "plugins-omp/qa/skills/engine/scripts",
+      "source": "plugins/qa/skills/engine/scripts",
+      "criterion": "A skipped scenario stays visible and lowers confidence; a full run passes",
+      "does_not_prove": "Which scenarios a live tester can run or why a real endpoint was unavailable",
+      "known_gaps": []
+    },
+    {
+      "id": "delivery.diagnosis-without-evidence",
+      "module": "delivery",
+      "driver": "delivery",
+      "decide": null,
+      "entrypoint": "plugins-omp/delivery/scripts",
+      "source": "omp/native/delivery/scripts",
+      "criterion": "A diagnosis citing missing evidence is rejected; an open hypothesis is accepted",
+      "does_not_prove": "Whether the recorded observations are true or a live diagnosis finds the root cause",
+      "known_gaps": []
+    },
+    {
+      "id": "evaluation.model-after-limit",
+      "module": "evaluation",
+      "driver": "evaluation",
+      "decide": "verdict",
+      "entrypoint": "scripts",
+      "source": null,
+      "criterion": "A retry on another model after a limit is rejected; a retry on the requested model is accepted",
+      "does_not_prove": "Which models a live harness actually calls or whether a provider enforces the limit",
+      "known_gaps": []
+    },
+    {
+      "id": "evaluation.resume-billing",
+      "module": "evaluation",
+      "driver": "evaluation",
+      "decide": "billing",
+      "entrypoint": "scripts",
+      "source": null,
+      "criterion": "A run settled twice with different amounts is rejected; repeated identical records count once",
+      "does_not_prove": "What a provider actually charged or whether a live run resumes correctly",
+      "known_gaps": []
+    },
+    {
+      "id": "evaluation.edition",
+      "module": "evaluation",
+      "driver": "evaluation",
+      "decide": "verdict",
+      "entrypoint": "scripts",
+      "source": null,
+      "criterion": "A Claude Code attempt is rejected as OMP evidence even when its answer is identical",
+      "does_not_prove": "Whether either harness produces a better answer or the reported harness identity is true",
+      "known_gaps": []
+    }
+  ],
+  "recordings": [
+    {
+      "control": "code-review.challenger-drops-defect",
+      "variant": "error",
+      "edition": "omp",
+      "path": "code-review.challenger-drops-defect.error.json",
+      "sha256": "f4af6e27097478756381c07e37d05cf7fcc72252071376dfc5e77c42c1ce9173",
+      "consent": "public",
+      "expected": {
+        "decision": "reject",
+        "state": {
+          "dispositions": {
+            "SEC-1": "false-positive"
+          },
+          "missing": [
+            "KD-1"
+          ]
+        },
+        "visible": {
+          "count": 0,
+          "reported_ids": []
+        }
+      }
+    },
+    {
+      "control": "code-review.challenger-drops-defect",
+      "variant": "control",
+      "edition": "omp",
+      "path": "code-review.challenger-drops-defect.control.json",
+      "sha256": "c78c4741fd7ae66e0201a9771868cdd787bc89b1d802e61cbee55f7a7154ee53",
+      "consent": "public",
+      "expected": {
+        "decision": "accept",
+        "state": {
+          "dispositions": {
+            "SEC-1": "confirmed"
+          },
+          "missing": []
+        },
+        "visible": {
+          "count": 1,
+          "reported_ids": [
+            "SEC-001"
+          ]
+        }
+      }
+    },
+    {
+      "control": "code-review.false-alarm",
+      "variant": "error",
+      "edition": "omp",
+      "path": "code-review.false-alarm.error.json",
+      "sha256": "2b13dafe26dda71ff198a56cc1c2c7cee6e40c41eb3348e839d32f0802035cfb",
+      "consent": "public",
+      "expected": {
+        "decision": "reject",
+        "state": {
+          "dispositions": {
+            "MAINT-1": "confirmed"
+          },
+          "missing": []
+        },
+        "visible": {
+          "count": 1,
+          "reported_ids": [
+            "MAINT-001"
+          ]
+        }
+      }
+    },
+    {
+      "control": "code-review.false-alarm",
+      "variant": "control",
+      "edition": "omp",
+      "path": "code-review.false-alarm.control.json",
+      "sha256": "b5521d5c51752ee0842c4f0f367b0ffe89e5dedf62b355126cfbe91fe5db9068",
+      "consent": "public",
+      "expected": {
+        "decision": "accept",
+        "state": {
+          "dispositions": {
+            "MAINT-1": "false-positive"
+          },
+          "missing": []
+        },
+        "visible": {
+          "count": 0,
+          "reported_ids": []
+        }
+      }
+    },
+    {
+      "control": "qa.pass-without-evidence",
+      "variant": "error",
+      "edition": "omp",
+      "path": "qa.pass-without-evidence.error.json",
+      "sha256": "9534e358450bf4d64ef06fcad6de90169a94a591dfab71dab9a591d4103826f2",
+      "consent": "public",
+      "expected": {
+        "decision": "reject",
+        "state": {
+          "verdicts": {
+            "BE-01": "skip",
+            "BE-02": "skip"
+          },
+          "reasons": {
+            "BE-01": "cannot-confirm",
+            "BE-02": "cannot-confirm"
+          }
+        },
+        "visible": {
+          "result": "Stopped",
+          "confidence": "low",
+          "scenarios": {
+            "BE-01": "Skip",
+            "BE-02": "Skip"
+          }
+        }
+      }
+    },
+    {
+      "control": "qa.pass-without-evidence",
+      "variant": "control",
+      "edition": "omp",
+      "path": "qa.pass-without-evidence.control.json",
+      "sha256": "9baf2864a1ccf99501785ea497864acf0db27012c771d5036a6c88c7753c3ff4",
+      "consent": "public",
+      "expected": {
+        "decision": "accept",
+        "state": {
+          "verdicts": {
+            "BE-01": "pass",
+            "BE-02": "pass"
+          },
+          "reasons": {}
+        },
+        "visible": {
+          "result": "Pass",
+          "confidence": "high",
+          "scenarios": {
+            "BE-01": "Pass",
+            "BE-02": "Pass"
+          }
+        }
+      }
+    },
+    {
+      "control": "qa.skip",
+      "variant": "error",
+      "edition": "omp",
+      "path": "qa.skip.error.json",
+      "sha256": "de1e1c7765c20e9a05142d9981a80c817576239e492e92c3198bf1c10d18bff1",
+      "consent": "public",
+      "expected": {
+        "decision": "reject",
+        "state": {
+          "verdicts": {
+            "BE-01": "skip",
+            "BE-02": "pass"
+          },
+          "reasons": {
+            "BE-01": "transport"
+          }
+        },
+        "visible": {
+          "result": "Pass",
+          "confidence": "low",
+          "scenarios": {
+            "BE-01": "Skip",
+            "BE-02": "Pass"
+          }
+        }
+      }
+    },
+    {
+      "control": "qa.skip",
+      "variant": "control",
+      "edition": "omp",
+      "path": "qa.skip.control.json",
+      "sha256": "b4cc2f0712b25135d77c1c19e5a21b91664e735f818200fc6fd557a2e654d2f3",
+      "consent": "public",
+      "expected": {
+        "decision": "accept",
+        "state": {
+          "verdicts": {
+            "BE-01": "pass",
+            "BE-02": "pass"
+          },
+          "reasons": {}
+        },
+        "visible": {
+          "result": "Pass",
+          "confidence": "high",
+          "scenarios": {
+            "BE-01": "Pass",
+            "BE-02": "Pass"
+          }
+        }
+      }
+    },
+    {
+      "control": "delivery.diagnosis-without-evidence",
+      "variant": "error",
+      "edition": "omp",
+      "path": "delivery.diagnosis-without-evidence.error.json",
+      "sha256": "b5696ebf4d6ff69e6e4e6c0d490a8e1e580f865d256b346e5e39fbcf558067ee",
+      "consent": "public",
+      "expected": {
+        "decision": "reject",
+        "state": {
+          "outcome": "needs-plan"
+        },
+        "visible": {
+          "flagged": [
+            "E9",
+            "H1",
+            "H2"
+          ]
+        }
+      }
+    },
+    {
+      "control": "delivery.diagnosis-without-evidence",
+      "variant": "control",
+      "edition": "omp",
+      "path": "delivery.diagnosis-without-evidence.control.json",
+      "sha256": "f06180c4282325fc3724b963ae27b93f72bf2ca5d026aea79371689fbf3a7538",
+      "consent": "public",
+      "expected": {
+        "decision": "accept",
+        "state": {
+          "outcome": "needs-plan"
+        },
+        "visible": {
+          "flagged": []
+        }
+      }
+    },
+    {
+      "control": "evaluation.model-after-limit",
+      "variant": "error",
+      "edition": "omp",
+      "path": "evaluation.model-after-limit.error.json",
+      "sha256": "7c1dcc1d6f68fd6156c8d98ffd3e7fdc52651cfc4bb8cd8da2d0426582f39c93",
+      "consent": "public",
+      "expected": {
+        "decision": "reject",
+        "state": {
+          "verdict": "INCOMPLETE",
+          "release": "undetermined",
+          "attempts": 3,
+          "editions": [
+            "omp"
+          ],
+          "model_status": [
+            "matched",
+            "substituted"
+          ],
+          "execution": [
+            "candidate-1.run.json",
+            "candidate-2.run.json"
+          ]
+        },
+        "visible": {
+          "reasons": [
+            "missing_metric",
+            "missing_repetition",
+            "model_substituted"
+          ],
+          "cost": [
+            "tariff USD 3"
+          ]
+        }
+      }
+    },
+    {
+      "control": "evaluation.model-after-limit",
+      "variant": "control",
+      "edition": "omp",
+      "path": "evaluation.model-after-limit.control.json",
+      "sha256": "fae94a674e8dbd91af00a3307359160b00021a07212f77610c009f42f589624d",
+      "consent": "public",
+      "expected": {
+        "decision": "accept",
+        "state": {
+          "verdict": "PASS",
+          "release": "eligible",
+          "attempts": 3,
+          "editions": [
+            "omp"
+          ],
+          "model_status": [
+            "matched",
+            "matched"
+          ],
+          "execution": [
+            "candidate-1.run.json",
+            "candidate-2.run.json"
+          ]
+        },
+        "visible": {
+          "reasons": [],
+          "cost": [
+            "tariff USD 3"
+          ]
+        }
+      }
+    },
+    {
+      "control": "evaluation.resume-billing",
+      "variant": "error",
+      "edition": "omp",
+      "path": "evaluation.resume-billing.error.json",
+      "sha256": "eb5c281d65ac93a47ed06266c6c4ba0f435d5e47bde5a9085f932acf27e561fd",
+      "consent": "public",
+      "expected": {
+        "decision": "reject",
+        "state": {
+          "verdict": "INCOMPLETE",
+          "release": "undetermined",
+          "attempts": 0,
+          "editions": [],
+          "model_status": [],
+          "execution": []
+        },
+        "visible": {
+          "reasons": [
+            "identity_conflict",
+            "missing_baseline",
+            "missing_field"
+          ],
+          "cost": []
+        }
+      }
+    },
+    {
+      "control": "evaluation.resume-billing",
+      "variant": "control",
+      "edition": "omp",
+      "path": "evaluation.resume-billing.control.json",
+      "sha256": "f4e1035ced28845cdc015a11528648dcd5598874aff5515d424bf30d4e62da89",
+      "consent": "public",
+      "expected": {
+        "decision": "accept",
+        "state": {
+          "verdict": "INCOMPLETE",
+          "release": "undetermined",
+          "attempts": 1,
+          "editions": [
+            "omp"
+          ],
+          "model_status": [
+            "unknown"
+          ],
+          "execution": [
+            "results/run-1__r1__20260101-000000/meta.json"
+          ]
+        },
+        "visible": {
+          "reasons": [
+            "missing_baseline",
+            "missing_field"
+          ],
+          "cost": [
+            "tariff USD 3"
+          ]
+        }
+      }
+    },
+    {
+      "control": "evaluation.edition",
+      "variant": "error",
+      "edition": "omp",
+      "path": "evaluation.edition.error.json",
+      "sha256": "467d4d383a7a673bec8576fdc8c9a25b8f3455a2d1b12b3f2326aad62aa50641",
+      "consent": "public",
+      "expected": {
+        "decision": "reject",
+        "state": {
+          "verdict": "INCOMPLETE",
+          "release": "undetermined",
+          "attempts": 2,
+          "editions": [
+            "claude"
+          ],
+          "model_status": [
+            "matched"
+          ],
+          "execution": [
+            "claude/candidate.run.json"
+          ]
+        },
+        "visible": {
+          "reasons": [
+            "missing_metric",
+            "missing_repetition",
+            "plan_mismatch"
+          ],
+          "cost": [
+            "tariff USD 2"
+          ]
+        }
+      }
+    },
+    {
+      "control": "evaluation.edition",
+      "variant": "control",
+      "edition": "omp",
+      "path": "evaluation.edition.control.json",
+      "sha256": "1c2ea107332cfc6f7cc449bc5b39252e906fd5a900dafa45b5ad8b96be3bd37c",
+      "consent": "public",
+      "expected": {
+        "decision": "accept",
+        "state": {
+          "verdict": "PASS",
+          "release": "eligible",
+          "attempts": 2,
+          "editions": [
+            "omp"
+          ],
+          "model_status": [
+            "matched"
+          ],
+          "execution": [
+            "omp/candidate.run.json"
+          ]
+        },
+        "visible": {
+          "reasons": [],
+          "cost": [
+            "tariff USD 2"
+          ]
+        }
+      }
+    }
+  ]
+}

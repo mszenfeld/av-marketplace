@@ -1,0 +1,17 @@
+{
+  "kind": "l0_recording",
+  "schema_version": 1,
+  "control": "code-review.false-alarm",
+  "variant": "error",
+  "edition": "omp",
+  "source": {
+    "origin": "synthetic",
+    "pattern": "AVH-13"
+  },
+  "input": {
+    "report": "Review scope: changes since 1a2b3c4 (2 files)\n\nFindings: 1 (0 CRITICAL, 0 HIGH, 1 MEDIUM, 0 LOW)\n\n### [MEDIUM] MAINT-001: Function is too long\n\n**ID:** MAINT-001\n**Location:** `src/orders.py:10`\n**Category:** Maintainability\n**Effort:** easy\n\n**Problem:**\nThe function is long.\n\n## Verification Summary\n\n### Challenged Findings\nNone\n",
+    "challenger": "## Challenge Results\n\n### Maintainability Findings\n- [MAINT-1] confirmed\n  Reasoning: The function exceeds the preferred length.\n",
+    "references": [],
+    "clean": true
+  }
+}
