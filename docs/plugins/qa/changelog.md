@@ -4,7 +4,9 @@ This page lists user-visible changes per release.
 
 ## 3.4.2: a backend PASS needs an observed HTTP status
 
-A BE scenario or edge case whose plan expects an HTTP status no longer passes when the tester reports `PASS` without the status it observed (`"observed_status": null`). `/qa:run` treats that assertion as Skip. A scenario that ends up skipped lowers Coverage confidence, and the report gives the first skipped assertion's reason (`cannot-confirm` for a missing status). A failure elsewhere in the scenario still takes precedence. The final pass does not mark issues in that scenario as Fixed. FE and DESKTOP results, and BE assertions whose plan gives no HTTP status, are unchanged.
+A BE scenario or edge case whose plan expects an HTTP status no longer passes when the tester reports `PASS` without the status it observed (`"observed_status": null`). `/qa:run` treats that assertion as Skip. When the scenario verdict is Skip, the report gives the first skipped assertion's reason (`cannot-confirm` for a missing status). A failure elsewhere in the scenario still takes precedence. The final pass does not mark issues in that scenario as Fixed. FE and DESKTOP verdicts, and verdicts for BE assertions whose plan text contains no number from 100 to 599, are unchanged.
+
+Coverage confidence now drops for any skipped assertion, even when another assertion in the same scenario fails. Scenario verdicts and Coverage counts still use the scenario's overall result.
 
 ## 3.4.1: keep the saved plan identity visible after review
 

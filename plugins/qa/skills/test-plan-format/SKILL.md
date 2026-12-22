@@ -86,11 +86,11 @@ Defects in the code under test that obstruct how it must be tested. Mandatory �
 - **Method:** <HTTP method> <path>
 - **Headers:** Authorization: Bearer owner's access token retained from the registration precondition (tester-owned, not a plan token)
 - **Payload:** `<JSON body>`
-- **Expected:** <status code>, <response body description> (path:line)
+- **Expected:** <HTTP status code>, <response body description> (path:line)
 - **State Check:** <store>: SELECT COUNT(*) FROM resources WHERE user_id = '$QA_OWNER_ID' → <expected count>
 - **Edge cases:**
-  - <edge case with expected status and response> (path:line)
-  - <second edge case with expected status and response> (path:line)
+  - <edge case with its request's expected HTTP status and response> (path:line)
+  - <second edge case with its request's expected HTTP status and response> (path:line)
 
 ## DESKTOP Test Scenarios
 
@@ -133,6 +133,8 @@ Every `**Expected:**` assertion and each edge-case expectation needs its own evi
 - `(path:line)` cites a producing source line the author actually read in this working tree. Put one citation on the most load-bearing line per assertion; cite each edge case separately. Never invent a citation or cite a test for behavior it does not assert.
 - `(unverified — confirm at run time)` marks an assertion whose producer cannot be read (for example, a foreign PR or pasted diff). If the source is on disk, read it instead; an unverified tag on a readable assertion is a defect. A mismatch still fails at run time.
 - `(exact text — brittle)` marks quoted human-readable text that must be matched as a substring, not for equality. Use only when status and body shape cannot disambiguate the behavior; include a source citation or unverified tag as well.
+
+Every BE `**Expected:**` and edge-case expectation must name the expected HTTP status of its own request. Put store counts in `**State Check:**`, never in `**Expected:**` or an edge. The engine treats any standalone number from 100 to 599 in those expectations as an HTTP status, so keep unrelated numbers in that range out of them.
 
 Prefer stable status codes and response structure (keys/types) over exact message text. For a function-derived value (hash, slug, formatted filename), assert its generating rule and cite the producer rather than guessing an exact result; an exact literal needs a fixture or test that pins it. Replace the template's `(path:line)` with an actual cited path and line in each plan.
 The BE tester sees only the output of `qa-redact`: it replaces values under sensitive name segments (`key`, `session`, etc.), exposed values from the run's secrets channel, and every value the tester captured with `capture.sh` (tokens, cookies and registered users' IDs such as `$QA_OWNER_ID`) with `***`. Use a registered user's ID as request or query input, or assert a count, rather than asserting it in a response body. A key whose only sensitive segments are `url`/`uri` may retain the scheme, host, port and path of an absolute HTTP(S) URL; plans may assert those visible components, but not masked userinfo, query or fragment. A response URL on an origin outside `[env.targets]` is asserted by separate components (for example, scheme `http`, host `localhost:9000`, path prefix `/avatars/`), never written as a literal `scheme://host…` string anywhere in the scenario. One-time links (`reset`, `confirm`, `verify`, `invite`, `magic`, `recover`, `activate`, `callback`), keys with another sensitive segment (such as `sessionUrl`), and URL-named values that do not parse as absolute HTTP(S) URLs stay fully masked. Exposed-value masking still applies, including inside a retained URL path: never assert a component that became `***`. For fully masked fields, assert an observable property such as key presence or the type of an unaffected surrounding field/object, not the hidden value or its original type. For example, assert that `flags[0]` has a `key` field, not that `flags[0].key` equals `feature_x`; an assertion on masked data cannot establish PASS or FAIL and is reported as `SKIP — cannot confirm: value masked by qa-redact (<key>)` at run time. Keep other independently observable assertions, such as HTTP status codes, testable.
@@ -244,7 +246,7 @@ For EVERY scenario, consider and include relevant edge cases from:
 Before saving the plan, verify:
 
 - [ ] Every scenario has at least 2 edge cases
-- [ ] Every BE scenario has an expected status code
+- [ ] Every BE `**Expected:**` and edge-case expectation names its own request's expected HTTP status; store counts appear only in `**State Check:**`
 - [ ] Every FE scenario has concrete steps (not "test the form")
 - [ ] DESKTOP steps use the DESKTOP vocabulary, and every scenario and edge starts a fresh app
 - [ ] Every DESKTOP expectation names a shot or app log line and cites its producer

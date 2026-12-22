@@ -893,8 +893,9 @@ up = {json.dumps(command)}
         self.render([issue("QA-001", "CRITICAL")])
         self.assertIn("### Fail: BE-01: Fetch items — see QA-001", self.text())
         summary = self.summary()
+        self.assertIn("**Result:** Fail\n", summary)
         self.assertIn("cannot-confirm 0", summary)
-        self.assertIn("- Confidence: high", summary)
+        self.assertIn("- Confidence: low — some assertions were not verified", summary)
 
         self.ingest(phase="retry", main=outcome("SKIP", None, skip_reason="connection refused"),
                     edge=outcome(observed=None))

@@ -334,6 +334,8 @@ Read Coverage alongside the result. A green result can mean no observed failures
 
 Scenario verdicts combine the main flow and every edge: failure, missing prerequisite, skip, then pass. A skipped State Check alone does not downgrade runnable HTTP results. A whole-scenario PASS is still not proof of complete application behavior.
 
+Coverage counts scenarios, but a skipped assertion lowers confidence even if a failure takes precedence in its scenario.
+
 When feature scenarios exist but none passes, QA warns about shallow coverage. Auto-generated zero-failure plans, including one whose review just resumed, can report low-confidence green. Other existing all-SKIP/NEED_INFO plans stop with `No executable verifier — cannot gate`.
 
 A newly generated plan or one whose review just resumed exits without testers if it has no executable scenarios; another existing empty plan is an error. Generated plans can exit gracefully with no exercised scenarios.

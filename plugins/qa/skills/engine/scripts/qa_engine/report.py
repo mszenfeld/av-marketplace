@@ -375,10 +375,18 @@ def _coverage(run: Run, plan: Plan, verdicts: Mapping[str, str]) -> tuple[list[s
     reasons = Counter(run.state["scenario_reason"].get(sid, "cannot-confirm") for sid, verdict in verdicts.items() if verdict in {"skip", "need-info"})
     shallow = passed["feature"] == 0 and any(kind == "feature" and verdicts[sid] != "pass" for sid, kind in kinds.items())
     not_verified = Counter(verdicts.values())
+    if shallow:
+        confidence = "low — no feature behavior exercised"
+    elif (run.state["need_info"] or not_verified["skip"] or not_verified["need-info"]
+          or any(assertion["result"] == "SKIP" for assertion in run.state["assertions"].values())):
+        confidence = "low — some assertions were not verified"
+    else:
+        confidence = "high"
+
     coverage = ["## Coverage", f"- Exercised: {passed['feature']} feature · {passed['sanity']} sanity · {passed['negative']} enforcement",
                 f"- Not verified: need-info {not_verified['need-info']} · "
                 + " · ".join(f"{reason}{' SKIP' if reason == 'mutation-guard' else ''} {reasons[reason]}" for reason in ("mutation-guard", "tool-unavailable", "cannot-confirm", "transport")),
-                "- Confidence: " + ("low — no feature behavior exercised" if shallow else "low — some assertions were not verified" if run.state["need_info"] or sum(not_verified[name] for name in ("skip", "need-info")) else "high")]
+                f"- Confidence: {confidence}"]
     return coverage, shallow
 
 
