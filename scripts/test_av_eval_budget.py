@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from decimal import Decimal
@@ -742,6 +743,24 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(price["costs"][0]["scopes"], {"work": 2})
         self.assertEqual(price["state"], "complete")
 
+    def test_linked_and_native_arms_cover_the_same_case(self) -> None:
+        baseline, _ = linked_qa_sources(self.root, self.frozen)
+        archive = self.root / baseline["path"]
+        first = json.loads(archive.read_bytes().splitlines()[0])
+        ref = save_jsonl(self.root, baseline["path"], [first])
+        record_path = baseline["attempt_ref"]["path"]
+        record = json.loads((self.root / record_path).read_bytes())
+        record["evidence"]["execution"]["sha256"] = ref["sha256"]
+        baseline["attempt_ref"] = save(self.root, record_path, record)
+        candidate = trial(self.root, self.frozen, name="native-candidate")
+        price = price_history(self.history([baseline, self.native_source(candidate)]))
+
+        self.assertEqual(
+            (price["cases"], price["completed"], price["expected"]), (1, 2, 2)
+        )
+        self.assertEqual(price["state"], "complete")
+        self.assertEqual(price["missing"], [])
+
     def test_conflicting_charge_is_not_priced_but_other_sources_are_read(self) -> None:
         first = trial(self.root, self.frozen, rep="1")
         second = trial(self.root, self.frozen, rep="2")
@@ -760,8 +779,12 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(price["completed"], 2)
         self.assertFalse(price["costs"])
         self.assertCountEqual(
-            [(i["code"], i["field"]) for i in price["issues"]],
-            [("identity_conflict", "charge_id"), ("evidence_missing", "evidence.path")],
+            [(i["code"], i["field"], i.get("attempt_id")) for i in price["issues"]],
+            [
+                ("identity_conflict", "charge_id", "candidate-2"),
+                ("evidence_missing", "evidence.path", None),
+                ("missing_field", "charges", "candidate-1"),
+            ],
         )
         self.assertEqual(price["state"], "incomplete")
 
@@ -814,9 +837,14 @@ class HistoryTests(unittest.TestCase):
     def test_work_without_a_charge_is_incomplete_even_with_full_coverage(self) -> None:
         work = trial(self.root, self.frozen)
         work["charges"] = []
-        price = price_history(self.history([self.native_source(work)]))
+        entry = self.history([self.native_source(work)])
+        price = price_history(entry)
         self.assertEqual(price["completed"], price["expected"])
-        self.assertEqual(price["issues"], [])
+        self.assertEqual(
+            price["issues"],
+            [{"code": "missing_field", "field": "charges", "attempt_id": "candidate-1"}],
+        )
+        self.assertEqual(entry["issues"], [])
         self.assertEqual(price["state"], "incomplete")
 
     def test_judging_charge_does_not_cover_work(self) -> None:
@@ -824,7 +852,10 @@ class HistoryTests(unittest.TestCase):
         work["charges"][0].update(scope="judging", evidence="judgment")
         price = price_history(self.history([self.native_source(work)]))
         self.assertEqual((price["completed"], price["expected"]), (1, 1))
-        self.assertEqual(price["issues"], [])
+        self.assertEqual(
+            price["issues"],
+            [{"code": "missing_field", "field": "charges", "attempt_id": "candidate-1"}],
+        )
         self.assertEqual(price["costs"][0]["scopes"], {"judging": 1})
         self.assertEqual(price["state"], "incomplete")
 

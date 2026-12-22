@@ -6,6 +6,7 @@ from html import escape
 from pathlib import Path
 from urllib.parse import quote
 
+from eval_budget import DIMENSIONS
 from eval_contract import Invalid, encode
 from eval_evidence import local_path
 
@@ -61,19 +62,25 @@ def _href(ref: dict, roots: dict, out: Path) -> str | None:
 
 
 class _Report:
-    def __init__(self) -> None:
-        self.html = [
-            '<!doctype html><html lang="en"><meta charset="utf-8">',
-            '<meta name="viewport" content="width=device-width, initial-scale=1">',
-            "<title>AV Harness evaluation</title><style>",
-            STYLE,
-            "</style><body><main>",
-        ]
+    def __init__(self, *, text_only: bool = False) -> None:
+        self.text_only = text_only
+        self.html = (
+            []
+            if text_only
+            else [
+                '<!doctype html><html lang="en"><meta charset="utf-8">',
+                '<meta name="viewport" content="width=device-width, initial-scale=1">',
+                "<title>AV Harness evaluation</title><style>",
+                STYLE,
+                "</style><body><main>",
+            ]
+        )
         self.lines = []
 
     def title(self, line: str, tag: str = "h2") -> None:
         self.lines.append(_fmt(line))
-        self.html.append(f"<{tag}>{escape(line)}</{tag}>")
+        if not self.text_only:
+            self.html.append(f"<{tag}>{escape(line)}</{tag}>")
 
     def table(
         self, title: str, headings: str, rows: list, links: dict | None = None
@@ -83,6 +90,9 @@ class _Report:
         self.title(title, "h3")
         cols = headings.split("|")
         self.lines.append("\t".join(cols))
+        if self.text_only:
+            self.lines.extend("\t".join(map(_fmt, row)) for row in rows)
+            return
         self.html.append('<div class="scroll" tabindex="0"><table><thead><tr>')
         self.html.extend(f'<th scope="col">{escape(h)}</th>' for h in cols)
         self.html.append("</tr></thead><tbody>")
@@ -390,3 +400,303 @@ def render(result: dict, roots: dict[str, Path], out: Path) -> tuple[str, str]:
         view.html.append("</details></section>")
     view.html.append("</main></body></html>")
     return "\n".join(view.lines) + "\n", "".join(view.html)
+
+
+_STAGE_NAMES = {
+    "baseline": "Baseline refresh",
+    "candidate": "Candidate",
+    "calibration": "Calibration",
+    "judging": "Judging",
+}
+_MONEY_COLUMNS = "API USD|Subscription USD"
+_COVERAGE_STATES = (
+    "planned",
+    "completed",
+    "reused",
+    "running",
+    "ambiguous",
+    "failed",
+    "invalid",
+    "missing",
+)
+
+
+def _known(value: object) -> object:
+    return "unknown" if value is None else value
+
+
+def _money(vector: dict | None) -> tuple[object, object]:
+    if vector is None:
+        return "unknown", "unknown"
+    return _known(vector["api_usd"]), _known(vector["plan_usd"])
+
+
+def _render_coverage(view: _Report, snapshot: dict) -> None:
+    sections = [("Total", snapshot)] + [
+        (label, snapshot["by_stage"][stage]) for stage, label in _STAGE_NAMES.items()
+    ]
+    view.table(
+        "Trial coverage",
+        "Stage|Planned|Completed|Reused|Running|Ambiguous|Failed|Invalid|Missing",
+        [
+            (label, *(section["trials"][state] for state in _COVERAGE_STATES))
+            for label, section in sections
+        ],
+    )
+    view.table(
+        "Costs by coverage",
+        "Stage|Cost|" + _MONEY_COLUMNS,
+        [
+            (label, key, *_money(section["costs"][key]))
+            for label, section in sections
+            for key in ("spent", "reserved", "avoided", "to_finish")
+        ],
+    )
+
+
+def _render_quote(view: _Report, quote: dict) -> None:
+    view.table(
+        "Quote (not approval)",
+        "Series|Startable",
+        [(quote["series_id"], "yes" if quote["startable"] else "no")],
+    )
+    view.table(
+        "Refusals",
+        "Code|Field",
+        [(issue["code"], issue["field"]) for issue in quote["refusals"]],
+    )
+    counts = quote["counts"]
+    view.table(
+        "Trial counts",
+        "Cases|Versions (arms)|Repetitions|Models|Work trials|Judging trials",
+        [
+            (
+                counts["cases"],
+                counts["arms"],
+                counts["repetitions"],
+                ", ".join(counts["models"]),
+                counts["work"],
+                counts["judging"],
+            )
+        ],
+    )
+    totals = quote["totals"]
+    view.table(
+        "Cost bounds",
+        "Stage or total|" + _MONEY_COLUMNS,
+        [
+            (label, *_money(totals["by_stage"][stage]["ceiling"]))
+            for stage, label in _STAGE_NAMES.items()
+        ]
+        + [
+            (key, *_money(totals[key]))
+            for key in ("first_pass", "with_retries", "maximum")
+        ],
+    )
+    if quote["quota"]:
+        view.table(
+            "Subscription quota",
+            "Window|Points|Source",
+            [
+                (
+                    row["window"],
+                    _known(row["points"]),
+                    row["source"]
+                    if "source" in row
+                    else f"{row['model']}: {row['reason']}",
+                )
+                for row in quote["quota"]
+            ],
+        )
+    else:
+        view.title("Subscription quota: none", "h3")
+    view.table("Human time", "Active seconds", [(quote["human_s"],)])
+
+
+def _render_forecast(view: _Report, prediction: dict) -> None:
+    state = prediction["state"]
+    if state == "estimated":
+        view.table(
+            "Waiting forecast",
+            "Low (s)|Expected (s)|High (s)|Parallel|Trials|Samples|Observed from|Observed to",
+            [
+                tuple(
+                    prediction[key]
+                    for key in (
+                        "low_s",
+                        "expected_s",
+                        "high_s",
+                        "parallel",
+                        "trials",
+                        "samples",
+                        "observed_from",
+                        "observed_to",
+                    )
+                )
+            ],
+        )
+        view.table(
+            "Forecast sources",
+            "Series|Adapter|Source",
+            [
+                (row["series_id"], row["adapter"], row["source_id"])
+                for row in prediction["sources"]
+            ],
+        )
+        view.table("Forecast basis", "Match|Trials", list(prediction["basis"].items()))
+    else:
+        label = "No estimate" if state == "no_estimate" else "Blocked"
+        view.title(f"Waiting forecast: {label} ({prediction['reason']})", "h3")
+    view.title("Time limits are not a forecast.", "p")
+
+
+def _render_history(view: _Report, history: list[dict]) -> None:
+    view.table(
+        "History coverage",
+        "Series|State|Basis|Cases|Arms|Repetitions|Completed|Expected|Judging transcripts",
+        [
+            (
+                row["series_id"],
+                row["state"],
+                row["basis"],
+                row["cases"],
+                row["arms"],
+                row["repetitions"],
+                row["completed"],
+                row["expected"],
+                row["judging"].get("transcripts", "not recorded"),
+            )
+            for row in history
+        ],
+    )
+    costs, issues, missing = [], [], []
+    for row in history:
+        series = row["series_id"]
+        judged = row["judging"]["state"] != "not_recorded"
+        if not row["costs"]:
+            costs.append(
+                (
+                    series,
+                    None,
+                    None,
+                    None,
+                    "unknown",
+                    None,
+                    None,
+                    "unknown" if judged else "not recorded",
+                )
+            )
+        for cost in row["costs"]:
+            scopes = cost["scopes"]
+            costs.append(
+                (
+                    series,
+                    cost["basis"],
+                    cost["unit"],
+                    cost["window"],
+                    _known(scopes.get("work")),
+                    scopes.get("setup"),
+                    scopes.get("calibration"),
+                    _known(scopes.get("judging")) if judged else "not recorded",
+                )
+            )
+        issues.extend(
+            (
+                series,
+                issue["code"],
+                issue["field"],
+                issue.get("attempt_id"),
+                issue.get("source"),
+            )
+            for issue in row["issues"]
+        )
+        missing.extend((series, *case, arm, rep) for case, arm, rep in row["missing"])
+
+    view.table(
+        "History costs (recorded charges)",
+        "Series|Basis|Unit|Window|Work|Setup|Calibration|Judging",
+        costs,
+    )
+    if issues:
+        view.table("History issues", "Series|Code|Field|Attempt|Source", issues)
+    if missing:
+        view.table(
+            "Missing history trials",
+            "Series|Source|Case|Version|Arm|Repetition",
+            missing,
+        )
+
+
+def render_estimate(doc: dict) -> str:
+    """Render the offline quote, coverage, forecast and historical prices as text."""
+    view = _Report(text_only=True)
+    view.title("Evaluation estimate", "h1")
+    if doc["quote"] is not None:
+        _render_quote(view, doc["quote"])
+        _render_coverage(view, doc["coverage"])
+        _render_forecast(view, doc["forecast"])
+    _render_history(view, doc["history"])
+    return "\n".join(view.lines) + "\n"
+
+
+def render_status(doc: dict) -> str:
+    """Render the ledger's series status and reservations as text."""
+    view = _Report(text_only=True)
+    view.table(
+        "Evaluation budget status",
+        "Series|State|Stop scope|Stop reason|Bundle stop reason|Started|Ended",
+        [
+            tuple(
+                doc[key]
+                for key in (
+                    "series_id",
+                    "state",
+                    "stop_scope",
+                    "stop_reason",
+                    "bundle_stop_reason",
+                    "started_at",
+                    "ended_at",
+                )
+            )
+        ],
+    )
+    _render_coverage(view, doc["coverage"])
+    view.table(
+        "Remaining limits and judging hold",
+        "Scope|" + _MONEY_COLUMNS + "|Tokens|Turns|Calls|Attempts|Seconds",
+        [
+            (
+                label,
+                *(
+                    vector[key] if vector is not None else "unknown"
+                    for key in DIMENSIONS
+                ),
+            )
+            for label, vector in (
+                ("Series left", doc["left"]["series"]),
+                ("Period left", doc["left"]["period"]),
+                ("Held for judging", doc["held_for_judging"]),
+            )
+        ],
+    )
+    view.table(
+        "Runs",
+        "Run|Series|Stage|Trial|Attempt|State|Result|Error|Requester|Deadline|Overdue",
+        [
+            (
+                run["run_id"],
+                run["series_id"],
+                _STAGE_NAMES[run["stage"]],
+                run["trial_id"],
+                run["attempt"],
+                run["state"],
+                run["status"],
+                run["error"],
+                run["requester"],
+                run["deadline"],
+                "yes" if run["overdue"] else "no",
+            )
+            for run in doc["runs"]
+        ],
+    )
+    return "\n".join(view.lines) + "\n"

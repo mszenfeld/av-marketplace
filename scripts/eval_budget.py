@@ -669,9 +669,20 @@ def read_history(bundle: dict, roots: dict[str, Path]) -> list[dict]:
 
 def price_history(entry: dict) -> dict:
     """Price the observed case/arm/repetition grid, not a quality verdict."""
-    rows, issues = entry["rows"], entry["issues"]
+    rows, issues = entry["rows"], entry["issues"].copy()
+    # Prefer the source's diagnosis to a generic missing-charge issue.
+    cost_fields = {"charge_id", "charges", "cost", "cost_usd"}
+    cost_issue_attempts = {
+        issue["attempt_id"]
+        for issue in issues
+        if "attempt_id" in issue
+        and (
+            issue.get("proof") in ("execution", "billing")
+            or cost_fields.intersection(issue["field"].split("."))
+        )
+    }
     cases, arms, reps, completed = set(), set(), set(), set()
-    uncosted = judged = False
+    judged = False
     transcripts = 0
     for row in rows:
         charges = row["charges"]
@@ -679,11 +690,21 @@ def price_history(entry: dict) -> dict:
             judged = True
             transcripts += row.get("adapter") == "judge_session"
         rep = row["repetition_id"]
-        if rep is None or row.get("preflight"):
-            uncosted |= not charges
+        in_grid = rep is not None and not row.get("preflight")
+        recorded = (
+            any(c["scope"] != "judging" for c in charges) if in_grid else bool(charges)
+        )
+        if not recorded and row["attempt_id"] not in cost_issue_attempts:
+            issues.append(
+                {
+                    "code": "missing_field",
+                    "field": "charges",
+                    "attempt_id": row["attempt_id"],
+                }
+            )
+        if not in_grid:
             continue
-        uncosted = uncosted or not any(c["scope"] != "judging" for c in charges)
-        source_id = row.get("source_id", row.get("archive", {}).get("source_id", ""))
+        source_id = row.get("source_id", "")
         case = (source_id, row["case_id"], row["case_version"])
         arm = row["arm"]
         cases.add(case)
@@ -715,7 +736,7 @@ def price_history(entry: dict) -> dict:
         "costs": cost_totals(rows),
         "judging": judging,
         "issues": issues,
-        "state": "incomplete" if not cases or missing or issues or uncosted else "complete",
+        "state": "incomplete" if not cases or missing or issues else "complete",
     }
 
 
