@@ -868,6 +868,39 @@ up = {json.dumps(command)}
         self.assertNotIn("**Status:**", self.text())
         self.assertIn("BE-01 (edge skipped)", self.text())
 
+    def test_be_pass_without_observed_status_lowers_confidence_and_closes_no_issue(self) -> None:
+        self.start()
+        self.ingest()
+        self.assertIn("- Confidence: high", self.summary())
+
+        self.ingest(phase="retry", main=outcome("FAIL", 400))
+        self.cli("issues", "--run", self.run["run"])
+        self.render([issue("QA-001")])
+        self.ingest(phase="final", main=outcome(observed=None))
+
+        self.assertEqual(self.render([], final=True)["fixed"], [])
+        report = self.text()
+        self.assertIn("### Skip: BE-01: Fetch items (cannot-confirm)", report)
+        self.assertNotIn("✅ Fixed", report)
+        summary = self.summary()
+        self.assertIn("cannot-confirm 1", summary)
+        self.assertIn("- Confidence: low — some assertions were not verified", summary)
+
+    def test_mixed_be_results_keep_scenario_failure_and_first_skip_reason(self) -> None:
+        self.start()
+        self.ingest(main=outcome(observed=None), edge=outcome("FAIL", 500))
+        self.cli("issues", "--run", self.run["run"])
+        self.render([issue("QA-001", "CRITICAL")])
+        self.assertIn("### Fail: BE-01: Fetch items — see QA-001", self.text())
+        summary = self.summary()
+        self.assertIn("cannot-confirm 0", summary)
+        self.assertIn("- Confidence: high", summary)
+
+        self.ingest(phase="retry", main=outcome("SKIP", None, skip_reason="connection refused"),
+                    edge=outcome(observed=None))
+        self.render([])
+        self.assertIn("### Skip: BE-01: Fetch items (transport)", self.text())
+
     def test_edge_credential_gap_names_config_keys_even_when_fail_wins(self) -> None:
         self.start()
         self.ingest(main=outcome("FAIL", 500), edge=outcome("NEED_INFO", None, kind="credentials",
