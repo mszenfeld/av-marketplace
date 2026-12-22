@@ -72,6 +72,7 @@ class StateTests(unittest.TestCase):
         self.git("init", "-q")
         self.git("config", "user.name", "QA Tests")
         self.git("config", "user.email", "qa@test.local")
+        self.git("config", "commit.gpgsign", "false")
         self.put(".av/local.toml\n", ".git/info/exclude")
         self.put("name = 'original'\n", "src/app.py")
         self.git("add", "src")
@@ -152,7 +153,7 @@ class StateTests(unittest.TestCase):
         second = self.root / "second"
         second.mkdir()
         subprocess.run(["git", "init", "-q", str(second)], check=True)
-        subprocess.run(["git", "-C", str(second), "-c", "user.name=QA", "-c", "user.email=qa@test.local", "commit", "--allow-empty", "-qm", "fixture"], check=True)
+        subprocess.run(["git", "-C", str(second), "-c", "user.name=QA", "-c", "user.email=qa@test.local", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture"], check=True)
         config = second / ".av/config.toml"
         config.parent.mkdir()
         config.write_text('version=1\n[env.targets]\nbackend="http://localhost:9000"\n[qa]\n' + store)

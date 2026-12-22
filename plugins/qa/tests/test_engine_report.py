@@ -77,6 +77,7 @@ class ReportTests(unittest.TestCase):
         self.git("init", "-q")
         self.git("config", "user.name", "QA Reports")
         self.git("config", "user.email", "qa@test.local")
+        self.git("config", "commit.gpgsign", "false")
         self.put(".av/local.toml\n", ".git/info/exclude")
         self.put("name = 'items'\n", "src/app.py")
         self.git("add", "src")

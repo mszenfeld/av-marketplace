@@ -181,7 +181,8 @@ class DesktopRunTests(unittest.TestCase):
         (self.bin / "python3").symlink_to(sys.executable)
         self.env = {**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(self.root),
                     "XDG_STATE_HOME": str(self.root / "state"), "FAKE_DRIVER_DIR": str(self.driver)}
-        for args in (("init", "-q"), ("config", "user.name", "QA"), ("config", "user.email", "qa@test.local")):
+        for args in (("init", "-q"), ("config", "user.name", "QA"), ("config", "user.email", "qa@test.local"),
+                     ("config", "commit.gpgsign", "false")):
             subprocess.run(["git", *args], cwd=self.repo, check=True)
         self.put(".av/local.toml\n", ".git/info/exclude")
         self.put("name = 'game'\n", "src/app.py")

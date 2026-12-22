@@ -94,6 +94,7 @@ class PlanTests(unittest.TestCase):
         self.git("init", "-q", "-b", "feature/profiles")
         self.git("config", "user.name", "QA Tests")
         self.git("config", "user.email", "qa@test.local")
+        self.git("config", "commit.gpgsign", "false")
         self.put("initial", "src/app.txt")
         self.head = self.commit("initial")
         self.state = Path(self.tmp.name) / "state"

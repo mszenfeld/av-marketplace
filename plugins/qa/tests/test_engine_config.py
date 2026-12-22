@@ -441,7 +441,7 @@ class ConfigTests(unittest.TestCase):
         self.put(BASE)
         self.put('[env.values]\nX="env:GITHUB_TOKEN"\n', ".av/local.toml")
         subprocess.run(["git", "add", "-f", "--", ".av/local.toml"], cwd=self.repo, check=True)
-        subprocess.run(["git", "-c", "user.name=QA", "-c", "user.email=qa@test.local",
+        subprocess.run(["git", "-c", "user.name=QA", "-c", "user.email=qa@test.local", "-c", "commit.gpgsign=false",
                         "commit", "-qm", "tracked personal config"], cwd=self.repo, check=True)
         cfg = self.config()
         self.assertEqual(cfg.state, "invalid", cfg.errors)
