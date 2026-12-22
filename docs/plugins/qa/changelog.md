@@ -2,6 +2,10 @@
 
 This page lists user-visible changes per release.
 
+## 3.4.2: a backend PASS needs an observed HTTP status
+
+A BE scenario or edge case whose plan expects an HTTP status no longer passes when the tester reports `PASS` without the status it observed (`"observed_status": null`). `/qa:run` treats that assertion as Skip. A scenario that ends up skipped lowers Coverage confidence, and the report gives the first skipped assertion's reason (`cannot-confirm` for a missing status). A failure elsewhere in the scenario still takes precedence. The final pass does not mark issues in that scenario as Fixed. FE and DESKTOP results, and BE assertions whose plan gives no HTTP status, are unchanged.
+
 ## 3.4.1: keep the saved plan identity visible after review
 
 After a resumed review, `/qa:run` could leave automation with only the draft hash or no `QA plan:` line at all. `/qa:run` now includes the saved plan's full hash and review state when it stops before starting tests, including in headless mode. `/qa:create-plan` includes the same line in its final answer.

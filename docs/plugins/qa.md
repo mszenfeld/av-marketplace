@@ -2,7 +2,7 @@
 
 `/qa:run` tests a change and reports observed failures with `QA-NNN` issue IDs. It can fix eligible issues and retest within fixed limits. Frontend tests use the browser; backend tests use APIs and configured stores; DESKTOP tests drive desktop apps headless in the background through installable driver plugins.
 
-**Version:** 3.4.1
+**Version:** 3.4.2
 
 ## Quick start
 
@@ -307,7 +307,7 @@ Unknown, unresolved or short secrets may remain in `engine.log` failure output. 
 - An already-dispatched tester may finish on old settings despite engine-call configuration checks.
 - Locks coordinate identical configured endpoints, not undeclared stores or different host aliases.
 
-Cross-section regressions may appear only in the final pass. Tokens can expire mid-test. Missing or invalid tester output becomes `cannot-confirm`, never PASS.
+Cross-section regressions may appear only in the final pass. Tokens can expire mid-test. Missing or invalid tester output becomes `cannot-confirm`, never PASS. So does a backend PASS without an observed HTTP status when the plan expects one.
 
 See [registered accounts](qa/configuration.md#registered-accounts) when signup cannot create the needed user.
 
@@ -380,7 +380,7 @@ See [Code Review](code-review.md) for routing and decisions. [Delivery](delivery
 | Stale plan or generation failed | Review [regeneration rules](#qarun-plan-path--change-source); explicitly select an old plan only after inspection. |
 | Live run lock | Stop the active run or approve takeover of an interrupted session. Never delete locks or the ledger blindly. |
 | Services down or repair stopped | Check probes, ports and checkout. Start externally, approve configured startup (or pre-approve `start_services = "auto"`) or rerun interactively for repair; see [bootstrap repair limits](#qarun-plan-path--change-source). |
-| `cannot-confirm` | Retry with usable tools and complete scenario/edge results. Earlier PASS results cannot fill missing evidence. |
+| `cannot-confirm` | Retry with usable tools and complete scenario/edge results; a backend PASS also needs the observed HTTP status. Earlier PASS results cannot fill missing evidence. |
 | `config changed during run` | Rerun `/qa:run` after reviewing settings. Cleanup may leave accounts; service shutdown uses the recorded command. |
 | FAIL flagged `auth` | Check login, authorization, token lifetime and role. Never weaken auth to pass. |
 | No fixes in headless `approve` or `off` | Expected test/report-only behavior. Choose and trust `auto` only when eligible source edits are intended. |
