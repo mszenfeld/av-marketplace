@@ -1,6 +1,7 @@
 """Exercise the Python replay drivers using the shipped synthetic recordings."""
 
 import hashlib
+import json
 import os
 import shlex
 import subprocess
@@ -21,14 +22,16 @@ def _index() -> dict:
     return loads((RECORDINGS / "index.json").read_bytes(), "L0 recording index")
 
 
-def _run(control: dict, recording: Path, temp: Path) -> subprocess.CompletedProcess[str]:
+def _run(
+    control: dict, recording: Path, temp: Path, *, entrypoint: Path | None = None, **environment: str,
+) -> subprocess.CompletedProcess[str]:
     args = [sys.executable, "-I", "-B", str(SCRIPTS / "l0_drivers.py"), control["driver"],
-            str(REPO / control["entrypoint"]), str(recording)]
+            str(entrypoint or REPO / control["entrypoint"]), str(recording)]
     if control["decide"] is not None:
         args.append(control["decide"])
-    env = {**os.environ, "TMPDIR": str(temp)}
+    env = {**os.environ, "TMPDIR": str(temp), **environment}
 
-    return subprocess.run(args, cwd=temp, env=env, capture_output=True, text=True, timeout=30)
+    return subprocess.run(args, cwd=temp, env=env, capture_output=True, text=True, check=False)
 
 
 class DriverTests(unittest.TestCase):
@@ -90,6 +93,57 @@ class DriverTests(unittest.TestCase):
             self.assertEqual(loads(proc.stdout, "observation")["decision"], "accept")
             self.assertFalse(marker.exists())
 
+    def test_qa_command_failure_preserves_the_cli_output(self) -> None:
+        control = next(row for row in _index()["controls"] if row["id"] == "qa.skip")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "qa.py").write_text(
+                'def main(argv: list[str]) -> int:\n'
+                '    print("QA command rejected the input")\n'
+                '    return 4\n'
+                'if __name__ == "__main__":\n'
+                '    raise SystemExit(main([]))\n',
+                encoding="utf-8",
+            )
+            proc = _run(control, RECORDINGS / "qa.skip.control.json", root, entrypoint=root)
+
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("QA command rejected the input", proc.stderr)
+
+    def test_git_variables_do_not_redirect_the_temporary_repositories(self) -> None:
+        index = _index()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            caller = root / "caller"
+            caller_index = root / "caller-index"
+            caller.mkdir()
+            for cid in ("qa.skip", "delivery.diagnosis-without-evidence"):
+                with self.subTest(control=cid):
+                    control = next(row for row in index["controls"] if row["id"] == cid)
+                    row = next(row for row in index["recordings"] if row["control"] == cid and row["variant"] == "control")
+                    proc = _run(control, RECORDINGS / row["path"], root,
+                                GIT_DIR=str(caller), GIT_INDEX_FILE=str(caller_index))
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(loads(proc.stdout), row["expected"])
+                    self.assertEqual(list(caller.iterdir()), [])
+                    self.assertFalse(caller_index.exists())
+
+    def test_missing_required_input_and_missing_tool_have_distinct_codes(self) -> None:
+        control = next(row for row in _index()["controls"] if row["id"] == "evaluation.resume-billing")
+        recording = RECORDINGS / "evaluation.resume-billing.control.json"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            malformed = root / "missing-input.json"
+            malformed.write_bytes(encode({}))
+
+            invalid = _run(control, malformed, root)
+            unavailable = _run(control, recording, root, PATH="")
+
+        self.assertEqual(invalid.returncode, 4, invalid.stderr)
+        self.assertIn("input", invalid.stderr)
+        self.assertEqual(unavailable.returncode, 3, unavailable.stderr)
+        self.assertIn("Required tool not found", unavailable.stderr)
+
     def test_evaluation_rejects_unsafe_paths_without_touching_marker(self) -> None:
         index = _index()
         control = next(row for row in index["controls"] if row["id"] == "evaluation.resume-billing")
@@ -101,10 +155,16 @@ class DriverTests(unittest.TestCase):
             marker.write_bytes(b"outside the driver's temporary directory")
             changed = root / "recording.json"
             files = recording["input"]["files"]
-            for name in ("../marker", str(marker), "results", "some:file", "dir\\file", "null\0byte"):
-                with self.subTest(path=name):
-                    files[name] = "overwritten"
-                    changed.write_bytes(encode(recording))
+            invalid_files = [
+                (name, "overwritten")
+                for name in ("../marker", str(marker), "results", "some:file", "dir\\file", "null\0byte",
+                             "bad\ud800", "x" * 256)
+            ]
+            invalid_files.append(("invalid-text.txt", "bad\ud800"))
+            for name, text in invalid_files:
+                with self.subTest(path=name, text=text):
+                    files[name] = text
+                    changed.write_text(json.dumps(recording), encoding="utf-8")
                     del files[name]
 
                     proc = _run(control, changed, root)

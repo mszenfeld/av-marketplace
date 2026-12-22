@@ -72,6 +72,7 @@ function readSteps(path: string): Step[] {
 		throw new Error(`Unknown or invalid recording step at index ${index}.`);
 	}
 	if (!hasProposal) throw new Error("Recording must include a propose step.");
+	if (!steps.some(step => step.op === "review")) throw new Error("Recording must include a review step.");
 	return steps;
 }
 

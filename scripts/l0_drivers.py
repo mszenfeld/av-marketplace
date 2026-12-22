@@ -3,6 +3,7 @@
 
 import argparse
 import importlib
+import importlib.util
 import json
 import os
 import re
@@ -10,10 +11,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import chdir, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from typing import TypeVar
 
 T = TypeVar("T")
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 QA_CONFIG = '''version = 1
 [env.targets]
 backend = "http://localhost:8000"
@@ -39,20 +43,16 @@ def _write(path: Path, text: str) -> Path:
     return path
 
 
-def _run(*args: str | Path, cwd: Path, env: dict[str, str] | None = None) -> str:
-    return subprocess.run(
-        args, cwd=cwd, env=env, capture_output=True, encoding="utf-8", check=True,
-    ).stdout
+def _run(*args: str | Path, cwd: Path) -> str:
+    return subprocess.run(args, cwd=cwd, capture_output=True, encoding="utf-8", check=True).stdout
 
 
 def _repo(root: Path) -> Path:
     repo = root / "repo"
     _write(repo / "src/app.py", "name = 'items'\n")
-    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-    _run("git", "init", "-q", cwd=repo, env=env)
-    _run("git", "add", "src/app.py", cwd=repo, env=env)
-    _run("git", "-c", "user.name=L0", "-c", "user.email=l0@example.invalid",
-         "commit", "-qm", "Initial", cwd=repo, env=env)
+    _run("git", "init", "-q", cwd=repo)
+    _run("git", "add", "src/app.py", cwd=repo)
+    _run("git", "-c", "user.name=L0", "-c", "user.email=l0@example.invalid", "commit", "-qm", "Initial", cwd=repo)
     return repo
 
 
@@ -116,25 +116,54 @@ def _qa(root: Path, entrypoint: Path, data: dict) -> dict:
     plan = _write(repo / "docs/testing/plans/2026-01-01-l0-test-plan.md", plan_text)
     answer = _write(root / "answer.md", answer_text)
     issues = _write(root / "issues.json", "[]\n")
-    env = {**os.environ, "TMPDIR": str(root), "XDG_STATE_HOME": str(root / "state"),
-           "XDG_CONFIG_HOME": str(root / "config")}
+
+    # This process is dedicated to one recording. Load the tested CLI once and
+    # keep the command sequence intact without restarting Python for each step.
+    os.environ.update(TMPDIR=str(root), XDG_STATE_HOME=str(root / "state"), XDG_CONFIG_HOME=str(root / "config"))
+    tempfile.tempdir = str(root)  # TemporaryDirectory already cached the previous TMPDIR.
+    sys.path.insert(0, str(entrypoint))
+    script = entrypoint / "qa.py"
+    spec = importlib.util.spec_from_file_location("qa", script)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load the QA CLI from {script}.")
+    qa = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = qa
 
     def cli(*args: str | Path) -> str:
-        return _run(sys.executable, "-B", entrypoint / "qa.py", *args, "--repo", repo,
-                    cwd=repo, env=env)
+        argv = [os.fspath(arg) for arg in (*args, "--repo", repo)]
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            try:
+                status = qa.main(argv)
+            except SystemExit as error:
+                if isinstance(error.code, str):
+                    print(error.code, file=sys.stderr)
+                status = error.code if isinstance(error.code, int) else int(error.code is not None)
 
-    config = json.loads(cli("config"))
-    cli("trust", "accept", config["trust_hash"])
-    run = json.loads(cli("run", "start", plan))
-    run_args = ("--run", run["run"])
-    cli("users", "provision", *run_args)
-    dispatch = json.loads(cli("dispatch", *run_args, "tester", "--section", "BE", "--phase", "baseline"))
-    ingest = json.loads(cli("ingest", *run_args, "--dispatch", dispatch["dispatch"], answer))
-    cli("report", *run_args, "--issues", issues)
-    summary = cli("summary", *run_args)
-    state = json.loads((repo / run["sidecar"]).read_bytes())
-    report = (repo / run["report"]).read_text(encoding="utf-8")
-    cli("run", "end", *run_args)
+        output = stdout.getvalue()
+        if status:
+            raise subprocess.CalledProcessError(status, [str(script), *argv], stderr=output)
+
+        return output
+
+    with chdir(repo):
+        try:
+            spec.loader.exec_module(qa)
+        except SystemExit as error:
+            raise RuntimeError(f"QA CLI exited during import: {error}") from error
+
+        config = json.loads(cli("config"))
+        cli("trust", "accept", config["trust_hash"])
+        run = json.loads(cli("run", "start", plan))
+        run_args = ("--run", run["run"])
+        cli("users", "provision", *run_args)
+        dispatch = json.loads(cli("dispatch", *run_args, "tester", "--section", "BE", "--phase", "baseline"))
+        ingest = json.loads(cli("ingest", *run_args, "--dispatch", dispatch["dispatch"], answer))
+        cli("report", *run_args, "--issues", issues)
+        summary = cli("summary", *run_args)
+        state = json.loads((repo / run["sidecar"]).read_bytes())
+        report = (repo / run["report"]).read_text(encoding="utf-8")
+        cli("run", "end", *run_args)
 
     verdicts = ingest["verdicts"]
     scenarios = {
@@ -169,13 +198,17 @@ def _delivery(root: Path, entrypoint: Path, data: dict) -> dict:
 def _evaluation_paths(root: Path, files: dict) -> dict[Path, str]:
     paths: dict[Path, str] = {}
     for name in files:
+        text = _required(files, name, str)
+        if _SURROGATE.search(name) or _SURROGATE.search(text):
+            raise InvalidRecording("Evaluation file names and contents must be valid UTF-8.")
+
         path = Path(name)
         if path.is_absolute() or ".." in path.parts or any(char in name for char in ":\\\0"):
             raise InvalidRecording("Evaluation file path must stay inside the temporary directory.")
         target = (root / path).resolve()
         if target == root or not target.is_relative_to(root) or target in paths:
             raise InvalidRecording("Evaluation file paths must name distinct files inside the temporary directory.")
-        paths[target] = _required(files, name, str)
+        paths[target] = text
 
     if any(parent in paths for path in paths for parent in path.parents):
         raise InvalidRecording("An evaluation file path cannot also be a directory.")
@@ -190,7 +223,10 @@ def _evaluation(root: Path, entrypoint: Path, data: dict, decide: str) -> dict:
             or (profile_name is not None and (not isinstance(profile_name, str) or profile_name not in files))):
         raise InvalidRecording("Bundle and any non-null profile must name files in the recording.")
     for path, text in _evaluation_paths(root, files).items():
-        _write(path, text)
+        try:
+            _write(path, text)
+        except OSError as error:
+            raise InvalidRecording(f"Cannot write an evaluation recording file: {error.strerror}.") from error
 
     # The runner starts this driver in isolated mode; only these imports use the tree under test.
     sys.path.insert(0, str(entrypoint))
@@ -242,6 +278,12 @@ def main(argv: list[str] | None = None) -> int:
             raise InvalidRecording("Recording must be an object.")
         data = _required(recording, "input", dict)
         entrypoint = args.entrypoint.resolve()
+        # Git subprocesses must not inherit the caller's repository, index, or config.
+        for key in tuple(os.environ):
+            if key.startswith("GIT_"):
+                del os.environ[key]
+        os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             if args.driver == "evaluation":
