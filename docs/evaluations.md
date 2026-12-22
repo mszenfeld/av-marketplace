@@ -46,6 +46,183 @@ The example generator creates inputs, not canned verdicts. The HTML, tab-separat
 | `extra-repetition`, `reused-evidence` | Unplanned work or the same execution presented twice prevents PASS |
 | `single`, `below-p95`, `percentiles` | One value, 19 samples without p95, 20 with p95 |
 
+## Model-free replay (L0)
+
+L0 runs recorded decisions against a base and a candidate in the OMP edition.
+Each control pairs an error that should be rejected with a valid case that
+should be accepted. It makes no model calls and incurs no inference cost.
+
+Run from the root of your checkout. L0 needs Python 3.11.4 or newer with
+`tarfile.data_filter` to export revisions. For Plan Review, have Bun and the
+OMP coding-agent package installed before going offline:
+
+```sh
+bun install --no-save --cwd omp/native/plan-review @oh-my-pi/pi-coding-agent@latest
+```
+
+List the controls, then compare your working tree with `origin/master`. Use a
+new or empty directory for `--out`.
+
+```sh
+python3 scripts/av_l0.py list
+out=$(mktemp -d)/l0
+python3 scripts/av_l0.py run --base origin/master --out "$out"
+```
+
+To run with networking blocked on macOS:
+
+```sh
+out=$(mktemp -d)/l0
+sandbox-exec -p '(version 1)(allow default)(deny network*)' \
+  python3 scripts/av_l0.py run --base origin/master --out "$out"
+```
+
+On Linux, use the same network namespace as CI and run as your usual user:
+
+```sh
+out=$(mktemp -d)/l0
+sudo unshare --net sudo -u "$(id -un)" env "PATH=$PATH" "HOME=$HOME" \
+  python3 scripts/av_l0.py run --base origin/master --out "$out"
+```
+
+The [L0 replay workflow](../.github/workflows/l0-replay.yml) installs its
+dependencies first, then runs the L0 and evaluation-contract tests without
+network access. For pull requests it also compares the checkout with the PR's
+base SHA. A push to `master` runs the tests without a baseline comparison.
+
+**Trust boundary.** L0 executes candidate module code through fixed
+entrypoints and inputs, without passing API keys in the driver environment.
+It does not execute commands written in recordings or PR text. Network
+isolation is not a filesystem sandbox: candidate code still has your user's
+file permissions. Run a PR from an unknown author only in CI or in a
+disposable container without network access or access to your private files.
+
+### What the controls check
+
+| Control | Error recording | Valid recording | OMP code under test | What it cannot establish |
+|---|---|---|---|---|
+| `plan-review.blocker-after-edit` | A plan is edited after a blocker and proposed without another review. The gate stays closed. | The edited plan is reviewed again and the gate opens. | `plan-review.ts` gate, with recorded reviewer answers | Whether the reviewer finds real blockers |
+| `code-review.challenger-drops-defect` | The report omits a defect at a known location. | The report keeps the finding at that location. | `extract-issue-ids.sh`, with fixture checks on IDs and locations | How a changed reviewer or Challenger behaves, or what `/fix-all` selects |
+| `code-review.false-alarm` | The report lists a finding on a known clean diff. | The report lists no findings. | `extract-issue-ids.sh`, with fixture checks on IDs and counts | The false-positive rate of a live review, or what `/fix-all` selects |
+| `qa.pass-without-evidence` | The tester says PASS in prose without a `qa-results` block. The scenarios are skipped. | Structured results record the expected HTTP status and the scenarios pass. | `qa.py` ingestion, verdicts and reporting | Whether an HTTP response actually occurred or a live tester would record it |
+| `qa.skip` | A skipped scenario stays visible and lowers confidence. | Completed scenarios pass with high confidence. | `qa.py` ingestion, verdicts and reporting | Which scenarios a live tester can run or why an endpoint was unavailable |
+| `delivery.diagnosis-without-evidence` | A diagnosis cites missing evidence and closes an unsupported hypothesis. | The report cites existing evidence and leaves the unresolved hypothesis open. | `debug_report.py` report checker | Whether the evidence is true or a live diagnosis finds the root cause |
+| `evaluation.model-after-limit` | A retry uses another model after a limit and does not qualify as comparable evidence. | The retry stays on the requested model. | `scripts/eval_evidence.py` and the result builder | Which model a live harness calls or whether a provider enforces the limit |
+| `evaluation.resume-billing` | A resumed run has two settlement records with different amounts. | Identical repeated records count once. | `scripts/eval_adapters.py` and the result builder | What the provider charged or whether a live run resumes correctly |
+| `evaluation.edition` | A Claude Code attempt is offered as OMP evidence, with identical answer bytes. | The attempt matches the planned OMP edition. | `scripts/eval_result.py` arm comparison | Which harness answers better or whether a recorded identity is genuine |
+
+### Selection and results
+
+- `--repo` defaults to the checkout containing the script. `--base` defaults
+  to the merge base with `origin/HEAD`, or `origin/master` if `origin/HEAD`
+  does not exist. Without `--head`, L0 includes tracked and non-ignored
+  untracked files from the working tree. Set `--head` to compare committed
+  revisions and ignore working-tree edits.
+- Changes under a module's source, generated edition, overlay or docs select
+  that module's controls. Shared paths (for example `av_config/`, the edition
+  generator or replay rules) and unrecognized paths (including the root
+  README and workflow files) select all modules. The evaluation module
+  covers the evaluation scripts, their tests and this page.
+- `--control ID [ID ...]` replaces path-based selection. IDs can be grouped
+  after one `--control` or supplied using repeated flags. Affected controls
+  you omit are `not_requested`.
+
+Read `outcome` in `l0.json` first. A failing candidate control makes L0
+`FAIL`, even if the same failure in the base means the evaluation contract's
+comparative `verdict` in `result.json` is `PASS`. Otherwise an evidence gap
+in either arm or a comparative `INCOMPLETE` makes L0 `INCOMPLETE`. If neither
+applies, L0 returns `PASS`. These are work-split checks: the comparison's
+`release` is `not_applicable`, not release approval. Exit codes: `0` for
+`PASS`, `1` for `FAIL` or `INCOMPLETE`, and `2` for an invalid invocation or a
+run that cannot proceed, such as no changed paths, changed trusted files or
+no verified offline boundary for private recordings.
+
+| `l0.json` fields (schema version 1, `kind: "l0"`) | What to read |
+|---|---|
+| `outcome`, `base`, `candidate` | Overall L0 decision; each tree has `id`, `revision`, `tree_sha256` and `dirty`. |
+| `mode`, `paths`, `controls` | `changes` or `requested`; why each changed path selected its modules; each control's `id`, `module`, base (`baseline`) and candidate status, `elapsed_s` and candidate `evidence` paths relative to `--out` (`null` where absent). |
+| `skipped`, `not_checked` | Controls outside the selection (`unaffected`) and gaps or omissions within the affected or selected scope. |
+| `modules`, `elapsed_s`, `hardware` | Module time across both arms, `target_s` (60) and `within_target`; total time and the platform, machine, CPU count and Python version. The 60 s target is advisory. A separate 100 s deadline per module across both arms leaves unfinished replays as `timeout` gaps. |
+| `rules_changed`, `model_trial` | Paths that change trusted replay rules or recordings; model-trial flags, each with a `path` and a `reason`. |
+| `network`, `model_calls`, `inference_cost` | `network` is a route diagnostic (`open` or `blocked`), not proof of isolation. Both model counters are zero. |
+| `result`, `report` | Relative paths to `result.json` and `report.html`. |
+
+`not_checked` entries name a `control`, `code` and `detail`, and an `arm` for
+replay gaps. Interpret the codes as follows:
+
+- `not_requested` is an affected control left out by `--control`; `known_gap`
+  is a limitation listed in the trusted index. Neither changes `outcome`.
+- `recording_missing`, `recording_damaged`, `recording_version` and
+  `recording_mismatch` mean the referenced recording is absent, invalid or
+  fails its checksum, uses an unsupported version, or does not match the
+  control, variant or edition in the index. `pair_incomplete` means the index
+  entries do not cover both variants.
+- `tool_missing`, `omp_missing`, `environment` and `timeout` mean Bun is
+  missing, the OMP package is missing, the driver could not run in that
+  environment, or a replay ran out of time.
+- `edition_out_of_date` means the OMP entrypoint differs from its source or
+  the source is missing. Regenerate with `python3 scripts/build_omp_edition.py`.
+  L0 still replays the recordings against the generated edition, so a real
+  candidate mismatch still makes `outcome` `FAIL`.
+
+A changed prompt or model needs a model trial: recordings cannot show the
+new behavior. `code-review-eval-required` marks changes under
+`plugins/code-review/` except `tests/`, where the
+[maintainer's code-review eval](../CLAUDE.md#code-review-eval) is mandatory.
+`model-trial-recommended` is a path-based flag. Read the diff to determine
+whether the [Plan Review eval](../CLAUDE.md#plan-review-eval) or its reviewer
+comparison is required. OMP-only source changes do not trigger the mandatory
+Claude Code review eval.
+
+### Readiness and additional recordings
+
+For Readiness, run the script and rules from a trusted checkout outside the
+candidate repository. For Plan Review controls, run the `bun install` command
+above in the trusted checkout, not in the candidate repository. Pass explicit
+revisions and the control IDs to check:
+
+```sh
+out=$(mktemp -d)/l0
+python3 /path/to/trusted/av-marketplace/scripts/av_l0.py run \
+  --repo /path/to/candidate --base "$BASE_SHA" --head "$HEAD_SHA" \
+  --control plan-review.blocker-after-edit evaluation.edition --out "$out"
+```
+
+Read `outcome` and `controls` in `l0.json` before interpreting the comparative
+verdict. Then follow each arm's attempts and evidence references in
+`result.json` for the recorded inputs, execution, observations and judgments.
+A gap may leave no output or judgment. If `rules_changed` is nonempty,
+review those changes separately: L0 used the rules next to the trusted script.
+
+To add a control:
+
+1. Add a `controls` row to the [trusted index](../scripts/l0_recordings/index.json)
+   with `id`, `module`, `driver`, `decide`, `entrypoint`, `source`, `criterion`,
+   `does_not_prove` and `known_gaps`. If none of the existing drivers can
+   replay the control, add a new driver.
+2. Create synthetic `error` and `control` recordings and add them to the
+   index with each file's exact-byte `sha256` and expected observation.
+   Keep the expectations in the index.
+3. Add a test with a bad-code variant that the replay catches.
+
+If a fix and its replay land separately, whichever change merges second
+must reconcile the recording, `known_gaps` entry and bad-code test with the
+merged behavior.
+
+Keep private recordings outside the repository. Supply them only with
+`--recordings DIR`, whose `index.json` uses `kind: "l0_index"`,
+`schema_version: 1` and `controls: []`. The extra recordings extend existing
+controls; they cannot define new ones. Mark private entries `local_only`.
+L0 requires both a blocked route diagnostic and an offline boundary that it
+establishes and verifies itself: Seatbelt on macOS or a libseccomp socket
+filter on Linux. Use the `sandbox-exec` command above on macOS or the
+namespace command above on Linux, adding `--recordings DIR` to either.
+If L0 cannot verify its own offline boundary, it fails closed with exit `2`.
+A run with private recordings compares expected and actual observations in memory and
+withholds expected values, observations and driver errors from written
+artifacts. Run private recordings only against code you trust; this does not
+restrict what candidate code can do with files.
+
 ## Before the first attempt
 
 Use `demo/catalog.json`, `demo/profile.json` and `demo/plan.json` as field examples, not as defaults. Replace the synthetic profile with the owner's approved OMP quality profile. Keep the original three files and run:
