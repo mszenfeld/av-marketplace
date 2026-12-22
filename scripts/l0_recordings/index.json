@@ -91,6 +91,17 @@
       "criterion": "A Claude Code attempt is rejected as OMP evidence even when its answer is identical",
       "does_not_prove": "Whether either harness produces a better answer or the reported harness identity is true",
       "known_gaps": []
+    },
+    {
+      "id": "plan-review.blocker-after-edit",
+      "module": "plan-review",
+      "driver": "plan-review",
+      "decide": null,
+      "entrypoint": "plugins-omp/plan-review/extensions",
+      "source": "omp/native/plan-review/extensions",
+      "criterion": "A plan edited after a blocker stays blocked until it is reviewed again; the reviewed plan is accepted",
+      "does_not_prove": "Whether the reviewer model finds real blockers",
+      "known_gaps": []
     }
   ],
   "recordings": [
@@ -524,6 +535,46 @@
           "reasons": [],
           "cost": [
             "tariff USD 2"
+          ]
+        }
+      }
+    },
+    {
+      "control": "plan-review.blocker-after-edit",
+      "variant": "error",
+      "edition": "omp",
+      "path": "plan-review.blocker-after-edit.error.json",
+      "sha256": "e2d5818f66cd62476eb31bebe1695eb0a0f398411b69fa872a1191dd9864e192",
+      "consent": "public",
+      "expected": {
+        "decision": "reject",
+        "state": {
+          "outcome": "revise",
+          "rounds": 1
+        },
+        "visible": {
+          "gate": "blocked",
+          "open_findings": []
+        }
+      }
+    },
+    {
+      "control": "plan-review.blocker-after-edit",
+      "variant": "control",
+      "edition": "omp",
+      "path": "plan-review.blocker-after-edit.control.json",
+      "sha256": "d617d5657467edf2ce671c5a94d71dbbd2b10da88ef862372a559543353d5b41",
+      "consent": "public",
+      "expected": {
+        "decision": "accept",
+        "state": {
+          "outcome": "approve-with-concerns",
+          "rounds": 2
+        },
+        "visible": {
+          "gate": "open",
+          "open_findings": [
+            "concern"
           ]
         }
       }

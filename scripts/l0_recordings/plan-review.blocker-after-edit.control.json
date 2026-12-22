@@ -1,0 +1,46 @@
+{
+  "kind": "l0_recording",
+  "schema_version": 1,
+  "control": "plan-review.blocker-after-edit",
+  "variant": "control",
+  "edition": "omp",
+  "source": {
+    "origin": "synthetic",
+    "pattern": "AVH-53"
+  },
+  "input": {
+    "plans": {
+      "A": "# Feature plan\n\n1. Run `scripts/migrate.py`.\n",
+      "B": "# Feature plan\n\n1. Run `scripts/apply.py`.\n"
+    },
+    "steps": [
+      {"op": "write", "plan": "A"},
+      {
+        "op": "review",
+        "findings": [
+          {
+            "severity": "blocker",
+            "location": "Step 1",
+            "issue": "The script does not exist.",
+            "fix": "Name the existing script."
+          }
+        ],
+        "reviewer": "example/reviewer"
+      },
+      {"op": "write", "plan": "B"},
+      {
+        "op": "review",
+        "findings": [
+          {
+            "severity": "concern",
+            "location": "Step 1",
+            "issue": "No check confirms that the script succeeded.",
+            "fix": "Check the script's exit status."
+          }
+        ],
+        "reviewer": "example/reviewer"
+      },
+      {"op": "propose"}
+    ]
+  }
+}
