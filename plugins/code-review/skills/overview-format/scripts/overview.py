@@ -66,6 +66,7 @@ MAX_FILE_BYTES = 5 * 1024 * 1024
 AREAS = ("code", "tests", "docs", "config")
 TEST_DIRS = frozenset(("test", "tests", "__tests__", "spec", "specs", "e2e"))
 TEST_NAME = re.compile(r"^test_|_test\.|\.(?:test|spec)\.|Test\.php$")
+MAX_TEST_NAMES = 100
 TEST_DEFINITIONS = (
     re.compile(r"^\+?\s*(?:async\s+)?def (test_\w+)"),
     re.compile(r"""^\+?\s*(?:it|test)\(\s*(['"`])(.+?)\1"""),
@@ -318,8 +319,9 @@ def patch_filename(field: str, prefix: str) -> str | None:
 
 
 def diff_hunks(
-    repo: Path, base: str,
+    repo: Path, base: str, on_addition: Callable[[str, bytes], bool] | None,
 ) -> tuple[dict[str, list[tuple[int, int]]], dict[str, list[tuple[int, int]]]]:
+    """Collect hunk ranges; an addition callback can return False to stop receiving lines."""
     old: dict[str, list[tuple[int, int]]] = defaultdict(list)
     new: dict[str, list[tuple[int, int]]] = defaultdict(list)
     old_path = new_path = None
@@ -342,7 +344,11 @@ def diff_hunks(
                     if path is not None and (count := int(length) if length is not None else 1):
                         first_line = int(start)
                         ranges[path].append((first_line, first_line + count - 1))
-            elif not in_hunk and line.startswith((b"--- ", b"+++ ")):
+            elif in_hunk:
+                if on_addition is not None and new_path is not None and line.startswith(b"+"):
+                    if not on_addition(new_path, line):
+                        on_addition = None
+            elif line.startswith((b"--- ", b"+++ ")):
                 name = line[4:].removesuffix(b"\n").decode("utf-8", errors="surrogateescape")
                 if line.startswith(b"--- "):
                     old_path = patch_filename(name, "a/")
@@ -356,46 +362,33 @@ def diff_hunks(
     return old, new
 
 
-def patch_additions(repo: Path, base: str) -> Iterator[tuple[str, str]]:
-    patch = git(repo, *PATCH_ARGS, base, "--")
-    path = ""
-    in_hunk = False
-    for line in patch.split("\n"):
-        if line.startswith("diff --git "):
-            path, in_hunk = "", False
-        elif line.startswith("@@ "):
-            in_hunk = True
-        elif not in_hunk and line.startswith("+++ "):
-            path = patch_filename(line[4:], "b/") or ""
-        elif path and in_hunk and line.startswith("+"):
-            yield path, line[1:]
+def collect_test_name(names: dict[str, None], line: str) -> bool:
+    """Record a test definition, if present; return whether to keep scanning."""
+    for pattern in TEST_DEFINITIONS:
+        match = pattern.match(line)
+        if match is not None:
+            names[match[pattern.groups]] = None
+            return len(names) < MAX_TEST_NAMES
+
+    return True
 
 
-def untracked_lines(repo: Path, paths: Iterator[str]) -> Iterator[tuple[str, str]]:
+def untracked_lines(repo: Path, paths: Iterable[str]) -> Iterator[str]:
     for path in paths:
         data = read_worktree_file(repo / path)
         if data is not None:
-            for line in data.decode("utf-8", errors="surrogateescape").split("\n"):
-                yield path, line
+            yield from data.decode("utf-8", errors="surrogateescape").split("\n")
 
 
-def added_tests(repo: Path, base: str, files: list[ChangedFile], untracked: list[str]) -> list[str]:
-    if not files:
-        return []
-    changed = {entry.path for entry in files}
-    test_paths = {entry.path for entry in files if entry.area == "tests"}
-    names: dict[str, None] = {}
-    for entries in (patch_additions(repo, base), untracked_lines(repo, (path for path in untracked if path in test_paths))):
-        for path, line in entries:
-            if path not in changed:
-                continue
-            for pattern in TEST_DEFINITIONS:
-                match = pattern.match(line)
-                if match is not None:
-                    names[match[pattern.groups]] = None
-                    if len(names) == 100:
-                        return list(names)
-                    break
+def added_tests(
+    repo: Path, files: list[ChangedFile], untracked: list[str], names: dict[str, None],
+) -> list[str]:
+    if untracked and len(names) < MAX_TEST_NAMES:
+        test_paths = {entry.path for entry in files if entry.area == "tests"}
+        for line in untracked_lines(repo, (path for path in untracked if path in test_paths)):
+            if not collect_test_name(names, line):
+                break
+
     return list(names)
 
 
@@ -594,8 +587,12 @@ def repository_name(repo: Path) -> str:
 
 def task_id(title: str | None, branch: str) -> str | None:
     pattern = r"[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*"
-    match = re.search(pattern, title or "") or re.search(pattern, branch)
-    return match[0].upper() if match is not None and len(match[0]) <= 64 else None
+    match = re.match(rf"({pattern})(?=[:\s]|\Z)", title or "") or re.match(rf"[^/]+/({pattern})(?=-\w|\Z)", branch)
+    if match is None:
+        return None
+
+    task = match[1]
+    return task.upper() if len(task) <= 64 else None
 
 
 def json_unavailable(files: list[ChangedFile], uncommitted: list[str], repository: str) -> str | None:
@@ -637,7 +634,20 @@ def scope(repo: Path, args: argparse.Namespace) -> tuple[int, dict[str, object]]
     areas = {area: Totals() for area in AREAS}
     untracked_set = set(untracked)
     has_tracked_changes = any(entry.status != "A" or entry.path not in untracked_set for entry in files)
-    old_hunks, new_hunks = diff_hunks(repo, base) if has_tracked_changes else ({}, {})
+    test_names: dict[str, None] = {}
+    if has_tracked_changes:
+        scoped_paths = {entry.path for entry in files}
+
+        def inspect_addition(path: str, line: bytes) -> bool:
+            if path not in scoped_paths:
+                return True
+            end = -1 if line.endswith(b"\n") else None
+            return collect_test_name(test_names, line[1:end].decode("utf-8", errors="surrogateescape"))
+
+        old_hunks, new_hunks = diff_hunks(repo, base, inspect_addition)
+    else:
+        old_hunks, new_hunks = {}, {}
+
     file_details = []
     for entry in files:
         totals.include(entry)
@@ -667,7 +677,7 @@ def scope(repo: Path, args: argparse.Namespace) -> tuple[int, dict[str, object]]
         excluded_artifacts=len(all_files) - len(files), totals=asdict(totals),
         areas={area: asdict(value) for area, value in areas.items()}, uncommitted=uncommitted,
         json_unavailable=json_unavailable(files, uncommitted, repository),
-        tests_added=added_tests(repo, base, files, untracked), mode=choose_mode(totals), inputs=inputs,
+        tests_added=added_tests(repo, files, untracked, test_names), mode=choose_mode(totals), inputs=inputs,
     )
     return 0, output
 

@@ -143,9 +143,21 @@ class OverviewTests(unittest.TestCase):
                 self.assertEqual(len(scope["commits"][0]["full_sha"]), 40)
 
         plan = "docs/plans/p.md"
-        self.put(plan, "# Order-27 takes precedence over AVH-104\n")
-        scope = json.loads(self.cli("scope", "--plan", plan))
-        self.assertEqual(scope["task"], "ORDER-27")
+        for branch, title, task in (
+            ("feat/shop-142-checksums", "Order-27 takes precedence over SHOP-142", "ORDER-27"),
+            ("feat/shop-142-checksums", "Order-27: Check delivery", "ORDER-27"),
+            ("feat/shop-142-checksums", "Order-27", "ORDER-27"),
+            ("feat/shop-142-checksums", "Add SHA-256 checksums", "SHOP-142"),
+            ("fix/shop-142", "Node-18.x compatibility", "SHOP-142"),
+            ("dependabot/pip/requests-2.31.0", "Upgrade dependencies", None),
+            ("renovate/node-18.x", "Upgrade dependencies", None),
+            ("feat/node-18.x", "Upgrade Node", None),
+        ):
+            with self.subTest(branch=branch, title=title):
+                self.git("checkout", "-qB", branch)
+                self.put(plan, f"# {title}\n")
+                scope = json.loads(self.cli("scope", "--plan", plan))
+                self.assertEqual(scope["task"], task)
 
     def test_scope_reports_scopes_json_cannot_describe(self) -> None:
         self.put("docs/plans/p.md", "# Plan\n")
@@ -317,10 +329,22 @@ class OverviewTests(unittest.TestCase):
     def test_added_tests_are_named(self) -> None:
         self.put("tests/test_a.py", "def test_locks():\n    pass\n")
         self.put("web/a.test.ts", 'it("unlocks the account", () => {})\n')
+        self.put("docs/plans/lock.md", "Example:\n\n```python\ndef test_from_plan():\n    pass\n```\n")
         self.commit("Add Python and TypeScript tests")
         self.put("tests/UnlockTest.php", "<?php\npublic function testUnlock(): void {}\n")
         scope = json.loads(self.cli("scope"))
         self.assertEqual(scope["tests_added"], ["test_locks", "unlocks the account", "testUnlock"])
+
+    def test_scope_keeps_later_hunks_after_reaching_the_test_name_limit(self) -> None:
+        names = [f"test_case_{number}" for number in range(100)]
+        self.put("a.py", "".join(f"def {name}():\n    pass\n" for name in (*names, "test_overflow")))
+        self.put("z.py", "def test_late():\n    pass\n")
+        self.git("add", "a.py", "z.py")
+
+        scope = json.loads(self.cli("scope"))
+        self.assertEqual(scope["tests_added"], names)
+        self.assertEqual(next(entry["hunks"] for entry in scope["files"] if entry["path"] == "z.py"),
+                         {"old": [], "new": [[1, 2]]})
 
     def test_scope_does_not_count_unchanged_tests_in_a_rename(self) -> None:
         self.git("config", "diff.renames", "false")

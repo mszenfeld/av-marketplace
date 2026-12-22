@@ -16,6 +16,7 @@ from overview import (
     DIFF_OPTIONS,
     HUNK,
     MAX_FILE_BYTES,
+    OUTPUT_DIR,
     PATCH_ARGS,
     PRIVATE_KEY_MARKER,
     ChangedFile,
@@ -37,6 +38,7 @@ from overview import (
 
 SCHEMA_PATH = Path(__file__).resolve().parents[1] / "overview-v1.schema.json"
 MAX_DOCUMENT_BYTES = 1024 * 1024
+OUTPUT_PREFIX = f"{OUTPUT_DIR.as_posix()}/"
 KEYWORDS = frozenset((
     "$schema", "$id", "$defs", "$ref", "title", "description", "type", "properties", "required",
     "items", "enum", "const", "pattern", "minLength", "maxLength", "minItems", "maxItems", "minimum",
@@ -77,6 +79,7 @@ class ScopedDiff:
     files: list[ChangedFile]
     excluded: int
     untracked: frozenset[str]
+    excluded_tracked_additions: bool
 
 
 class Validation(NamedTuple):
@@ -344,13 +347,14 @@ def _patch_text(line: bytes, offset: int) -> str:
 
 
 def patch_evidence(
-    repo: Path, revisions: tuple[str, ...], sides: set[SidePath], cited: set[SidePath], candidates: dict[str, str],
+    repo: Path, revisions: tuple[str, ...], sides: set[SidePath], cited: set[SidePath],
+    candidates: dict[str, str], artifact_candidates: dict[str, str] | None,
 ) -> HunkRanges:
     command = ["git", *PATCH_ARGS, *revisions, "--"]
     ranges: HunkRanges = defaultdict(list)
     old_key: SidePath | None = None
     new_key: SidePath | None = None
-    scan_path: str | None = None
+    scan: tuple[str, dict[str, str]] | None = None
     started = False
 
     # Keep Git's full scope for rename matching and secret scanning, but don't buffer the patch.
@@ -358,7 +362,7 @@ def patch_evidence(
         assert diff.stdout is not None
         for line in diff.stdout:
             if line.startswith(b"diff --git "):
-                old_key = new_key = scan_path = None
+                old_key = new_key = scan = None
                 started = False
             elif line.startswith(b"@@ "):
                 started = True
@@ -385,11 +389,13 @@ def patch_evidence(
                         key = "new", path
                         if key in cited:
                             new_key = key
-                        if key in sides:
-                            scan_path = path
-            elif scan_path is not None and line.startswith(b"+"):
-                for value in secrets_in_line(scan_path, _patch_text(line, 1)):
-                    candidates.setdefault(value, scan_path)
+                        target = candidates if key in sides else artifact_candidates
+                        if target is not None and not path.startswith(OUTPUT_PREFIX):
+                            scan = path, target
+            elif scan is not None and line.startswith(b"+"):
+                path, target = scan
+                for value in secrets_in_line(path, _patch_text(line, 1)):
+                    target.setdefault(value, path)
         status = diff.wait()
 
     if status:
@@ -469,12 +475,19 @@ def scoped_diff(
         repo, revision["base"], untracked, None if local else revision["head"], DIFF_OPTIONS,
         inspect_untracked=inspect_untracked,
     )
-    files = [entry for entry in changed if not all(path.startswith(ARTIFACT_DIRS) for path in entry.paths())]
-    return ScopedDiff(files, len(changed) - len(files), frozenset(untracked))
+    files = []
+    untracked_set = frozenset(untracked)
+    excluded_tracked_additions = False
+    for entry in changed:
+        if not all(path.startswith(ARTIFACT_DIRS) for path in entry.paths()):
+            files.append(entry)
+        elif entry.added and entry.path not in untracked_set and not entry.path.startswith(OUTPUT_PREFIX):
+            excluded_tracked_additions = True
+    return ScopedDiff(files, len(changed) - len(files), untracked_set, excluded_tracked_additions)
 
 
 def git_issues(
-    repo: Path, document: dict, candidates: dict[str, str],
+    repo: Path, document: dict, candidates: dict[str, str], artifact_candidates: dict[str, str] | None,
 ) -> tuple[list[Diagnostic], ScopedDiff | None]:
     issues = []
     revision = document["revision"]
@@ -510,12 +523,18 @@ def git_issues(
                 ))
 
     def inspect_untracked(path: str, data: bytes) -> None:
-        if not path.startswith(ARTIFACT_DIRS):
+        target = candidates if local and not path.startswith(ARTIFACT_DIRS) else artifact_candidates
+        if target is not None and not path.startswith(OUTPUT_PREFIX):
             for line in data.decode("utf-8", errors="surrogateescape").split("\n"):
                 for value in secrets_in_line(path, line):
-                    candidates.setdefault(value, path)
+                    target.setdefault(value, path)
 
     diff = scoped_diff(repo, document, inspect_untracked=inspect_untracked)
+    if not local and artifact_candidates is not None:
+        # Even a committed overview can quote a local, untracked plan or report.
+        for path in untracked_paths(repo):
+            if not path.startswith(OUTPUT_PREFIX) and (data := read_worktree_file(repo / path)) is not None:
+                inspect_untracked(path, data)
     new_revision = None if local else head
     totals = Totals()
     tracked_additions = False
@@ -550,9 +569,11 @@ def git_issues(
         if (key := (location["side"], location["path"])) in sides
     }
     ranges: HunkRanges = {}
+    if artifact_candidates is not None and diff.excluded_tracked_additions:
+        tracked_additions = True
     if tracked_additions or any(key not in line_counts for key in cited):
         revisions = (base,) if local else (base, head)
-        ranges = patch_evidence(repo, revisions, sides, cited, candidates)
+        ranges = patch_evidence(repo, revisions, sides, cited, candidates, artifact_candidates)
     for key in cited:
         count = line_counts.get(key)
         if count:
@@ -575,8 +596,8 @@ def secret_issues(value: object, pattern: re.Pattern[str] | None, pointer: Point
             yield Diagnostic("secret", pointer, "String quotes a credential from the diff. Redact it before export.")
 
 
-def validate(data: bytes, directory: Path | None) -> Validation:
-    """Validate bounded JSON bytes and keep the diff and credentials used for validation."""
+def validate(data: bytes, directory: Path | None, *, scan_artifacts: bool = False) -> Validation:
+    """Validate JSON and optionally collect a wider credential set for rendered outputs."""
     if len(data) > MAX_DOCUMENT_BYTES:
         return Validation(None, [Diagnostic("too-large", (), "Document exceeds 1048576 bytes.")], {}, None)
     try:
@@ -597,10 +618,16 @@ def validate(data: bytes, directory: Path | None) -> Validation:
     issues.extend(identifier_issues(document))
     issues.extend(in_document_order(list(consistency_issues(document)), document))
     candidates: dict[str, str] = {}
-    repository_issues, diff = git_issues(repo_root(directory), document, candidates)
+    artifact_candidates: dict[str, str] | None = {} if scan_artifacts else None
+    repository_issues, diff = git_issues(repo_root(directory), document, candidates, artifact_candidates)
     issues.extend(in_document_order(repository_issues, document))
     pattern = secret_pattern(candidates)
     issues.extend(secret_issues(document, pattern))
+    if artifact_candidates:
+        # Keep JSON string validation scoped; the wider set is for artifact checks and diagnostics.
+        for value, path in artifact_candidates.items():
+            candidates.setdefault(value, path)
+        pattern = secret_pattern(candidates)
     if pattern is not None:
         # Known schema field names must remain valid pointers even if they happen to match a short password.
         unknown = {issue.pointer for issue in issues if issue.code == "unknown-field"}

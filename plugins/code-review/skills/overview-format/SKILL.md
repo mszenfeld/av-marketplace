@@ -85,7 +85,7 @@ For a language whose primary tag is not `en`, supply an English `pullRequest` la
 
 ## Credential literals are never written
 
-Before writing any JSON string or SVG, replace each credential value with its first four characters followed by `…[REDACTED]`. Use fewer than four characters if that prefix would expose the whole value. For example, write `API_TOKEN = "ghp_…[REDACTED]"`. This includes Delivery lines and all quoted evidence. Do not copy a screenshot that shows a credential: binary images are not scanned. `check` scans JSON, HTML, PR Markdown and SVGs for known candidates from the diff cited by the document. This does not replace masking before the first write.
+Before writing any JSON string or SVG, replace each credential value with its first four characters followed by `…[REDACTED]`. Use fewer than four characters if that prefix would expose the whole value. For example, write `API_TOKEN = "ghp_…[REDACTED]"`. This includes Delivery lines and all quoted evidence. Do not copy a screenshot that shows a credential: binary images are not scanned. JSON validation finds candidates in the scoped diff. The HTML, PR Markdown and SVG checks and renderer diagnostics also use candidates from changes to plans and reports and from nonignored untracked text files. Nothing in `docs/reviews/overviews/` supplies candidates. These checks do not replace masking before the first write.
 
 ## Role of the change
 
@@ -171,7 +171,7 @@ Use `kind: screenshot` only when the evidence already has an image of the releva
 
 For a diagram or mockup, write `<figures>F<n>.svg`. Immediately before writing or replacing it, run `git check-ignore -q -- '<actual SVG path>'`. Stop without writing if Git does not ignore that path.
 
-Use exactly one well-formed `<svg>` root and nothing else. No XML declarations, comments, processing instructions, CDATA, `<style>`, `<foreignObject>`, scripts or event handlers. The renderer checks an SVG element and attribute allowlist before embedding the file. Use classes for style and only `none`, `currentColor`, `url(#…)` or `var(--…)` for paint colors. Marker references must stay in the document. Use UTF-8 and at most 1 MiB per SVG.
+Use exactly one well-formed `<svg>` root and nothing else. No XML declarations, comments, processing instructions, CDATA, `<style>`, `<foreignObject>`, scripts or event handlers. Do not use literal `{{` in SVG; the overview reserves it for template placeholders. The renderer checks an SVG element and attribute allowlist before embedding the file. Use classes for style and only `none`, `currentColor`, `url(#…)` or `var(--…)` for paint colors. Marker references must stay in the document. Use UTF-8 and at most 1 MiB per SVG.
 
 Use a 760-unit-wide `viewBox` and `width="100%"`. At 12px, allow about 6.6 units per character (7.2 for mono); at 13px and weight 600, allow 7.6. A box fits roughly `(width − 24) / character width` characters per line. Break longer labels across lines and leave a gap for arrow labels.
 

@@ -216,9 +216,9 @@ def code(text: str) -> str:
     return f"<code{style}>{esc_literal(text)}</code>"
 
 
-MD_PUNCTUATION = re.compile(r"[\\`*_\[\]{}#|~>]")
+MD_PUNCTUATION = re.compile(r"[\\`*_\[\]{}#|~>]|@(?=[\w-])")
 MD_LIST_START = re.compile(r"^(\d+)([.)])")
-MD_AUTOLINK = re.compile(r"(https?|ftp)(?=://)|(www)(?=\.)|(?<=\w)@(?=[\w-]+\.)", re.I)
+MD_AUTOLINK = re.compile(r"(https?|ftp)(?=://)|(www)(?=\.)", re.I)
 # Markdown block boundaries must never come from the contents of a literal.
 MD_LINE_BREAK = re.compile(r"[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 
@@ -226,9 +226,12 @@ MD_LINE_BREAK = re.compile(r"[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 def md_text(text: str, *, literal: bool = False) -> str:
     if not literal:
         text = overview.normalize(text)
-    escaped = MD_PUNCTUATION.sub(lambda match: "\\" + match[0], text.replace("&", "&amp;").replace("<", "&lt;"))
-    # Disable Markdown's automatic links without changing the displayed text.
-    escaped = MD_AUTOLINK.sub(lambda match: "\\" + match[0] if match[0] == "@" else match[0] + "\\", escaped)
+    # GitHub resolves mentions after decoding character entities and backslash escapes.
+    escaped = MD_PUNCTUATION.sub(
+        lambda match: "`@`" if match[0] == "@" else "\\" + match[0],
+        text.replace("&", "&amp;").replace("<", "&lt;"),
+    )
+    escaped = MD_AUTOLINK.sub(r"\g<0>\\", escaped)
     if literal:
         escaped = MD_LINE_BREAK.sub(lambda match: f"&#{ord(match[0])};", escaped)
     if escaped.startswith(("-", "+", "=")):
@@ -860,6 +863,8 @@ def svg_problems(text: str, prefix: str, path: str) -> list[str]:
     # Comments, CDATA and processing instructions have different parsing rules.
     if "<!" in text or "<?" in text:
         return [f"{prefix}: SVG must not contain comments, declarations or processing instructions"]
+    if "{{" in text:
+        return [f"{prefix}: SVG must not contain '{{{{'; this sequence is reserved for template placeholders"]
     try:
         root = ElementTree.fromstring(text)
     except ElementTree.ParseError:
@@ -938,7 +943,7 @@ def figure_markup(
 def render_document(repo: Path, artifacts: ArtifactSet) -> RenderResult:
     """Validate the document and figures, then render from the validated diff snapshot."""
     data = read_bounded(artifacts.json, overview_json.MAX_DOCUMENT_BYTES)
-    validation = overview_json.validate(data, repo)
+    validation = overview_json.validate(data, repo, scan_artifacts=True)
     warnings, problems = [], []
     for issue in validation.issues:
         (warnings if issue.level == "warning" else problems).append(f"json {issue.describe()}")

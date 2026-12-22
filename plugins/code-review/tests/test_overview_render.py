@@ -354,6 +354,7 @@ class OverviewRenderTests(unittest.TestCase):
             "<svg><!-- diagram notes --><rect/></svg>",
             '<svg><path marker-end="url(https://example.invalid/a.svg#a)"/></svg>',
             '<svg><g xmlns="http://www.w3.org/1999/xhtml"><rect/></g></svg>',
+            SVG.replace(">Checkout</text>", ">{{TITLE}}</text>"),
         ):
             with self.subTest(svg=text):
                 self.svg.write_text(text, encoding="utf-8")
@@ -432,6 +433,37 @@ class OverviewRenderTests(unittest.TestCase):
         self.assertNotIn(old, output)
         self.assertNotIn(later, output)
 
+    def test_final_check_rejects_credentials_quoted_from_qa_reports(self) -> None:
+        tracked, untracked = "fixture-cited-qa-value", "fixture-untracked-qa-value"
+        cited_report = Path("docs/testing/reports/cited-qa.md")
+        local_report = Path("docs/testing/reports/local-qa.md")
+        (self.repo / cited_report).parent.mkdir(parents=True, exist_ok=True)
+        (self.repo / cited_report).write_text(f'password = "{tracked}"\n', encoding="utf-8")
+        head = conformance.commit_worktree(
+            self.repo, self.env, {"date": "2026-01-04T10:00:00+00:00", "message": "Add cited QA report"},
+        )
+        (self.repo / local_report).write_text(f'password = "{untracked}"\n', encoding="utf-8")
+
+        document = fixture_document("full")
+        document["revision"]["head"] = head
+        document["verification"]["checks"][0]["result"] = (
+            f"QA recorded {tracked} and {untracked} while checking that checkout preserves the original "
+            "cart state when the customer leaves and then returns to the checkout page to confirm "
+            "the order before submitting it"
+        )
+        self.write_document(document)
+        self.render()
+
+        output = self.check("--final", code=1)
+        for report in (cited_report, local_report):
+            with self.subTest(report=report):
+                self.assertIn(f'problem: secret from {report} appears in {self.paths["pr"]}: fixt…[REDACTED]', output)
+        self.assertIn('warning: long sentence in #evidence: "Pass QA recorded fixt…[REDACTED]', output)
+        self.assertNotIn(tracked, output)
+        self.assertNotIn(untracked, output)
+        for path in (self.document, self.html, self.pr, self.svg):
+            self.assertFalse(path.exists())
+
     def test_pr_escapes_markup_from_strings(self) -> None:
         document = fixture_document("short")
         document["rules"][0]["text"] = "<b>x</b> | {{TITLE}} - [ ] keeps working"
@@ -483,6 +515,18 @@ class OverviewRenderingTests(unittest.TestCase):
         files = [overview.ChangedFile(path, None, "M", 5, 1, overview.classify_area(path)) for path in paths]
         labels, _ = overview_render.labels_for(document["language"])
         return overview_render.RenderContext(files, 0, figures or {}, "example.json", "1" * 64, labels)
+
+    def test_pr_renders_user_and_team_mentions_as_literal_text(self) -> None:
+        document = fixture_document("short")
+        document["summary"]["lead"] = "Review @someone and @org/team."
+        document["verification"]["checks"][0].update(
+            check="compare @someone", result="@someone  copied @org/team and wrote to dev@example.org",
+        )
+
+        pr = overview_render.render_pr(document)
+
+        self.assertIn("Review `@`someone and `@`org/team.", pr)
+        self.assertIn("- `compare @someone` → `@`someone  copied `@`org/team and wrote to dev`@`example.org (pass)", pr)
 
     def test_terms_are_marked_once_per_section(self) -> None:
         document = fixture_document("short")
