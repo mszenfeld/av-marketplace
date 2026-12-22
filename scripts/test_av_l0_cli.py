@@ -51,9 +51,11 @@ MUTATIONS = (
 
 
 def git(repo: Path, *args: str) -> str:
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
     return subprocess.run(
         ["git", "-c", "user.name=L0", "-c", "user.email=l0@example.invalid", *args],
-        cwd=repo, check=True, capture_output=True, text=True,
+        cwd=repo, env=env, check=True, capture_output=True, text=True,
     ).stdout.strip()
 
 
@@ -181,12 +183,16 @@ class CliTests(unittest.TestCase):
     def test_missing_damaged_old_and_mismatched_recordings(self) -> None:
         entry = next(row for row in INDEX["recordings"] if row["control"] == "qa.skip")
         data = read_json(RECORDINGS / entry["path"])
+        blocked_path = "damaged.json/recording.json"
+        invalid_input = encode(dict(data, input={}))
         folder = self.extra([
-            dict(entry, path="missing.json"), dict(entry, path="damaged.json"),
+            dict(entry, path="missing.json"), dict(entry, path="damaged.json"), dict(entry, path=blocked_path),
+            dict(entry, path="invalid-input.json", sha256=hashlib.sha256(invalid_input).hexdigest()),
             *(dict(entry, path=name, sha256=hashlib.sha256(encode(dict(data, **diff))).hexdigest())
               for name, diff in (("old.json", {"schema_version": 0}), ("claude.json", {"edition": "claude"}))),
         ])
         (folder / "damaged.json").write_bytes(b"not the referenced bytes")
+        (folder / "invalid-input.json").write_bytes(invalid_input)
         (folder / "old.json").write_bytes(encode(dict(data, schema_version=0)))
         (folder / "claude.json").write_bytes(encode(dict(data, edition="claude")))
         self.qa_change()
@@ -200,8 +206,12 @@ class CliTests(unittest.TestCase):
         self.assertIsNone(evidence["judgment"])
         for key in ("input", "execution"):
             self.assertTrue((out / evidence[key]).is_file())
-        self.assertEqual({item["code"] for item in report["not_checked"] if item.get("arm") == "candidate"},
+        gaps = [item for item in report["not_checked"] if item.get("arm") == "candidate"]
+        self.assertEqual({item["code"] for item in gaps},
                          {"recording_missing", "recording_damaged", "recording_version", "recording_mismatch"})
+        self.assertIn(blocked_path, {item["detail"] for item in gaps if item["code"] == "recording_missing"})
+        self.assertEqual([item["code"] for item in gaps if item["detail"].startswith("invalid-input.json: ")],
+                         ["recording_damaged"])
         series, = read_json(out / "result.json")["series"]
         self.assertEqual(series["verdict"], "INCOMPLETE")
 
@@ -212,23 +222,6 @@ class CliTests(unittest.TestCase):
         out, text = self.run_l0("--control", "qa.skip", "--recordings", str(folder), expected=2)
         self.assertIn("recording path", text)
         self.assertFalse((out / "result.json").exists())
-
-    def test_plan_review_recording_requires_a_review_step(self) -> None:
-        cid = "plan-review.blocker-after-edit"
-        entry = next(row for row in INDEX["recordings"] if row["control"] == cid and row["variant"] == "control")
-        recording = read_json(RECORDINGS / entry["path"])
-        steps = recording["input"]["steps"]
-        recording["input"]["steps"] = [step for step in steps if step["op"] != "review"]
-        body = encode(recording)
-        folder = self.extra([dict(entry, path="missing-review.json", sha256=hashlib.sha256(body).hexdigest())])
-        (folder / "missing-review.json").write_bytes(body)
-        (self.repo / "extra.txt").touch()
-
-        out, _ = self.run_l0("--control", cid, "--recordings", str(folder), expected=1)
-        summary = read_json(out / "l0.json")
-        self.assertEqual(summary["outcome"], "INCOMPLETE")
-        self.assertEqual({item["code"] for item in summary["not_checked"] if item.get("arm") == "candidate"},
-                         {"recording_damaged"})
 
     def test_explicit_control_keeps_other_affected_controls_visible(self) -> None:
         path = "plugins/code-review/agents/challenger.md"
@@ -368,6 +361,39 @@ class CliTests(unittest.TestCase):
         output = read_json(out / row["evidence"]["output"])
         self.assertEqual({item["variant"]: item["match"] for item in output["observations"]},
                          {"error": True, "control": True})
+
+
+class PlanReviewDriverTests(unittest.TestCase):
+    def test_plan_review_recording_requires_a_review_step(self) -> None:
+        bun = shutil.which("bun")
+        if bun is None:
+            self.fail(f"Install Bun before running the L0 CLI tests: {BUN_INSTALL}")
+        modules = omp_modules(REPO)
+        if modules is None:
+            self.fail(OMP_INSTALL)
+
+        cid = "plan-review.blocker-after-edit"
+        control = next(row for row in INDEX["controls"] if row["id"] == cid)
+        entry = next(row for row in INDEX["recordings"] if row["control"] == cid and row["variant"] == "control")
+        recording = read_json(RECORDINGS / entry["path"])
+        steps = recording["input"]["steps"]
+        recording["input"]["steps"] = [step for step in steps if step["op"] != "review"]
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            driver = root / "l0_plan_review.ts"
+            shutil.copyfile(REPO / "scripts" / driver.name, driver)
+            (root / "node_modules").symlink_to(modules, target_is_directory=True)
+            path = root / "missing-review.json"
+            path.write_bytes(encode(recording))
+
+            proc = subprocess.run(
+                [bun, "--no-install", driver, REPO / control["entrypoint"], path],
+                cwd=root, env=driver_env(root), capture_output=True, text=True, check=False,
+            )
+
+        self.assertEqual(proc.returncode, 4, proc.stderr)
+        self.assertIn("must include a review step", proc.stderr)
 
 
 class RunnerTests(unittest.TestCase):

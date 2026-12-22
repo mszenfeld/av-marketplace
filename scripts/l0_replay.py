@@ -115,7 +115,7 @@ class ReplayWork:
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(["git", "-C", repo, *args], capture_output=True)
+    return subprocess.run(["git", "-C", repo, *args], capture_output=True, check=False)
 
 
 def git_bytes(repo: Path, *args: str) -> bytes:
@@ -144,7 +144,7 @@ def export_revision(repo: Path, root: Path, revision: str) -> None:
 
     with tempfile.TemporaryFile() as archive:
         result = subprocess.run(["git", "-C", repo, "archive", "--format=tar", revision],
-                                stdout=archive, stderr=subprocess.PIPE)
+                                stdout=archive, stderr=subprocess.PIPE, check=False)
         if result.returncode:
             raise ValueError(f"Git archive failed: {os.fsdecode(result.stderr).strip()}")
         archive.seek(0)
@@ -260,7 +260,7 @@ def offline_prefix() -> tuple[str, ...] | None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             result = subprocess.run((*prefix, sys.executable, "-I", "-B", "-c", _OFFLINE_PROBE),
-                                    cwd=root, env=driver_env(root), capture_output=True, timeout=10)
+                                    cwd=root, env=driver_env(root), capture_output=True, timeout=10, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return prefix if result.returncode == 0 else None
@@ -355,7 +355,7 @@ def verify_trusted(scripts: Path, trusted: dict[Path, bytes | None]) -> None:
     for path, before in trusted.items():
         try:
             after = path.read_bytes()
-        except (FileNotFoundError, IsADirectoryError, PermissionError):
+        except OSError:
             after = None
         require(before == after, "trusted replay files", "trusted_files_changed")
 

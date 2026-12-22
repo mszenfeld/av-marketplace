@@ -128,6 +128,20 @@ class DriverTests(unittest.TestCase):
                     self.assertEqual(list(caller.iterdir()), [])
                     self.assertFalse(caller_index.exists())
 
+    def test_code_review_report_with_lone_surrogate_is_invalid(self) -> None:
+        control = next(row for row in _index()["controls"] if row["id"] == "code-review.false-alarm")
+        path = RECORDINGS / "code-review.false-alarm.control.json"
+        recording = loads(path.read_bytes(), str(path))
+        recording["input"]["report"] += "\ud800"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            changed = root / "recording.json"
+            changed.write_text(json.dumps(recording), encoding="utf-8")
+
+            proc = _run(control, changed, root)
+
+        self.assertEqual(proc.returncode, 4, proc.stderr)
+
     def test_missing_required_input_and_missing_tool_have_distinct_codes(self) -> None:
         control = next(row for row in _index()["controls"] if row["id"] == "evaluation.resume-billing")
         recording = RECORDINGS / "evaluation.resume-billing.control.json"

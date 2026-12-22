@@ -34,6 +34,8 @@ def _required(data: dict, key: str, kind: type[T]) -> T:
     value = data.get(key)
     if not isinstance(value, kind):
         raise InvalidRecording(f"Recording field {key!r} must be {kind.__name__}.")
+    if isinstance(value, str) and _SURROGATE.search(value):
+        raise InvalidRecording(f"Recording field {key!r} must be valid UTF-8.")
     return value
 
 
@@ -198,9 +200,9 @@ def _delivery(root: Path, entrypoint: Path, data: dict) -> dict:
 def _evaluation_paths(root: Path, files: dict) -> dict[Path, str]:
     paths: dict[Path, str] = {}
     for name in files:
+        if _SURROGATE.search(name):
+            raise InvalidRecording("Evaluation file names must be valid UTF-8.")
         text = _required(files, name, str)
-        if _SURROGATE.search(name) or _SURROGATE.search(text):
-            raise InvalidRecording("Evaluation file names and contents must be valid UTF-8.")
 
         path = Path(name)
         if path.is_absolute() or ".." in path.parts or any(char in name for char in ":\\\0"):
