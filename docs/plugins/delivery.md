@@ -2,7 +2,7 @@
 
 Delivery runs approved plans task by task, or delivers an existing plan with `/delivery:execute <PLAN_PATH>`. Each task goes to the agent the router selects from its file list, then receives a review and its own commit. After the last task, Delivery runs the plan's Verification, QA when the change is testable, and a full code review. It ends by writing a change overview for the reviewer. Delivery never asks which developer should implement a task. When a bug's cause is unconfirmed, a [debug run](#debugging) gathers evidence, tries to reproduce the bug and tests hypotheses before asking whether to fix it.
 
-**Version:** 0.13.0
+**Version:** 0.13.2
 
 ## How a delivery starts
 
@@ -58,8 +58,9 @@ In OMP, before every [Plan Review](plan-review.md) reviewer round, Delivery answ
 
 In plan mode, the planner reads the error, the code it points to and recent changes before choosing a plan. This triage is read-only. You can override it by asking for a debug plan or a task plan, and you approve or reject the plan it writes.
 
-- Use a debug plan for wrong existing behavior (an error, crash, failing test or CI job, wrong output, regression or slowdown) whose cause the code does not confirm, or when the request asks only for analysis of such a problem.
-- Use a task plan for new or changed behavior, or a defect whose cause the code confirms. For a defect, the fix task starts with a failing regression test.
+- If you ask only why something went wrong, you get a debug plan with `**Scope:** analysis` even when the cause is clear. Delivery waits for plan approval before reproducing the problem.
+- For a requested fix, use a debug plan when the cause is unclear. If the code confirms the cause, use a task plan starting with a failing regression test.
+- Use a task plan for new or changed behavior.
 - Use a task plan when the request names a `needs-plan` [debug report](#back-to-planning). The handoff describes what to plan.
 
 In OMP, [Plan Review](plan-review.md) also reviews debug plans before approval. `/delivery:debug` bypasses plan mode and Plan Review.
@@ -178,7 +179,9 @@ The check also looks for common secret patterns across the entire report, includ
 
 ### Fixing through Delivery
 
-`Fix it` passes the existing `docs/debugging/` report to regular Delivery as a plan with one task. The report must pass the check before hand-off, because Delivery [commits it as the plan](#branch-and-plan-location) before routing the task. The implementing agent writes a regression test that fails for the same reason as the reproduction, then fixes the cause. The task reviewer checks the fix before the task commit.
+`Fix it` passes the existing `docs/debugging/` report to regular Delivery as a plan with one task. The report must pass the check before hand-off, because Delivery [commits it as the plan](#branch-and-plan-location) before routing the task.
+
+When the task lists a test file, the implementing agent writes and runs the regression test before changing production code. Delivery stops before staging the fix unless the agent reports the command and the failure it observed for the reported symptom. Running the reproduction alone or testing old code after the fix does not count. The task reviewer checks the fix before the task commit.
 
 Delivery's independent Verification runs the three checks listed in the plan: `Regression test`, `Reported case` (the original reproduction now exits 0) and `Affected checks` (tests for the touched modules). When an automated regression test cannot express the defect, omit its file and check and put `**Regression test:** none: <why>` in the task. If the reported case can only be checked by hand, give its steps in Verification and mark it `manual`. Delivery then runs its usual QA for testable changes, code review and change overview.
 
@@ -195,7 +198,7 @@ If possible secrets remain or the check did not run successfully after three inv
 A fix needs a task plan when:
 
 - (a) It needs more than one Delivery task, including when the fix and regression test span different stacks.
-- (b) It changes a public API, a data schema, a migration, or a file or wire format that other code, systems or users rely on.
+- (b) It changes a public API, a data schema, a migration, or a file or wire format that other code, systems or users rely on. If resolving one of the reported symptoms depends on a consumer confirming that contract, Delivery hands off the whole problem instead of offering a partial fix.
 - (c) Two or more sound fixes involve a trade-off that needs a decision.
 - (d) At least three earlier reports for the same problem have outcome `fix-failed`.
 
