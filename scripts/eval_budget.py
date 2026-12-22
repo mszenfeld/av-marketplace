@@ -227,7 +227,6 @@ def _trials(
             "quality_baseline_id": frozen["quality_baseline_id"],
             "metric_profile": frozen["metric_profile"],
             "grader_version": grader_version,
-            "per": judging["per"] if judging else None,
         }
     )
     for group in ("calibration", "cases"):

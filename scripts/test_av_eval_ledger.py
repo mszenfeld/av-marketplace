@@ -439,6 +439,50 @@ class LedgerTests(unittest.TestCase):
             self.claim(parts, item, 634), "refused", "attempts_exhausted"
         )
 
+    def test_settle_and_retry_refuse_backdated_timestamps(self) -> None:
+        self.ledger.set_period(period(), STAMP)
+        parts = documents()
+        item = work(self.approve(parts))
+        grant = self.claim(parts, item, 2)
+        bill = settlement(grant, actual_routes(parts, item))
+        before = self.ledger.status("run", stamp(3))
+
+        with self.assertRaisesRegex(Invalid, "invalid_timestamp: at"):
+            self.ledger.settle(bill, stamp(1))
+        self.assertEqual(self.ledger.status("run", stamp(3)), before)
+
+        self.ledger.settle(bill, stamp(4))
+        settled = self.ledger.status("run", stamp(4))
+        with self.assertRaisesRegex(Invalid, "invalid_timestamp: at"):
+            self.claim(parts, item, 3)
+        self.assertEqual(self.ledger.status("run", stamp(4)), settled)
+        self.assertEqual(self.claim(parts, item, 4)["decision"], "granted")
+
+    def test_reconcile_refuses_changes_to_settled_run(self) -> None:
+        self.ledger.set_period(period(), STAMP)
+        parts = documents()
+        item = work(self.approve(parts))
+        grant = self.claim(parts, item)
+        bill = settlement(grant, actual_routes(parts, item), cost=None)
+        self.ledger.settle(bill, stamp(3))
+        resolved = bill | {"usage": bill["usage"] | {"plan_usd": 1}}
+        evidence = self.root / "bill"
+        evidence.write_bytes(b"billing export")
+        self.ledger.reconcile(resolved, evidence, stamp(4))
+        before = self.ledger.status("run", stamp(5))
+
+        changed = resolved | {"usage": resolved["usage"] | {"plan_usd": 2}}
+        for case, submitted, proof, contents in (
+            ("settlement", changed, evidence, b"billing export"),
+            ("evidence path", resolved, self.root / "copy", b"billing export"),
+            ("evidence contents", resolved, evidence, b"updated billing export"),
+        ):
+            with self.subTest(change=case):
+                proof.write_bytes(contents)
+                with self.assertRaisesRegex(Invalid, "identity_conflict: settlement"):
+                    self.ledger.reconcile(submitted, proof, stamp(5))
+                self.assertEqual(self.ledger.status("run", stamp(5)), before)
+
     def test_approval_edits_limits_without_resetting_attempts_or_charges(self) -> None:
         self.ledger.set_period(period(), STAMP)
         original = documents(series_limits={"plan_usd": Decimal("12.8")})
@@ -1344,6 +1388,149 @@ class LedgerTests(unittest.TestCase):
             99_999_998,
         )
 
+    def test_partial_routes_block_grants_until_reconciled(self) -> None:
+        self.ledger.set_period(period(api_usd=10), STAMP)
+        catalog, profile, plan = inputs()
+        plan["series_id"] = "source"
+        for arm in (profile["baseline"], plan["candidate"]):
+            arm["roles"].append(
+                dict(arm["roles"][0], role="scout", requested_model="a")
+            )
+        _, budget, tariff = documents(judging_per=None)
+        source = (freeze(catalog, profile, plan, STAMP), budget, tariff)
+        unrelated = documents(series_id="unrelated", judging_per=None)
+        item = work(self.approve(source))
+        other = work(self.approve(unrelated), "baseline")
+
+        grant = self.claim(source, item)
+        reviewer, scout = actual_routes(source, item)
+        bill = settlement(grant, [reviewer], cost=None, api=None)
+        self.ledger.settle(bill, stamp(3))
+        self.assert_decision(
+            self.claim(unrelated, other, 4), "refused", "unreconciled_charge"
+        )
+
+        proof = self.root / "billing-proof"
+        proof.write_bytes(b"billing export")
+        paid_scout = dict(scout, billing_source="api")
+        resolved = bill | {
+            "routes": [reviewer, paid_scout],
+            "usage": bill["usage"] | {"api_usd": 2, "plan_usd": 1},
+        }
+        changed_reviewer = dict(reviewer, reasoning="low")
+        with self.assertRaisesRegex(Invalid, "identity_conflict: settlement"):
+            self.ledger.reconcile(
+                resolved | {"routes": [changed_reviewer, paid_scout]}, proof, stamp(4)
+            )
+        self.ledger.reconcile(resolved, proof, stamp(4))
+        self.assertEqual(self.claim(unrelated, other, 5)["decision"], "granted")
+        self.assertEqual(
+            self.ledger.status("unrelated", stamp(5))["left"]["period"]["api_usd"], 8
+        )
+
+    def test_oversized_usage_leaves_run_and_shared_period_unchanged(self) -> None:
+        self.ledger.set_period(period(), STAMP)
+        parts = documents()
+        unrelated = documents(series_id="unrelated")
+        item = work(self.approve(parts))
+        other = work(self.approve(unrelated), "baseline")
+        grant = self.claim(parts, item)
+        bill = settlement(grant, actual_routes(parts, item))
+        before = self.ledger.status("run", stamp(3))
+
+        for key in bill["usage"]:
+            with self.subTest(field=key):
+                oversized = bill | {"usage": bill["usage"] | {key: 10**15 + 1}}
+                with self.assertRaises(Invalid) as error:
+                    self.ledger.settle(oversized, stamp(3))
+                self.assertEqual(
+                    error.exception.issue,
+                    {"code": "invalid_field", "field": f"settlement.usage.{key}"},
+                )
+
+        self.assertEqual(self.ledger.status("run", stamp(3)), before)
+        self.assertEqual(self.claim(unrelated, other, 4)["decision"], "granted")
+
+    def test_settlement_refuses_missing_or_changed_artifacts(self) -> None:
+        self.ledger.set_period(period(), STAMP)
+        parts = documents()
+        item = work(self.approve(parts))
+        grant = self.claim(parts, item)
+        record = trial(self.root, parts[0], name=grant["run_id"])
+        result = file_result(self.root, record)
+        bill = settlement(
+            grant, actual_routes(parts, item), status="completed", result=result
+        )
+        before = self.ledger.status("run", stamp(3))
+
+        for role in ("execution", "output"):
+            path = Path(result[role]["path"])
+            original = path.read_bytes()
+            for missing in (True, False):
+                with self.subTest(role=role, missing=missing):
+                    if missing:
+                        path.unlink()
+                    else:
+                        path.write_bytes(b"changed")
+                    with self.assertRaisesRegex(
+                        Invalid, r"result_missing: settlement\.result"
+                    ):
+                        self.ledger.settle(bill, stamp(3))
+                    self.assertEqual(self.ledger.status("run", stamp(3)), before)
+                path.write_bytes(original)
+
+        self.assertEqual(self.ledger.settle(bill, stamp(3))["state"], "completed")
+
+    def test_completed_settlement_requires_routes_for_all_approved_roles(self) -> None:
+        self.ledger.set_period(period(), STAMP)
+        catalog, profile, plan = inputs()
+        plan["series_id"] = "run"
+        for arm in (profile["baseline"], plan["candidate"]):
+            arm["roles"].append(
+                dict(arm["roles"][0], role="scout", requested_model="a")
+            )
+        _, budget, tariff = documents(judging_per=None)
+        parts = (freeze(catalog, profile, plan, STAMP), budget, tariff)
+        item = work(self.approve(parts))
+        grant = self.claim(parts, item)
+        routes = actual_routes(parts, item)
+        record = trial(self.root, parts[0], name=grant["run_id"])
+        bill = settlement(
+            grant, routes, status="completed", result=file_result(self.root, record)
+        )
+
+        for reported in ([], routes[:1]):
+            with self.subTest(route_count=len(reported)):
+                with self.assertRaises(Invalid) as error:
+                    self.ledger.settle(bill | {"routes": reported}, stamp(3))
+                self.assertEqual(
+                    error.exception.issue,
+                    {"code": "unknown_route", "field": "settlement.routes"},
+                )
+                snapshot = self.ledger.status("run", stamp(4))
+                self.assertEqual(snapshot["runs"][0]["state"], "running")
+                self.assertEqual(
+                    snapshot["coverage"]["costs"]["reserved"]["plan_usd"],
+                    grant["reserved"]["plan_usd"],
+                )
+
+        self.assertEqual(self.ledger.settle(bill, stamp(5))["state"], "completed")
+        self.assertEqual(self.claim(parts, item, 5)["decision"], "reuse")
+
+    def test_model_free_run_can_complete_without_routes(self) -> None:
+        self.ledger.set_period(period(), STAMP)
+        catalog, profile, plan = inputs()
+        for arm in (profile["baseline"], plan["candidate"]):
+            arm.update(uses_model=False, roles=[])
+        plan["variable"] = {"kind": "plugin", "name": "review"}
+        plan["candidate"]["plugins"]["review"]["version"] = "2"
+        _, budget, tariff = documents(judging_per=None)
+        parts = (freeze(catalog, profile, plan, STAMP), budget, tariff)
+        item = work(self.approve(parts))
+
+        self.complete(parts, item, self.claim(parts, item), 3, cost=0)
+        self.assertEqual(self.claim(parts, item, 4)["decision"], "reuse")
+
     def test_completed_ambiguous_evidence_cannot_be_turned_into_a_retry(self) -> None:
         self.ledger.set_period(period(), STAMP)
         parts = documents()
@@ -1389,14 +1576,19 @@ class LedgerTests(unittest.TestCase):
         bill = settlement(grant, [], cost=None, status="completed", result=result)
         self.assertTrue(self.ledger.settle(bill, stamp(3))["unbounded"])
         Path(result["output"]["path"]).unlink()
-        self.assert_decision(
-            self.claim(unrelated, other, 4), "refused", "unreconciled_charge"
-        )
 
         evidence = self.root / "billing-proof"
         evidence.write_bytes(b"billing export")
         resolved = bill | {"usage": bill["usage"] | {"plan_usd": 1}}
-        done = self.ledger.reconcile(resolved, evidence, stamp(4))
+        with self.assertRaisesRegex(Invalid, "unknown_route: settlement.routes"):
+            self.ledger.reconcile(resolved, evidence, stamp(4))
+        self.assert_decision(
+            self.claim(unrelated, other, 4), "refused", "unreconciled_charge"
+        )
+
+        done = self.ledger.reconcile(
+            resolved | {"routes": actual_routes(parts, item)}, evidence, stamp(4)
+        )
         self.assertEqual((done["state"], done["charged"]["plan_usd"]), ("completed", 1))
         self.assert_decision(self.claim(parts, item, 5), "refused", "result_missing")
         self.assertEqual(

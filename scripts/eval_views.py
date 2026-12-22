@@ -1,6 +1,7 @@
 """Text and script-free HTML share cells. Neither renderer evaluates a rule."""
 
 import os
+import re
 from decimal import Decimal
 from html import escape
 from pathlib import Path
@@ -33,8 +34,8 @@ def _fmt(value: object) -> str:
         raw = format(value, "f")
         return raw.rstrip("0").rstrip(".") if "." in raw else raw
     if isinstance(value, (list, dict)):
-        return encode(value).decode()
-    return str(value).replace("\t", " ").replace("\n", " ").replace("\r", " ")
+        value = encode(value).decode()
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(value))
 
 
 def _value(metric: dict) -> str:
@@ -572,8 +573,9 @@ def _render_history(view: _Report, history: list[dict]) -> None:
     costs, issues, missing = [], [], []
     for row in history:
         series = row["series_id"]
+        series_costs = row["costs"]
         judged = row["judging"]["state"] != "not_recorded"
-        if not row["costs"]:
+        if not series_costs:
             costs.append(
                 (
                     series,
@@ -586,20 +588,28 @@ def _render_history(view: _Report, history: list[dict]) -> None:
                     "unknown" if judged else "not recorded",
                 )
             )
-        for cost in row["costs"]:
-            scopes = cost["scopes"]
-            costs.append(
-                (
-                    series,
-                    cost["basis"],
-                    cost["unit"],
-                    cost["window"],
-                    _known(scopes.get("work")),
-                    scopes.get("setup"),
-                    scopes.get("calibration"),
-                    _known(scopes.get("judging")) if judged else "not recorded",
+        else:
+            recorded_scopes = {
+                scope for cost in series_costs for scope in cost["scopes"]
+            }
+            work_default = None if "work" in recorded_scopes else "unknown"
+            judging_default = None if "judging" in recorded_scopes else "unknown"
+            for cost in series_costs:
+                scopes = cost["scopes"]
+                costs.append(
+                    (
+                        series,
+                        cost["basis"],
+                        cost["unit"],
+                        cost["window"],
+                        scopes.get("work", work_default),
+                        scopes.get("setup"),
+                        scopes.get("calibration"),
+                        scopes.get("judging", judging_default)
+                        if judged
+                        else "not recorded",
+                    )
                 )
-            )
         issues.extend(
             (
                 series,

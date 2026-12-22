@@ -457,6 +457,16 @@ class BudgetCliTests(unittest.TestCase):
         self.assertEqual(status["coverage"]["costs"]["spent"]["plan_usd"], 1)
         self.assertIn(grant["run_id"], text)
         self.assertIn("completed", text)
+        rows = text.splitlines()
+        started, ended = status["started_at"], status["ended_at"]
+        for row in (
+            f"improvement\tapproved\t—\t—\tincomplete\t{started}\t{ended}",
+            "Series left\t10.4\t43.8\t99999997\t99999999\t99999999\t99999999\t99999998",
+            "Period left\t20\t59\t99999997\t99999999\t99999999\t99999999\t99999998",
+            "Held for judging\t5.2\t0\t4440000\t204\t44\t4\t2520",
+        ):
+            with self.subTest(row=row):
+                self.assertIn(row, rows)
 
         judge = next(t for t in quote["trials"] if item["trial_id"] in t["depends_on"])
         grant = json.loads(
@@ -565,11 +575,11 @@ class BudgetCliTests(unittest.TestCase):
         self.status()
         self.assertEqual(self.ledger.read_bytes(), before)
 
-    def history_bundle(self) -> Path:
+    def history_bundle(self, case_id: str = "example") -> Path:
         sources = []
         cases = self.root / "cases"
         cases.mkdir()
-        (cases / "example.json").write_bytes(encode({"id": "example"}))
+        (cases / f"{case_id}.json").write_bytes(encode({"id": case_id}))
         for arm, rep in (("baseline", 1), ("baseline", 2), ("candidate", 1)):
             run_id = f"{arm}-{rep}"
             folder = self.root / "results" / run_id
@@ -579,7 +589,7 @@ class BudgetCliTests(unittest.TestCase):
                 encode(
                     {
                         "run_id": run_id,
-                        "case": "example",
+                        "case": case_id,
                         "rep": rep,
                         "arm_name": arm,
                         "arm": {"sha": "b" * 40, "plugin_version": "1"},
@@ -662,6 +672,28 @@ class BudgetCliTests(unittest.TestCase):
         self.assertIn("previous\treview\texample\t—\tcandidate\t2", text)
         self.assertNotIn("PRIVATE", text)
 
+    def test_history_case_controls_are_replaced_in_estimate_text_only(self) -> None:
+        case_id = "example\x1b[0m\x7f\x9fé"
+        path = self.history_bundle(case_id)
+        text = self.cli(
+            "estimate",
+            "--history",
+            path,
+            "--root",
+            f"r={self.root}",
+            "--out",
+            self.estimate_path,
+        )
+
+        (history,) = self.load(self.estimate_path)["history"]
+        self.assertEqual(
+            history["missing"], [[["review", case_id, None], "candidate", "2"]]
+        )
+        self.assertIn(
+            "previous\treview\texample [0m  é\t—\tcandidate\t2", text.splitlines()
+        )
+        self.assertNotRegex(text, r"[\x1b\x7f\x9f]")
+
     def test_history_explains_partial_costs_and_shows_other_scopes(self) -> None:
         path = self.history_bundle()
         meta_path = self.root / "results/candidate-1/meta.json"
@@ -669,10 +701,23 @@ class BudgetCliTests(unittest.TestCase):
         del meta["cost_usd"]
         meta_path.write_bytes(encode(meta))
         bundle = self.load(path)
-        examples = self.load(self.root / "bundle.json")
-        bundle["series"].append(
-            next(s for s in examples["series"] if s["series_id"] == "retry")
+        examples = {
+            s["series_id"]: s for s in self.load(self.root / "bundle.json")["series"]
+        }
+        retry = examples["retry"]
+        source = next(
+            s for s in retry["sources"] if s["path"] == "retry/candidate-1-retry.json"
         )
+        attempt_path = self.root / source["path"]
+        attempt = self.load(attempt_path)
+        judging = next(c for c in attempt["charges"] if c["scope"] == "judging")
+        judging.update(basis="paid", billing_source="api")
+        del judging["tariff_version"]
+        body = encode(attempt)
+        attempt_path.write_bytes(body)
+        source["sha256"] = hashlib.sha256(body).hexdigest()
+
+        bundle["series"].extend((retry, examples["missing-tariff"]))
         path.write_bytes(encode(bundle))
 
         text = self.cli(
@@ -689,10 +734,10 @@ class BudgetCliTests(unittest.TestCase):
 
         self.assertIn("\tmissing_field\treview.execution.cost_usd\treview:", text)
         self.assertIn("Work\tSetup\tCalibration\tJudging", text)
-        costs = next(
-            line for line in text.splitlines() if line.startswith("retry\ttariff\tUSD")
-        )
-        self.assertTrue(costs.endswith("\t1\t2\t3"), costs)
+        rows = text.splitlines()
+        self.assertIn("retry\ttariff\tUSD\t\t12\t1\t2\t—", rows)
+        self.assertIn("retry\tpaid\tUSD\t\t—\t—\t—\t3", rows)
+        self.assertIn("missing-tariff\t—\t—\t—\tunknown\t—\t—\tnot recorded", rows)
 
     def test_history_names_native_attempts_with_missing_costs(self) -> None:
         bundle = self.load(self.root / "bundle.json")
@@ -729,7 +774,7 @@ class BudgetCliTests(unittest.TestCase):
         for attempt in attempts:
             self.assertIn(f"partial-cost\tmissing_field\tcharges\t{attempt}\t—", rows)
 
-    def test_forecast_is_blocked_by_missing_evidence(self) -> None:
+    def test_forecast_accounts_for_baseline_evidence(self) -> None:
         path = self.history_bundle()
         history_args = ("--history", path, "--root", f"r={self.root}")
         estimate, text = self.estimate(*history_args)
@@ -738,7 +783,10 @@ class BudgetCliTests(unittest.TestCase):
             ("estimated", 8),
         )
         self.assertIn("judge_session", text)
-        self.assertIn("2026-01-02T00:00:00Z", text)
+        self.assertIn(
+            "120\t125\t130\t2\t8\t4\t2026-01-01T00:00:00Z\t2026-01-02T00:00:00Z",
+            text.splitlines(),
+        )
         self.set_period()
         self.approve(estimate["quote"])
         item = self.work_trial(estimate["quote"], "baseline")
@@ -749,6 +797,26 @@ class BudgetCliTests(unittest.TestCase):
             (estimate["forecast"]["state"], estimate["forecast"]["trials"]),
             ("estimated", 7),
         )
+
+        second_lock = self.root / "follow-up.json"
+        second_plan = self.load(self.root / "plan.json") | {"series_id": "follow-up"}
+        second_lock.write_bytes(
+            encode(
+                freeze(
+                    self.load(self.root / "catalog.json"),
+                    self.load(self.root / "profile.json"),
+                    second_plan,
+                    "2026-01-01T00:00:00Z",
+                )
+            )
+        )
+        follow_up, _ = self.estimate(*history_args, "--plan", second_lock)
+        self.assertEqual(follow_up["coverage"]["states"][item["trial_id"]], "reused")
+        self.assertEqual(
+            (follow_up["forecast"]["state"], follow_up["forecast"]["trials"]),
+            ("estimated", 7),
+        )
+
         Path(proof["output"]["path"]).unlink()
 
         estimate, text = self.estimate(*history_args)

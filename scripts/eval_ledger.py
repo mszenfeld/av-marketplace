@@ -32,6 +32,7 @@ from eval_contract import (
 
 _MONEY = ("api_usd", "plan_usd")
 _USAGE = tuple(key for key in DIMENSIONS if key != "attempts")
+_MAX_USAGE = 10**15
 _PENDING = ("running", "ambiguous")
 _ROUTE = "role model reasoning operator billing_source"
 _STOP_PRIORITY = {
@@ -559,7 +560,8 @@ def _validate_settlement(settlement: dict) -> None:
     fields(usage, "settlement.usage", " ".join(_USAGE))
     for key in _USAGE:
         if usage[key] is not None:
-            number(usage[key], f"settlement.usage.{key}")
+            field = f"settlement.usage.{key}"
+            require(number(usage[key], field) <= _MAX_USAGE, field)
     require(
         settlement["status"] != "completed" or result is not None, "settlement.result"
     )
@@ -579,7 +581,7 @@ def _preserves(before: dict, after: dict) -> bool:
     return (
         before["status"] == after["status"]
         and before["error"] == after["error"]
-        and (not before["routes"] or before["routes"] == after["routes"])
+        and all(route in after["routes"] for route in before["routes"])
         and (before["result"] is None or before["result"] == after["result"])
         and all(
             value is None or value == after["usage"][key]
@@ -1123,8 +1125,16 @@ class Ledger:
 
         role_group = "judging" if run["stage"] == "judging" else run["arm"]
         roles = series["policy"]["roles"][role_group]
+        routes_unknown = False
+        if roles and (ambiguous or status == "completed"):
+            reported_roles = {route["role"] for route in routes}
+            routes_unknown = any(role["role"] not in reported_roles for role in roles)
+        require(
+            ambiguous or status != "completed" or not routes_unknown,
+            "settlement.routes",
+            "unknown_route",
+        )
         billing, model = _route_changes(roles, routes)
-        unbounded = ambiguous and (billing or model or (bool(roles) and not routes))
         charged = {"attempts": 1}
         for key in _USAGE:
             if usage[key] is None:
@@ -1133,8 +1143,10 @@ class Ledger:
                 charged[key] = max(reserve[key], usage[key])
             else:
                 charged[key] = usage[key]
+        unbounded = False
         if ambiguous:
             state = "ambiguous"
+            unbounded = billing or model or routes_unknown
         elif status == "completed" and not (billing or model):
             state = "completed"
         else:

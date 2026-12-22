@@ -431,6 +431,14 @@ class QuoteTests(unittest.TestCase):
             ],
         )
 
+    def test_single_repetition_has_same_identity_for_both_judging_modes(self) -> None:
+        per_trial = offer(repetitions=("1",), judging_per="trial")["trials"]
+        per_case = offer(repetitions=("1",), judging_per="case")["trials"]
+        self.assertEqual(
+            [(trial["trial_id"], trial["assessment_sha256"]) for trial in per_trial],
+            [(trial["trial_id"], trial["assessment_sha256"]) for trial in per_case],
+        )
+
     def test_assessment_compatibility_binds_criteria_judges_and_case_inputs(
         self,
     ) -> None:
@@ -842,7 +850,13 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(price["completed"], price["expected"])
         self.assertEqual(
             price["issues"],
-            [{"code": "missing_field", "field": "charges", "attempt_id": "candidate-1"}],
+            [
+                {
+                    "code": "missing_field",
+                    "field": "charges",
+                    "attempt_id": "candidate-1",
+                }
+            ],
         )
         self.assertEqual(entry["issues"], [])
         self.assertEqual(price["state"], "incomplete")
@@ -854,7 +868,13 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual((price["completed"], price["expected"]), (1, 1))
         self.assertEqual(
             price["issues"],
-            [{"code": "missing_field", "field": "charges", "attempt_id": "candidate-1"}],
+            [
+                {
+                    "code": "missing_field",
+                    "field": "charges",
+                    "attempt_id": "candidate-1",
+                }
+            ],
         )
         self.assertEqual(price["costs"][0]["scopes"], {"judging": 1})
         self.assertEqual(price["state"], "incomplete")
