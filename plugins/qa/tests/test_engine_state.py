@@ -72,6 +72,7 @@ class StateTests(unittest.TestCase):
         self.git("init", "-q")
         self.git("config", "user.name", "QA Tests")
         self.git("config", "user.email", "qa@test.local")
+        self.git("config", "commit.gpgsign", "false")
         self.put(".av/local.toml\n", ".git/info/exclude")
         self.put("name = 'original'\n", "src/app.py")
         self.git("add", "src")
@@ -152,7 +153,7 @@ class StateTests(unittest.TestCase):
         second = self.root / "second"
         second.mkdir()
         subprocess.run(["git", "init", "-q", str(second)], check=True)
-        subprocess.run(["git", "-C", str(second), "-c", "user.name=QA", "-c", "user.email=qa@test.local", "commit", "--allow-empty", "-qm", "fixture"], check=True)
+        subprocess.run(["git", "-C", str(second), "-c", "user.name=QA", "-c", "user.email=qa@test.local", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture"], check=True)
         config = second / ".av/config.toml"
         config.parent.mkdir()
         config.write_text('version=1\n[env.targets]\nbackend="http://localhost:9000"\n[qa]\n' + store)
@@ -410,6 +411,22 @@ class StateTests(unittest.TestCase):
                 self.assertEqual(result["verdicts"]["BE-01"], "skip")
                 self.cli("run", "end", "--run", run["run"])
 
+    def test_be_pass_without_the_planned_http_status_is_not_credited(self) -> None:
+        run = self.start()
+        cases = [
+            ({"main": outcome(observed=None)}, "BE-01", "BE-01"),
+            ({"edge": outcome(observed=None)}, "BE-01", "BE-01 (edge 1)"),
+            ({"second": outcome(observed=None)}, "BE-02", "BE-02"),
+            ({"main": outcome(observed=None, skip_reason="connection refused")}, "BE-01", "BE-01"),
+        ]
+        for given, sid, key in cases:
+            with self.subTest(given=given):
+                result = self.ingest(run, self.dispatch(run, phase="retry"), **given)
+                self.assertEqual(result["verdicts"], {"BE-01": "pass", "BE-02": "pass", sid: "skip"})
+                state = self.sidecar(run)
+                self.assertEqual(state["scenario_reason"], {sid: "cannot-confirm"})
+                self.assertEqual(state["assertions"][key]["result"], "SKIP")
+
     def test_guarded_post_pass_is_skipped_without_minting_issues(self) -> None:
         self.put(BASE.replace('fix = "approve"', 'fix = "approve"\nmutations = "deny"'), ".av/config.toml")
         self.plan.write_text(PLAN.replace("GET /items", "POST /items"))
@@ -438,6 +455,7 @@ class StateTests(unittest.TestCase):
                  (outcome("PASS"), outcome("NEED_INFO", kind="fixture", missing=["upload"]), "need-info"),
                  (outcome("FAIL", 401), outcome("NEED_INFO", kind="tool", missing=["jq"]), "fail"),
                  (outcome("FAIL", 401), outcome("SKIP"), "fail"),
+                 (outcome("PASS", None), outcome("FAIL", 500), "fail"),
                  (outcome("PASS"), outcome("SKIP", skip_reason="harness error: failed"), "skip"),
                  (outcome("PASS"), outcome("PASS"), "pass")]
         for main, edge, verdict in cases:
@@ -564,6 +582,47 @@ class StateTests(unittest.TestCase):
             dispatch = self.dispatch(run, section)
             result = self.ingest(run, dispatch, raw=(RESULTS / file).read_text())
             self.assertTrue(all(verdict == "pass" for verdict in result["verdicts"].values()))
+
+    def test_pass_without_status_is_credited_where_no_http_status_is_expected(self) -> None:
+        self.put(BASE + '[qa.desktop.app]\ndriver = "fake"\n', ".av/config.toml")
+        self.plan.write_text(
+            (PLAN + DESKTOP)
+            .replace("200 items returned.", "Items are returned.")
+            .replace("Missing item: 404.", "Imported items are shown.")
+            .replace("Items are displayed.", "200 items are displayed.")
+            .replace("shows the seed.", "shows 100 seeds.")
+        )
+        self.trust()
+        run = self.start()
+
+        result = self.ingest(run, self.dispatch(run), outcome(observed=None), outcome(observed=None))
+        self.assertEqual(result["verdicts"], {"BE-01": "pass", "BE-02": "pass"})
+
+        for section, edges in [("FE", []), ("DESKTOP", [{"n": 1, **outcome(observed=None)}])]:
+            with self.subTest(section=section):
+                sid = f"{section}-01"
+                rows = [{"id": sid, **outcome(observed=None), "edges": edges}]
+                raw = "```json qa-results\n" + json.dumps({"section": section, "scenarios": rows}) + "\n```\n"
+                result = self.ingest(run, self.dispatch(run, section), raw=raw)
+                self.assertEqual(result["verdicts"], {sid: "pass"})
+
+    def test_be_pass_checks_each_edges_own_status_expectation(self) -> None:
+        cases = [
+            ("Missing item: 404.", "Imported items are shown.", 200, "PASS"),
+            ("200 items returned.", "Items are returned.", None, "SKIP"),
+        ]
+        for original, replacement, main_status, edge_result in cases:
+            with self.subTest(status_free=replacement):
+                self.plan.write_text(PLAN.replace(original, replacement))
+                run = self.start()
+                result = self.ingest(
+                    run, self.dispatch(run), main=outcome(observed=main_status), edge=outcome(observed=None),
+                )
+                self.assertEqual(result["verdicts"], {"BE-01": edge_result.lower(), "BE-02": "pass"})
+                assertions = self.sidecar(run)["assertions"]
+                self.assertEqual(assertions["BE-01"]["result"], "PASS")
+                self.assertEqual(assertions["BE-01 (edge 1)"]["result"], edge_result)
+                self.cli("run", "end", "--run", run["run"])
 
     def test_desktop_results_store_no_status_count_as_features_and_order_last(self) -> None:
         self.put(BASE + '[qa.desktop.app]\ndriver = "fake"\n', ".av/config.toml")

@@ -6,6 +6,7 @@ from dataclasses import field
 import re
 from urllib.parse import urlsplit
 
+from qa_engine.plan import Assertion
 from qa_engine.plan import Scenario
 from qa_engine.schema import AssertionRecord
 from qa_engine.schema import Gap
@@ -66,12 +67,23 @@ def _evaluated_assertion(evaluation: Evaluation, key: str, row: JSON, result: st
         evaluation.gaps[key] = {"kind": row["kind"], "missing": row["missing"]}
 
 
+def _credited(scenario: Scenario, assertion: Assertion, reported: JSON) -> JSON:
+    """Turn a BE PASS without the HTTP status its plan assertion expects into an unexplained SKIP."""
+    if (scenario.section != "BE" or reported["status"] != "PASS" or not assertion.statuses
+            or reported["observed_status"] is not None):
+        return reported
+    return {**reported, "status": "SKIP", "skip_reason": None}
+
+
 def _evaluate(scenario: Scenario, row: JSON | None, planned: int, guarded: bool) -> Evaluation:
     skipped: JSON = {"status": "SKIP", "observed_status": None, "crash": False, "kind": None, "missing": [], "skip_reason": None, "refutation": None}
     given: dict[int, JSON] = row["edges"] if row is not None else {}
     complete = row is not None and len(given) == planned
-    main = row if row is not None else skipped
-    edges = [given.get(number, skipped) for number in range(1, planned + 1)]
+    main = _credited(scenario, scenario.expected, row) if row is not None else skipped
+    edges = [
+        _credited(scenario, scenario.edges[number - 1], given[number]) if number in given else skipped
+        for number in range(1, planned + 1)
+    ]
     if guarded:
         # The guard excluded this scenario; a reported result is neither credited nor minted.
         main, edges = skipped, [skipped] * planned

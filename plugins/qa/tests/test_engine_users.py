@@ -103,7 +103,7 @@ class UserTests(unittest.TestCase):
         self.env = {**os.environ, "TMPDIR": str(self.root), "XDG_STATE_HOME": str(self.root / "state"),
                     "AV_ADMIN": "admin-secret", "QA_ADMIN_SECRET": "private-password"}
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
-        subprocess.run(["git", "-c", "user.name=QA", "-c", "user.email=qa@test.local", "commit", "--allow-empty", "-qm", "fixture"], cwd=self.repo, check=True)
+        subprocess.run(["git", "-c", "user.name=QA", "-c", "user.email=qa@test.local", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture"], cwd=self.repo, check=True)
         self.put(".av/local.toml\n", ".git/info/exclude")
         self.server = self.new_server()
         self.origin = f"http://127.0.0.1:{self.server.server_port}"

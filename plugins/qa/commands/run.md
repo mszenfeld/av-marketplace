@@ -279,7 +279,7 @@ Include one line per app from `config.desktop`; take `guide <path>` from the app
 
 Targets, apps and defaults come from checked config; Stores uses the dispatch's `stores[]` and config's kind/engine metadata; Guarded uses the engine's section assignment, not a model-invented exemption. Keep all section blocks and edges in plan order. Do not dispatch an absent section or expose `[env.secrets]`, recipe sources or literal credentials. Every HTTP request/State Check call uses the channel loader; the OMP FE tester uses its private JSON channel, not inherited harness environment. DESKTOP scripts keep `$QA_…` names as `type_env` steps, including `QA_TAG`, for the engine to resolve privately.
 
-Collect each answer with `TaskOutput`, save it verbatim to `<dir>/results/<dispatch-id>.md` using Write, then `ingest --run <run> --dispatch <dispatch-id> <result-file>`. A missing, malformed, duplicate or incomplete `qa-results` block means engine-reported `cannot-confirm`, never a retained PASS; do not repair or fabricate the result block.
+Collect each answer with `TaskOutput`, save it verbatim to `<dir>/results/<dispatch-id>.md` using Write, then `ingest --run <run> --dispatch <dispatch-id> <result-file>`. A missing, malformed, duplicate or incomplete `qa-results` block means engine-reported `cannot-confirm`, never a retained PASS; do not repair or fabricate the result block. A BE PASS without the observed HTTP status its plan expects is recorded as SKIP; never fill that status in from the tester's prose.
 
 ## Issue prose and report
 
