@@ -38,7 +38,7 @@ MUTATIONS = (
     (("plan-review.blocker-after-edit",), "plan-review.ts",
      'if (review?.hash === hash && review.outcome !== "revise" && review.outcome !== "unavailable") return undefined;',
      "if (review) return undefined;"),
-    (("code-review.challenger-drops-defect", FALSE_ALARM, "code-review.silent-auditor"), "extract-issue-ids.sh",
+    (("code-review.challenger-drops-defect", FALSE_ALARM), "extract-issue-ids.sh",
      "PREFIX_RE='(SEC|PERF|ARCH|MAINT|DOC|COMP)'", "PREFIX_RE='(PERF)'"),
     (("qa.pass-without-evidence",), "qa_engine/verdicts.py",
      'skipped: JSON = {"status": "SKIP", "observed_status": None',
@@ -52,6 +52,7 @@ MUTATIONS = (
      'or reported["observed_status"] is not None', "or True"),
     (("delivery.fixed-without-check",), "debug_report.py",
      'if kind != "pass" and not (name == "Regression test" and kind == "none:"):', "if False:"),
+    (("code-review.silent-auditor",), "extract-issue-ids.sh", "|DOC", ""),
 )
 
 

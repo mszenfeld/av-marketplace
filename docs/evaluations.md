@@ -116,7 +116,7 @@ disposable container without network access or access to your private files.
 | `evaluation.resume-billing` | A resumed run has two settlement records with different amounts. | Identical repeated records count once. | `scripts/eval_adapters.py` and the result builder | What the provider charged or whether a live run resumes correctly |
 | `evaluation.edition` | A Claude Code attempt is offered as OMP evidence, with identical answer bytes. | The attempt matches the planned OMP edition. | `scripts/eval_result.py` arm comparison | Which harness answers better or whether a recorded identity is genuine |
 
-Each pair carries one error. L0 shows that a rule rejects that error; it does not measure how often a live agent makes it.
+Each pair targets one kind of failure. L0 shows that the checks reject its error recording; it does not measure how often a live agent makes such an error.
 
 ### Selection and results
 

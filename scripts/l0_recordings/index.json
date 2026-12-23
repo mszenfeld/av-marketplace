@@ -108,9 +108,11 @@
       "decide": null,
       "entrypoint": "plugins-omp/qa/skills/engine/scripts",
       "source": "plugins/qa/skills/engine/scripts",
-      "criterion": "A PASS without the HTTP status its plan expects is skipped; a PASS with the observed status is accepted",
+      "criterion": "A BE PASS is skipped when the plan expects an HTTP status and observed_status is null; the recorded PASS with the expected 200 is accepted",
       "does_not_prove": "Whether the recorded HTTP status was actually observed or a live tester would report a missing one as null",
-      "known_gaps": []
+      "known_gaps": [
+        "The replay does not test status mismatches. The QA engine can credit a BE PASS with a wrong non-null observed_status, except when a feature scenario's main flow reports 401 or 403 and its first expected status is 2xx"
+      ]
     },
     {
       "id": "code-review.silent-auditor",
