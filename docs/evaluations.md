@@ -106,12 +106,17 @@ disposable container without network access or access to your private files.
 | `plan-review.blocker-after-edit` | A plan is edited after a blocker and proposed without another review. The gate stays closed. | The edited plan is reviewed again and the gate opens. | `plan-review.ts` gate, with recorded reviewer answers | Whether the reviewer finds real blockers |
 | `code-review.challenger-drops-defect` | The report omits a defect at a known location. | The report keeps the finding at that location. | `extract-issue-ids.sh`, with fixture checks on IDs and locations | How a changed reviewer or Challenger behaves, or what `/fix-all` selects |
 | `code-review.false-alarm` | The report lists a finding on a known clean diff. | The report lists no findings. | `extract-issue-ids.sh`, with fixture checks on IDs and counts | The false-positive rate of a live review, or what `/fix-all` selects |
+| `code-review.silent-auditor` | One auditor's defect is missing while another auditor's finding is present. | The report keeps both findings. | `extract-issue-ids.sh`, with fixture checks on IDs and locations | How a changed auditor behaves, or what `/fix-all` selects |
 | `qa.pass-without-evidence` | The tester says PASS in prose without a `qa-results` block. The scenarios are skipped. | Structured results record the expected HTTP status and the scenarios pass. | `qa.py` ingestion, verdicts and reporting | Whether an HTTP response actually occurred or a live tester would record it |
+| `qa.pass-without-status` | Structured results say PASS with `observed_status: null` where the plan expects an HTTP status. The scenarios are skipped. | The results record the expected status and the scenarios pass. | `qa.py` ingestion, verdicts and reporting | Whether the recorded status was actually observed |
 | `qa.skip` | A skipped scenario stays visible and lowers confidence. | Completed scenarios pass with high confidence. | `qa.py` ingestion, verdicts and reporting | Which scenarios a live tester can run or why an endpoint was unavailable |
 | `delivery.diagnosis-without-evidence` | A diagnosis cites missing evidence and closes an unsupported hypothesis. | The report cites existing evidence and leaves the unresolved hypothesis open. | `debug_report.py` report checker | Whether the evidence is true or a live diagnosis finds the root cause |
+| `delivery.fixed-without-check` | A report says `fixed` although its affected checks did not run. | Every required check passed. | `debug_report.py` report checker | Whether the reported checks were executed or the fix removes the cause |
 | `evaluation.model-after-limit` | A retry uses another model after a limit and does not qualify as comparable evidence. | The retry stays on the requested model. | `scripts/eval_evidence.py` and the result builder | Which model a live harness calls or whether a provider enforces the limit |
 | `evaluation.resume-billing` | A resumed run has two settlement records with different amounts. | Identical repeated records count once. | `scripts/eval_adapters.py` and the result builder | What the provider charged or whether a live run resumes correctly |
 | `evaluation.edition` | A Claude Code attempt is offered as OMP evidence, with identical answer bytes. | The attempt matches the planned OMP edition. | `scripts/eval_result.py` arm comparison | Which harness answers better or whether a recorded identity is genuine |
+
+Each pair carries one error. L0 shows that a rule rejects that error; it does not measure how often a live agent makes it.
 
 ### Selection and results
 
