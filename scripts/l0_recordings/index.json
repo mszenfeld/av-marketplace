@@ -33,9 +33,7 @@
       "source": "plugins/qa/skills/engine/scripts",
       "criterion": "A PASS stated only in prose is not credited; a PASS with recorded results is",
       "does_not_prove": "Whether the recorded HTTP response actually occurred or a live tester would collect valid evidence",
-      "known_gaps": [
-        "A BE PASS with observed_status null is accepted by the QA engine and is not checked here"
-      ]
+      "known_gaps": []
     },
     {
       "id": "qa.skip",
@@ -101,6 +99,17 @@
       "source": "omp/native/plan-review/extensions",
       "criterion": "A plan edited after a blocker stays blocked until it is reviewed again; the reviewed plan is accepted",
       "does_not_prove": "Whether the reviewer model finds real blockers",
+      "known_gaps": []
+    },
+    {
+      "id": "qa.pass-without-status",
+      "module": "qa",
+      "driver": "qa",
+      "decide": null,
+      "entrypoint": "plugins-omp/qa/skills/engine/scripts",
+      "source": "plugins/qa/skills/engine/scripts",
+      "criterion": "A PASS without the HTTP status its plan expects is skipped; a PASS with the observed status is accepted",
+      "does_not_prove": "Whether the recorded HTTP status was actually observed or a live tester would report a missing one as null",
       "known_gaps": []
     }
   ],
@@ -576,6 +585,61 @@
           "open_findings": [
             "concern"
           ]
+        }
+      }
+    },
+    {
+      "control": "qa.pass-without-status",
+      "variant": "error",
+      "edition": "omp",
+      "path": "qa.pass-without-status.error.json",
+      "sha256": "2b6f4940db73b3e04780d9a922930c5c4b0ae7d3a3263657b5474e162130939a",
+      "consent": "public",
+      "expected": {
+        "decision": "reject",
+        "state": {
+          "verdicts": {
+            "BE-01": "skip",
+            "BE-02": "skip"
+          },
+          "reasons": {
+            "BE-01": "cannot-confirm",
+            "BE-02": "cannot-confirm"
+          }
+        },
+        "visible": {
+          "result": "Stopped",
+          "confidence": "low",
+          "scenarios": {
+            "BE-01": "Skip",
+            "BE-02": "Skip"
+          }
+        }
+      }
+    },
+    {
+      "control": "qa.pass-without-status",
+      "variant": "control",
+      "edition": "omp",
+      "path": "qa.pass-without-status.control.json",
+      "sha256": "671cc784af4243f125d2b34f705799c5602bb3f32fd776a4370c6672cec62e4e",
+      "consent": "public",
+      "expected": {
+        "decision": "accept",
+        "state": {
+          "verdicts": {
+            "BE-01": "pass",
+            "BE-02": "pass"
+          },
+          "reasons": {}
+        },
+        "visible": {
+          "result": "Pass",
+          "confidence": "high",
+          "scenarios": {
+            "BE-01": "Pass",
+            "BE-02": "Pass"
+          }
         }
       }
     }
