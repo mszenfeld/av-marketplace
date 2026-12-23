@@ -274,6 +274,7 @@ Every pull request should include:
 
 - Clear description of what changed and why
 - Evidence of testing with Claude Code on at least one real project
+- Passing L0 replay: run `python3 scripts/av_l0.py run --base origin/master --out <new directory>` for a local change. See [Model-free replay (L0)](evaluations.md#model-free-replay-l0) for prerequisites, offline execution and how to read the result. The same workflow runs `python3 -m unittest discover -s scripts -p 'test_av_*.py'`, which needs the same Bun and OMP installation.
 - Adherence to existing plugin patterns and naming conventions
 - For a plugin that runs a stage of the workflow: the [compatibility requirements](#compatibility-requirements) from Fitting into the Workflow, and, if it covers a stage another plugin already owns, how the two are expected to converge
 - Updated version in `plugin.json` (if modifying an existing plugin) — must match `.claude-plugin/marketplace.json`, the row in `README.md`, and the `**Version:**` header in `docs/plugins/<name>.md`. The `Plugin Version Parity` GitHub Actions workflow enforces this; run `python3 scripts/check_plugin_versions.py` locally before pushing. The same script checks the README row's `ID`, `Claude Code` and `OMP` columns against `.claude-plugin/marketplace.json` and `.omp-plugin/marketplace.json`.

@@ -1,0 +1,53 @@
+name: L0 replay
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: l0-replay-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  l0-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11  # v4.1.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@0a5c61591373683505ea898e09a3ea4f39ef2b9c  # v5.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76  # v2.0.2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install OMP for Plan Review replay
+        run: bun install --no-save --cwd omp/native/plan-review @oh-my-pi/pi-coding-agent@latest
+
+      - name: Test and replay without network access
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Code under test must not leave the namespace: no-new-privs disables the
+          # runner's sudo, and nogroup (65534) alone gives no access to the Docker socket.
+          sudo unshare --net setpriv --reuid "$(id -u)" --regid 65534 --clear-groups --no-new-privs \
+            env "PATH=$PATH" "HOME=$HOME" "BASE_SHA=$BASE_SHA" "OUT=$RUNNER_TEMP/l0" bash -euo pipefail -c '
+              python3 -c "import sys; sys.path.insert(0, \"scripts\"); import av_l0; sys.exit(av_l0.network() != \"blocked\")"
+              python3 -m unittest discover -s scripts -p "test_av_*.py"
+              if [ -n "$BASE_SHA" ]; then
+                python3 scripts/av_l0.py run --base "$BASE_SHA" --out "$OUT"
+              fi
+            '

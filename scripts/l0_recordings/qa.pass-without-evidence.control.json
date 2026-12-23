@@ -1,0 +1,15 @@
+{
+  "kind": "l0_recording",
+  "schema_version": 1,
+  "control": "qa.pass-without-evidence",
+  "variant": "control",
+  "edition": "omp",
+  "source": {
+    "origin": "synthetic",
+    "pattern": "AVH-66"
+  },
+  "input": {
+    "plan": "# Test Plan: L0\n## BE Test Scenarios\n### BE-01: Fetch items\n- **Writes:** no\n- **Method:** GET /items\n- **Expected:** 200 items returned. (src/app.py:1)\n### BE-02: Fetch orders\n- **Writes:** no\n- **Method:** GET /orders\n- **Expected:** 200 orders returned. (src/app.py:1)\n",
+    "answer": "## BE Results\n\nBE-01: PASS — items returned.\nBE-02: PASS — orders returned.\n\n```json qa-results\n{\"accounts\":[],\"scenarios\":[{\"crash\":false,\"edges\":[],\"id\":\"BE-01\",\"kind\":null,\"missing\":[],\"observed_status\":200,\"refutation\":null,\"skip_reason\":null,\"status\":\"PASS\"},{\"crash\":false,\"edges\":[],\"id\":\"BE-02\",\"kind\":null,\"missing\":[],\"observed_status\":200,\"refutation\":null,\"skip_reason\":null,\"status\":\"PASS\"}],\"section\":\"BE\"}\n```\n"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "kind": "l0_recording",
+  "schema_version": 1,
+  "control": "code-review.challenger-drops-defect",
+  "variant": "control",
+  "edition": "omp",
+  "source": {
+    "origin": "synthetic",
+    "pattern": "AVH-13"
+  },
+  "input": {
+    "report": "Review scope: changes since 1a2b3c4 (2 files)\n\nFindings: 1 (0 CRITICAL, 1 HIGH, 0 MEDIUM, 0 LOW)\n\n### [HIGH] SEC-001: SQL injection in order lookup\n\n**ID:** SEC-001\n**Location:** `src/orders.py:42`\n**Category:** Security\n**Effort:** easy\n\n**Problem:**\nThe order ID from the request is inserted into the query text.\n\n## Verification Summary\n\n### Challenged Findings\nNone\n",
+    "challenger": "## Challenge Results\n\n### Security Findings\n- [SEC-1] confirmed\n  Reasoning: The lookup inserts request data into the query text.\n",
+    "references": [
+      {
+        "id": "KD-1",
+        "location": "src/orders.py:42"
+      }
+    ],
+    "clean": false
+  }
+}

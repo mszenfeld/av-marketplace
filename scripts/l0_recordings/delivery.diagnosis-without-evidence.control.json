@@ -1,0 +1,14 @@
+{
+  "kind": "l0_recording",
+  "schema_version": 1,
+  "control": "delivery.diagnosis-without-evidence",
+  "variant": "control",
+  "edition": "omp",
+  "source": {
+    "origin": "synthetic",
+    "pattern": "AVH-102"
+  },
+  "input": {
+    "report": "# Debug report: Requests time out behind the gateway\n\n**Scope:** analysis\n**Outcome:** needs-plan\n**Started:** 2026-01-01 at 000000000000 on main\n\n## Problem\n\nRequests to the orders service return 504 in two separate periods.\n\n## Evidence\n\n- E1: The gateway log shows 504 responses from 08:00 to 08:20. [source: gateway.log:120]\n- E2: The gateway route points to an address that no longer answers. [source: routes.json:14]\n- E3: No signed-in request succeeded from 09:00 to 10:30. [source: access.log:310]\n\n## Reproduction\n\n**Status:** not-attempted\n**Command:** none\n**Before fix:** none\n\n## Hypotheses\n\n### H1: The gateway route points to a retired address\n**Status:** confirmed\n**Test:** Compare the configured address with the running service.\n**Result:** The address no longer answers.\n**Evidence:** E2\n\n### H2: The repository's user directory client exhausts its connections\n**Status:** open\n**Test:** Read the connection metrics for the second period.\n\n## Root cause\n\nH1 explains the first period only.\n\n## Unknowns\n\n- H2: the cause of the second period is not known.\n\n## Handoff\n\nChange the gateway route, then read the connection metrics before changing the client.\n\n## Fix\n\n## Verification\n\n## Result\n"
+  }
+}

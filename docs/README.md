@@ -27,4 +27,5 @@
 ## Contributing
 
 - [Contributing Guide](contributing.md) — Plugin architecture, creating new plugins, code standards
+- [Evaluations](evaluations.md) — Model-free replay for pull requests and the offline evaluation contract
 - [Writing extensions](extensions.md) — Plugins in your own repository and marketplace that build on an av-marketplace plugin, such as QA desktop drivers
