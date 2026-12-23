@@ -7,6 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from av_eval import report
+from eval_budget import DIMENSIONS
 from eval_contract import ARMS, digest, encode, freeze
 
 
@@ -236,14 +237,113 @@ def _trial(
     )
 
 
+def _budget_examples(root: Path, lock: dict) -> None:
+    baseline, candidate = lock["profile"]["baseline"], lock["candidate"]
+    judge = {
+        "grader_version": candidate["grader_version"],
+        "roles": [
+            {
+                **candidate["roles"][0],
+                "role": "judge",
+                "requested_model": "demo/judge",
+                "billing_source": "api",
+            }
+        ],
+    }
+    configs = {"baseline": baseline, "candidate": candidate, "judge": judge}
+    for name, config in configs.items():
+        _save(root, name + ".json", config)
+
+    start, end = "2000-01-01T00:00:00Z", "2100-01-01T00:00:00Z"
+    entries = []
+    for config in configs.values():
+        for role in config["roles"]:
+            entry = {
+                "model": role["requested_model"],
+                "operator": role["operator"],
+                "billing_source": role["billing_source"],
+                "input": 1,
+                "output": 10,
+                "cache_read": 1,
+                "cache_write": 2,
+                "billing": "api" if role["billing_source"] == "api" else "plan",
+            }
+            if entry["billing"] == "plan":
+                entry["quota"] = {
+                    "window": "demo window",
+                    "points_per_usd": 10,
+                    "source": "synthetic example",
+                }
+            entries.append(entry)
+    _save(
+        root,
+        "tariff.json",
+        {
+            "kind": "tariff",
+            "schema_version": 1,
+            "tariff_version": "example",
+            "valid_from": start,
+            "valid_to": end,
+            "entries": entries,
+        },
+    )
+
+    work = {
+        "cap_usd": 5,
+        "max_parallel_calls": 2,
+        "context_tokens": 100_000,
+        "output_tokens": 10_000,
+        "tokens": 1_000_000,
+        "turns": 50,
+        "calls": 60,
+        "timeout_s": 600,
+        "grace_s": 30,
+        "fallbacks": [],
+        "auto_top_up": False,
+    }
+    limits = dict.fromkeys(DIMENSIONS, 100_000_000) | {"api_usd": 20, "plan_usd": 60}
+    _save(
+        root,
+        "budget.json",
+        {
+            "kind": "budget",
+            "schema_version": 1,
+            "parallel": 2,
+            "arms": dict.fromkeys(ARMS, work),
+            "judging": {
+                "roles": judge["roles"],
+                "per": "trial",
+                "run": dict(work, cap_usd=1, max_parallel_calls=1, calls=10),
+            },
+            "limits": {"case": limits, "series": limits},
+            "human_s": {"trial": 10, "judging": 5},
+        },
+    )
+    _save(
+        root,
+        "period.json",
+        {
+            "kind": "period",
+            "schema_version": 1,
+            "period_id": "demo",
+            "starts_at": start,
+            "ends_at": end,
+            "limits": limits,
+            "approved": True,
+            "approval_ref": "synthetic example",
+        },
+    )
+
+
 def _series(
     root: Path, name: str, catalog: dict, profile: dict, material: dict
 ) -> dict:
     count = {"percentiles": 20, "below-p95": 19, "single": 1}.get(name, 2)
     plan = _plan(profile, name, count)
+    lock = freeze(catalog, profile, plan, "2026-01-01T00:00:00Z")
     if name == "improvement":
         _save(root, "plan.json", plan)
-    lock = freeze(catalog, profile, plan, "2026-01-01T00:00:00Z")
+        _budget_examples(root, lock)
     sources = []
     series = {
         "series_id": name,
