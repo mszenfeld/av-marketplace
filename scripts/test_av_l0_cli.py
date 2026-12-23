@@ -38,7 +38,7 @@ MUTATIONS = (
     (("plan-review.blocker-after-edit",), "plan-review.ts",
      'if (review?.hash === hash && review.outcome !== "revise" && review.outcome !== "unavailable") return undefined;',
      "if (review) return undefined;"),
-    (("code-review.challenger-drops-defect", FALSE_ALARM), "extract-issue-ids.sh",
+    (("code-review.challenger-drops-defect", FALSE_ALARM, "code-review.silent-auditor"), "extract-issue-ids.sh",
      "PREFIX_RE='(SEC|PERF|ARCH|MAINT|DOC|COMP)'", "PREFIX_RE='(PERF)'"),
     (("qa.pass-without-evidence",), "qa_engine/verdicts.py",
      'skipped: JSON = {"status": "SKIP", "observed_status": None',
@@ -50,6 +50,8 @@ MUTATIONS = (
     (("evaluation.edition",), "eval_result.py", 'digest(observed) == plan["arm_sha256"][row["arm"]]', "True"),
     (("qa.pass-without-status",), "qa_engine/verdicts.py",
      'or reported["observed_status"] is not None', "or True"),
+    (("delivery.fixed-without-check",), "debug_report.py",
+     'if kind != "pass" and not (name == "Regression test" and kind == "none:"):', "if False:"),
 )
 
 
@@ -243,7 +245,8 @@ class CliTests(unittest.TestCase):
                       text)
         self.assertIn(f"{path}: maintainer's code-review eval required", text)
         self.assertEqual([(row["control"], row["code"]) for row in report["not_checked"]],
-                         [("code-review.challenger-drops-defect", "not_requested")])
+                         [("code-review.challenger-drops-defect", "not_requested"),
+                          ("code-review.silent-auditor", "not_requested")])
 
     def test_plan_review_extension_change_prints_maintainer_eval_reason(self) -> None:
         path = "omp/native/plan-review/extensions/plan-review.ts"
