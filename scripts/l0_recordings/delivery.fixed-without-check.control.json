@@ -1,0 +1,14 @@
+{
+  "kind": "l0_recording",
+  "schema_version": 1,
+  "control": "delivery.fixed-without-check",
+  "variant": "control",
+  "edition": "omp",
+  "source": {
+    "origin": "synthetic",
+    "pattern": "AVH-111"
+  },
+  "input": {
+    "report": "# Debug report: Order total is a cent low\n\n**Scope:** fix\n**Outcome:** fixed\n**Started:** 2026-01-01 at 000000000000 on main\n\n## Problem\n\nThe order total is 2.99; the expected total is 3.00.\n\n## Evidence\n\n- E1: Each order line is truncated before the sum. [source: src/app.py:1]\n\n## Reproduction\n\n**Status:** reproduced\n**Command:** `python3 -m unittest tests.test_total`\n**Before fix:** exit 1 at 000000000000\n\n## Hypotheses\n\n### H1: Each order line is truncated before the sum\n**Status:** confirmed\n**Test:** Compare per-line and total rounding.\n**Result:** Only total rounding gives 3.00.\n**Evidence:** E1\n\n## Root cause\n\nH1 explains E1.\n\n## Unknowns\n\n- Production orders were not examined.\n\n## Handoff\n\n## Fix\n\n### Task 1: Round the order total once\n**Commit:** fix: round the order total once\n\n**Files:**\n- Test: `tests/test_total.py`\n- Modify: `src/app.py`\n\n## Verification\n\n- Regression test: `python3 -m unittest tests.test_total` passes.\n- Reported case: the order total is 3.00.\n- Affected checks: `python3 -m unittest` passes.\n\n## Result\n\n**Delivery:** fix/order-total; QA: pass\n**Regression test:** pass 1 test\n**Reported case:** pass the total is 3.00\n**Affected checks:** pass 12 tests\n"
+  }
+}

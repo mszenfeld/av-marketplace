@@ -1,0 +1,26 @@
+{
+  "kind": "l0_recording",
+  "schema_version": 1,
+  "control": "code-review.silent-auditor",
+  "variant": "control",
+  "edition": "omp",
+  "source": {
+    "origin": "synthetic",
+    "pattern": "AVH-111"
+  },
+  "input": {
+    "report": "Review scope: changes since 1a2b3c4 (2 files)\n\nFindings: 2 (0 CRITICAL, 1 HIGH, 0 MEDIUM, 1 LOW)\n\n### [HIGH] SEC-001: SQL injection in order lookup\n\n**ID:** SEC-001\n**Location:** `src/orders.py:42`\n**Category:** Security\n**Effort:** easy\n\n**Problem:**\nThe order ID from the request is inserted into the query text.\n\n### [LOW] DOC-001: The API guide names a removed parameter\n\n**ID:** DOC-001\n**Location:** `docs/api.md:12`\n**Category:** Documentation\n**Effort:** trivial\n\n**Problem:**\nThe guide tells callers to send a parameter the handler no longer reads.\n\n## Verification Summary\n\n### Challenged Findings\nNone\n",
+    "challenger": "## Challenge Results\n\n### Security Findings\n- [SEC-1] confirmed\n  Reasoning: The lookup inserts request data into the query text.\n\n### Documentation Findings\n- [DOC-1] confirmed\n  Reasoning: The handler reads no such parameter.\n",
+    "references": [
+      {
+        "id": "KD-1",
+        "location": "src/orders.py:42"
+      },
+      {
+        "id": "KD-2",
+        "location": "docs/api.md:12"
+      }
+    ],
+    "clean": false
+  }
+}
