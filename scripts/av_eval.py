@@ -9,6 +9,7 @@ import tempfile
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
 from eval_budget import build_quote, coverage, forecast, price_history, read_history
 from eval_contract import Invalid, document, encode, freeze, loads, number, require
@@ -41,21 +42,37 @@ def _write(path: Path, data: bytes) -> None:
             Path(tmp.name).unlink(missing_ok=True)
 
 
+def _approved_profile(path: Path | None) -> dict | None:
+    if path is None:
+        return None
+    try:
+        # Keep profile validation in the result builder so it can report the issue.
+        return cast(dict | None, loads(path.read_bytes(), "profile"))
+    except (Invalid, OSError):
+        return None
+
+
 def report(
-    bundle_path: Path, profile_path: Path | None, roots: dict[str, Path], out: Path
+    bundle_path: Path,
+    profile_path: Path | None,
+    roots: dict[str, Path],
+    out: Path,
+    *,
+    control_profile_path: Path | None = None,
 ) -> str:
     bundle = loads(bundle_path.read_bytes(), "bundle")
-    profile = None
-    if profile_path is not None:
-        try:
-            profile = loads(profile_path.read_bytes(), "profile")
-        except (Invalid, OSError):
-            profile = None
-    result = build_result(bundle, roots, profile)
+    result = build_result(
+        bundle,
+        roots,
+        _approved_profile(profile_path),
+        control_profile=_approved_profile(control_profile_path),
+    )
     paths = (out / "result.json", out / "report.html")
-    protected = {bundle_path.resolve()}
-    if profile_path:
-        protected.add(profile_path.resolve())
+    protected = {
+        path.resolve()
+        for path in (bundle_path, profile_path, control_profile_path)
+        if path is not None
+    }
 
     def protect(ref: object) -> None:
         if not isinstance(ref, dict):
@@ -113,7 +130,15 @@ def _roots(values: list[str]) -> dict[str, Path]:
 
 
 def _report(args: argparse.Namespace) -> None:
-    sys.stdout.write(report(args.bundle, args.profile, _roots(args.root), args.out))
+    sys.stdout.write(
+        report(
+            args.bundle,
+            args.profile,
+            _roots(args.root),
+            args.out,
+            control_profile_path=args.control_profile,
+        )
+    )
 
 
 def _read_object(path: Path, field: str) -> dict:
@@ -267,6 +292,7 @@ def main(argv: list[str] | None = None) -> int:
     view.set_defaults(action=_report)
     view.add_argument("--bundle", type=Path, required=True)
     view.add_argument("--profile", type=Path)
+    view.add_argument("--control-profile", type=Path, metavar="FILE")
     view.add_argument("--root", action="append", required=True, metavar="NAME=DIR")
     view.add_argument("--out", type=Path, required=True)
     default_ledger = Path.home() / ".local/state/av-eval/budget.sqlite3"
