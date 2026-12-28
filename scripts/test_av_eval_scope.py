@@ -829,7 +829,7 @@ class SeriesHistoryTests(ResultFixture):
         )
         self.catalog["cases"][0]["limits"]["seconds"] = 30
         self.plan["candidate_id"] = "current-candidate"
-        current = self.run_result("now", "+-", "++")
+        current = self.run_result("now", "+-", "++", end="2026-01-06T00:00:00Z")
         previous = [other, changed, old]
         for doc in previous:
             validate_history(doc)
@@ -850,6 +850,15 @@ class SeriesHistoryTests(ResultFixture):
         self.assertEqual(rows[3]["baseline_id"], "approved")
         self.assertEqual(rows[3]["cost"]["values"]["candidate"]["value"], 1)
         self.assertEqual(rows[3]["time"]["values"]["candidate"]["value"], 3)
+
+    def test_history_keeps_equal_end_times_but_omits_later_series(self) -> None:
+        current = self.run_result("now", end="2026-01-02T00:00:00Z")
+        same_time = self.run_result("same-time", end="2026-01-02T01:00:00+01:00")
+        later = self.run_result("later", end="2026-01-02T00:00:01Z")
+
+        rows = history(current["series"][0], [later, same_time])
+
+        self.assertEqual([row["series_id"] for row in rows], ["same-time", "now"])
 
     def test_history_rejects_revised_cases_and_changed_instruments(self) -> None:
         current = self.run_result("now")
@@ -1167,7 +1176,7 @@ class SeriesHistoryTests(ResultFixture):
     def test_history_keeps_other_series_when_an_incomplete_end_date_is_invalid(
         self,
     ) -> None:
-        current = self.run_result("now")
+        current = self.run_result("now", end="2026-01-04T00:00:00Z")
         previous = self.run_result("valid", end="2026-01-03T00:00:00Z")
         for end in ("2026-01-02T00:00:00", "2026-01-02", "bad"):
             with self.subTest(end=end):

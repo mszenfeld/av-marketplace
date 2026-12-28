@@ -9,7 +9,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import cast
 
 from eval_budget import build_quote, coverage, forecast, price_history, read_history
@@ -58,6 +58,12 @@ def _approved_profile(path: Path | None) -> dict | None:
         return None
 
 
+def _history_skip_name(path: PurePath, directory: PurePath) -> str:
+    name = path.relative_to(directory).as_posix()
+    # POSIX filenames can carry undecodable bytes as surrogate code points.
+    return name.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def _report_history(
     directory: Path | None, result_sha: str, out: Path,
 ) -> tuple[list[tuple[str, dict]], list[tuple[str, str, str | None]], list[Path]]:
@@ -71,11 +77,10 @@ def _report_history(
     for path in sorted(directory.glob("*/result.json")):
         if path.parent.resolve() == output_dir:
             continue
-        name = path.relative_to(directory).as_posix()
         try:
             body = path.read_bytes()
         except OSError:
-            skipped.append((name, "unreadable", None))
+            skipped.append((_history_skip_name(path, directory), "unreadable", None))
             inputs.append(path)
             continue
         sha = hashlib.sha256(body).hexdigest()
@@ -86,9 +91,9 @@ def _report_history(
             validate_history(doc)
             encode(doc)
         except Invalid as error:
-            skipped.append((name, error.issue["code"], sha))
+            skipped.append((_history_skip_name(path, directory), error.issue["code"], sha))
         except (ArithmeticError, RecursionError, UnicodeError):
-            skipped.append((name, "invalid_value", sha))
+            skipped.append((_history_skip_name(path, directory), "invalid_value", sha))
         else:
             previous.append((sha, doc))
             seen.add(sha)

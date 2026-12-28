@@ -75,8 +75,10 @@ The first generator's bundle (`$out/demo`) contains these series:
 ## Read the report
 
 Read the four answers at the top first. Expand the series details for
-measurements, rules, case results and evidence gaps. The original contract
-tables are under “Dane źródłowe w formacie kontraktu”.
+measurements, quality thresholds, case results and evidence gaps. The
+original contract tables are under “Dane źródłowe w formacie kontraktu”:
+“Comparison” shows the rule decision for each metric, and “Rule details”
+shows each tolerance, including the cost and time thresholds.
 
 | Question | How to read the answer |
 |---|---|
@@ -205,7 +207,8 @@ requirement must be `met`, every non-exempt PR must be `OK`, and every
 contributing OMP series, including those outside the listed PRs, must have
 `release: eligible`, pass the comparison checks and not be preliminary.
 Thus a failing, preliminary or one-pair model series can block readiness
-even if the other PRs are ready. A simulated result is never release evidence.
+even if the other PRs are ready. A simulated result is never release evidence:
+the report can show its blockers but never says “Gotowość do wydania: gotowa”.
 
 ### Cost estimates
 

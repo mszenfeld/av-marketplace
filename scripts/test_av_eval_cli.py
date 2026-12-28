@@ -7,9 +7,10 @@ import tempfile
 import unittest
 from decimal import Decimal
 from html.parser import HTMLParser
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
+from av_eval import _history_skip_name
 from eval_contract import encode, freeze, loads
 from test_av_eval_adapters import judge_records, save_jsonl
 from test_av_eval_contract import CLI, STAMP, inputs
@@ -40,6 +41,14 @@ class Tables(HTMLParser):
         if tag == "td":
             self.rows[-1].append(self.cell)
             self.cell = None
+
+
+class HistorySkipNameTests(unittest.TestCase):
+    def test_surrogate_in_relative_history_name_is_escaped(self) -> None:
+        directory = PurePosixPath("/previous")
+        path = directory / "café-\udcff" / "result.json"
+
+        self.assertEqual(_history_skip_name(path, directory), r"café-\udcff/result.json")
 
 
 class ConsumerTests(unittest.TestCase):
@@ -245,6 +254,10 @@ class ConsumerTests(unittest.TestCase):
         cli = self.report()
         html = (self.out / "report.html").read_text()
         data = (self.out / "result.json").read_text()
+        cli_card = cli.split("Co dalej?\n", 1)[1].split("\n\n", 1)[0]
+        html_card = html.split("<h2>Co dalej?</h2>", 1)[1].split("</article>", 1)[0]
+        self.assertEqual(cli_card.count("Seria <script>&"), 1)
+        self.assertEqual(html_card.count("Seria &lt;script&gt;&amp;"), 1)
         self.assertIn("&lt;script&gt;&amp;", html)
         self.assertNotIn("<script>", html)
         self.assertNotIn("\u202e", cli + html)

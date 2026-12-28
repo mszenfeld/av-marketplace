@@ -108,6 +108,7 @@ _CHARGE_SCOPES = {
 }
 _REQUIREMENTS = {"met": "spełnione", "unmet": "niespełnione", "unknown": "nie sprawdzono"}
 _LIMITS = {"time_limit", "cost_limit", "attempt_limit", "limit_reached", "over_limit"}
+_SUBSTITUTIONS = {"model_substituted", "billing_switched"}
 
 _Number = Decimal | int
 _Card = tuple[str, str, list[str]]
@@ -548,7 +549,12 @@ def _efficiency_card(page: _Page, focus: _Series | None) -> tuple[str, list[str]
 
 def _unfinished_action(series: _Series) -> tuple[str, bool]:
     stop = series.entry["execution"].get("stop_reason")
+    if stop in _SUBSTITUTIONS:
+        return "Zacznij nową serię na warunkach z planu; tej próby nie można ponowić w tej serii.", True
+
     codes = {issue["code"] for issue in series.entry["reasons"]}
+    if stop == "time_limit" or "time_limit" in codes:
+        return "Zacznij nową serię; w tej serii nie da się przedłużyć limitu czasu.", True
     if _LIMITS.intersection(codes) or stop in _LIMITS:
         return "Sprawdź wyczerpany limit. Przed kolejną próbą uzyskaj ważną zgodę na dalsze uruchomienia.", True
     if (stop and stop not in ("incomplete", "interrupted")) or "after_stop" in codes:
@@ -658,7 +664,7 @@ def _next_card(
         action, rerun = step
         item = focus.item
         subject = _subject(item)
-        name = f"{unit_label} · {subject}" if unit_label else subject
+        name = f"{unit_label} · {subject}" if unit_label and unit_label != subject else subject
         if blocker:
             problem = [name]
             if many_units:
@@ -1005,9 +1011,12 @@ def render_page(
     answers = cards(page)
     identity = f"{report_id} · SHA-256 result.json: {result_sha}"
     header = [_TITLE, fmt(identity)]
+    readiness = page.overview["readiness"]
     if result["synthetic"]:
         header.append("Dane syntetyczne, nie są dowodem do wydania")
-    if state := _readiness_message(page.overview["readiness"]):
+        if readiness is not None and readiness["state"] == "ready":
+            readiness = None
+    if state := _readiness_message(readiness):
         header.append(fmt(state))
     omissions = [f"{fmt(path)} ({fmt(code)})" for path, code in skipped]
     text = ["\n".join(header)]

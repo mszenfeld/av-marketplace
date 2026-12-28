@@ -9,7 +9,9 @@ from pathlib import Path
 from av_eval_examples import generate
 from eval_contract import loads
 from eval_page import amount, elapsed, metric_value, render_page
+from test_av_eval_budget import offer
 from test_av_eval_cli import Tables
+from test_av_eval_scope import estimate, pull, scope
 
 
 def _example_result(*series_ids: str) -> dict:
@@ -22,10 +24,11 @@ def _example_result(*series_ids: str) -> dict:
 
 
 def _render(
-    result: dict, scope: dict | None = None, *, previous: list[dict] | None = None,
+    result: dict, scope: dict | None = None, *, estimates: dict[str, dict] | None = None,
+    previous: list[dict] | None = None,
 ) -> tuple[str, str]:
     return render_page(
-        result, scope=scope, estimates={}, previous=previous or [], skipped=[],
+        result, scope=scope, estimates=estimates or {}, previous=previous or [], skipped=[],
         report_id="AVR-example", result_sha="a" * 64, source_html="",
     )
 
@@ -83,6 +86,56 @@ class PageTests(unittest.TestCase):
         self.assertIn(" · 2026-01-02 · ", quality)
         self.assertNotIn(timestamp, quality)
         self.assertIn(timestamp, page.split('<section id="s-1">', 1)[1])
+
+    def test_terminal_stops_require_a_new_series(self) -> None:
+        result = _example_result("interrupted")
+        entry, = result["series"]
+        reasons = [reason for reason in entry["reasons"] if reason["code"] != "stopped"]
+        for stop, detail in (
+            ("model_substituted", "tej próby nie można ponowić w tej serii"),
+            ("billing_switched", "tej próby nie można ponowić w tej serii"),
+            ("time_limit", "w tej serii nie da się przedłużyć limitu czasu"),
+            (None, "w tej serii nie da się przedłużyć limitu czasu"),
+        ):
+            with self.subTest(stop=stop):
+                entry["execution"]["stop_reason"] = stop
+                reason = (
+                    {"code": "stopped", "field": "stop_reason"} if stop
+                    else {"code": "time_limit", "field": "stop.time"}
+                )
+                entry["reasons"] = [*reasons, reason]
+                summary, page = _render(result)
+                summary_card = summary.split("Co dalej?\n", 1)[1].split("\n\n", 1)[0]
+                html_card = page.split("<h2>Co dalej?</h2>", 1)[1].split("</article>", 1)[0]
+                for card in (summary_card, html_card):
+                    self.assertIn("Zacznij nową serię", card)
+                    self.assertIn(detail, card)
+                    self.assertNotIn("wznowieniem serii", card)
+
+    def test_package_readiness_requires_non_synthetic_evidence(self) -> None:
+        result = _example_result("improvement")
+        entry, = result["series"]
+        entry["plan"]["level"] = "L2"
+        scope = {
+            "package": {"name": "review", "version": "2"},
+            "started_at": None, "reported_at": None,
+            "pull_requests": [{
+                "number": 62, "title": "Review prompt",
+                "candidate_sha": entry["plan"]["candidate_sha"],
+                "series": [entry["series_id"]],
+            }],
+            "requirements": [{"name": "CI", "state": "met", "detail": "OK"}],
+        }
+        readiness = "Gotowość do wydania: gotowa"
+        for synthetic in (True, False):
+            with self.subTest(synthetic=synthetic):
+                summary, page = _render(dict(result, synthetic=synthetic), scope)
+                if synthetic:
+                    self.assertNotIn(readiness, summary)
+                    self.assertNotIn(readiness, page)
+                else:
+                    self.assertIn(readiness, summary.splitlines())
+                    self.assertIn(f"<p>{readiness}</p>", page)
 
     def test_package_focuses_the_failing_series_not_the_first_series(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -184,6 +237,75 @@ class PageTests(unittest.TestCase):
                 self.assertIn(f"Co dalej?\nZaplanuj co najmniej 2 pary.\n{action_line}", summary)
                 self.assertIn(f"<li>{candidate_line}</li>", page)
                 self.assertIn(f"<li>{action_line}</li>", page)
+
+    def test_scope_table_shows_missing_unassigned_and_outside_series(self) -> None:
+        result = _example_result("improvement", "cheaper-regression")
+        passing, failing = result["series"]
+        failing["plan"]["level"] = "L2"
+        priced = estimate(offer(series_id="planned-review", judging_per=None), [])
+        priced["forecast"] = {"state": "estimated", "low_s": 60, "expected_s": 90, "high_s": 120}
+
+        _, page = _render(result, scope(
+            pull(62, "improvement", "planned-review", title="Review prompt",
+                 candidate_sha=passing["plan"]["candidate_sha"]),
+            pull(63, title="Permissions"),
+        ), estimates={"planned-review": priced})
+
+        section = page.split("<h2>Zakres</h2>", 1)[1].split("</section>", 1)[0]
+        table = Tables()
+        table.feed(section)
+        headings = re.findall(r'<th scope="col">([^<]+)</th>', section)
+        rows = {row[0]: dict(zip(headings, row)) for row in table.rows if row}
+        missing = rows["PR #62: Review prompt · planned-review"]
+        self.assertEqual(missing["Czy jest OK?"], "Brak danych")
+        self.assertEqual(missing["Pomiary lub powód"], "brak wskazanej serii OMP")
+        self.assertEqual(
+            missing["Koszt brakujących prób"], "do 0,00 USD z API i 22,40 USD abonamentu według cennika",
+        )
+        self.assertEqual(missing["Prognoza czasu"], "oczekiwany czas: 1 min 30 s (1 min 0 s–2 min 0 s)")
+        unassigned = rows["PR #63: Permissions"]
+        self.assertEqual(unassigned["Czy jest OK?"], "Brak danych")
+        self.assertEqual(unassigned["Pomiary lub powód"], "brak serii OMP")
+        outside = rows["Poza zakresem · cheaper-regression"]
+        self.assertEqual(outside["Czy jest OK?"], "Do poprawy")
+        self.assertEqual(outside["Jakość"], "Gorzej")
+        card = page.split("<h2>Co dalej?</h2>", 1)[1].split("</article>", 1)[0]
+        self.assertIn("Popraw wskazaną rolę lub wtyczkę", card)
+        self.assertIn("Seria cheaper-regression", card)
+
+    def test_scope_requirements_drive_readiness_and_next_action(self) -> None:
+        result = _example_result("improvement")
+        result["synthetic"] = False
+        entry, = result["series"]
+        entry["plan"]["level"] = "L2"
+        pr = pull(62, "improvement", candidate_sha=entry["plan"]["candidate_sha"])
+        for state, label, detail, readiness, action in (
+            (
+                "unmet", "niespełnione", "Brakuje jednego sprawdzenia.",
+                "Gotowość do wydania: zablokowana: wymaganie „CI”",
+                "Spełnij wymaganie „CI” i zbuduj raport ponownie.",
+            ),
+            (
+                "unknown", "nie sprawdzono", "Nie ma wyniku CI.", None,
+                "Sprawdź wymaganie „CI” i zapisz wynik w zakresie.",
+            ),
+        ):
+            with self.subTest(state=state):
+                summary, page = _render(result, scope(
+                    pr, requirements=[{"name": "CI", "state": state, "detail": detail}],
+                ))
+                header = page.split("<header>", 1)[1].split("</header>", 1)[0]
+                if readiness is None:
+                    self.assertNotIn("Gotowość do wydania:", header)
+                    self.assertNotIn("Gotowość do wydania:", summary)
+                else:
+                    self.assertIn(f"<p>{readiness}</p>", header)
+                    self.assertIn(readiness, summary.splitlines())
+                section = page.split("<h2>Zakres</h2>", 1)[1].split("</section>", 1)[0]
+                self.assertIn(f"<li>CI: {label} · {detail}</li>", section)
+                card = page.split("<h2>Co dalej?</h2>", 1)[1].split("</article>", 1)[0]
+                self.assertIn(f">{action}</p>", card)
+                self.assertIn(f"<li>{detail}</li>", card)
 
     def test_stale_passing_series_is_not_counted_as_a_comparison(self) -> None:
         result = _example_result("improvement", "zero-baseline")

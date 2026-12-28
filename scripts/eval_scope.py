@@ -671,16 +671,19 @@ def history(entry: dict, previous: list[dict]) -> list[dict]:
         work = _work(plan)
         metric_name = _required_quality(plan)[0]
         required_cases = _required_cases(plan)
+        current_date = _date_key(entry)
         earlier = sorted(
             (
-                (*_date_key(past), past)
+                (*past_date, past)
                 for doc in previous
                 for past in doc["series"]
-                if past["plan"] is not None and _work(past["plan"]) == work
+                if past["plan"] is not None
+                and _work(past["plan"]) == work
+                and (past_date := _date_key(past))[0] <= current_date[0]
             ),
             key=lambda row: row[0],
         )
-        earlier.append((*_date_key(entry), entry))
+        earlier.append((*current_date, entry))
         series = earlier
     else:
         series = ((None, entry["execution"]["ended_at"], entry),)
