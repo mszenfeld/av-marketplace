@@ -1,6 +1,6 @@
 import unittest
 
-from l0_select import model_trial, model_trial_reason, rules_changed, scope, select
+from l0_select import rules_changed, scope, select
 
 
 class SelectionTests(unittest.TestCase):
@@ -94,62 +94,3 @@ class SelectionTests(unittest.TestCase):
             rules_changed([*reversed(rule_paths), *other_shared, *grader, "scripts/test_av_eval_result.py"]),
             sorted([*rule_paths, *grader]),
         )
-
-
-class ModelTrialTests(unittest.TestCase):
-    def test_maintainer_eval_covers_all_claude_code_review_sources_except_tests(self) -> None:
-        mandatory = [
-            "plugins/code-review/.claude-plugin/plugin.json",
-            "plugins/code-review/agents/challenger.md",
-            "plugins/code-review/scripts/extract-issue-ids.sh",
-        ]
-        excluded = [
-            "plugins/code-review/tests/test_overview.py",
-            "plugins/code-review/tests/fixtures/review.md",
-            "plugins-omp/code-review/agents/challenger.md",
-            "scripts/build_omp_edition.py",
-        ]
-
-        self.assertEqual(model_trial([*reversed(mandatory), *excluded]), mandatory)
-        for path in mandatory:
-            with self.subTest(path=path):
-                self.assertEqual(model_trial_reason(path), "code-review-eval-required")
-        for path in excluded:
-            with self.subTest(path=path):
-                self.assertIsNone(model_trial_reason(path))
-
-    def test_maintainer_replay_covers_all_plan_review_sources_except_tests(self) -> None:
-        mandatory = [
-            "omp/native/plan-review/.omp-plugin/plugin.json",
-            "omp/native/plan-review/extensions/nested/helper.ts",
-            "omp/native/plan-review/extensions/plan-review.ts",
-            "omp/native/plan-review/package.json",
-        ]
-        excluded = ["omp/native/plan-review/tests/plan-review.test.ts", "plugins-omp/plan-review/package.json"]
-
-        self.assertEqual(model_trial([*reversed(mandatory), *excluded]), mandatory)
-        for path in mandatory:
-            with self.subTest(path=path):
-                self.assertEqual(model_trial_reason(path), "plan-review-eval-required")
-
-    def test_prompt_paths_are_flagged_without_implying_a_maintainer_eval(self) -> None:
-        advisory = [
-            "docs/oh-my-pi.md",
-            "docs/plugins/plan-review.md",
-            "omp/native/delivery/commands/ship.md",
-            "omp/native/delivery/extensions/delivery.ts",
-            "omp/overlay/code-review.json",
-            "omp/preamble.md",
-            "plugins/qa/skills/engine/SKILL.md",
-        ]
-        unflagged = [
-            "docs/oh-my-pi.md.bak",
-            "omp/native/delivery/extensions/nested/helper.ts",
-            "plugins-omp/code-review/agents/challenger.md",
-            "plugins/qa/skills/engine/scripts/qa.py",
-        ]
-
-        self.assertEqual(model_trial([*reversed(advisory), *unflagged]), advisory)
-        for path in advisory:
-            with self.subTest(path=path):
-                self.assertEqual(model_trial_reason(path), "model-trial-recommended")

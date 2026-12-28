@@ -44,10 +44,22 @@ jobs:
           # Code under test must not leave the namespace: no-new-privs disables the
           # runner's sudo, and nogroup (65534) alone gives no access to the Docker socket.
           sudo unshare --net setpriv --reuid "$(id -u)" --regid 65534 --clear-groups --no-new-privs \
-            env "PATH=$PATH" "HOME=$HOME" "BASE_SHA=$BASE_SHA" "OUT=$RUNNER_TEMP/l0" bash -euo pipefail -c '
+            env "PATH=$PATH" "HOME=$HOME" "BASE_SHA=$BASE_SHA" "OUT=$RUNNER_TEMP/l0" "TRIALS=$RUNNER_TEMP/trials.md" bash -euo pipefail -c '
               python3 -c "import sys; sys.path.insert(0, \"scripts\"); import av_l0; sys.exit(av_l0.network() != \"blocked\")"
+              selection=0
+              if [ -n "$BASE_SHA" ]; then
+                python3 scripts/av_eval_ready.py select --base "$BASE_SHA" --head HEAD > "$TRIALS" || selection=$?
+              fi
               python3 -m unittest discover -s scripts -p "test_av_*.py"
               if [ -n "$BASE_SHA" ]; then
                 python3 scripts/av_l0.py run --base "$BASE_SHA" --out "$OUT"
               fi
+              exit "$selection"
             '
+
+      - name: Summarize required trials
+        if: always() && github.event_name == 'pull_request'
+        run: |
+          if [ -f "$RUNNER_TEMP/trials.md" ]; then
+            cat "$RUNNER_TEMP/trials.md" >> "$GITHUB_STEP_SUMMARY"
+          fi

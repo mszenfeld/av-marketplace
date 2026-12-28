@@ -1,7 +1,4 @@
-"""Select model-free replay controls and flag paths for model evaluation."""
-
-import re
-from typing import Literal
+"""Select model-free replay controls."""
 
 MODULES: dict[str, tuple[str, ...]] = {
     name: (
@@ -30,16 +27,6 @@ SHARED: tuple[str, ...] = (
     ".claude-plugin/",
     ".omp-plugin/",
 )
-_REQUIRED_EVALS = (
-    ("plugins/code-review/", "code-review-eval-required"),
-    ("omp/native/plan-review/", "plan-review-eval-required"),
-)
-_MODEL_TRIAL_PATHS = re.compile(
-    r"(?:plugins|omp/native)/[^/]+/(?:agents|commands|skills)/.+\.md"
-    r"|omp/(?:overlay/[^/]+\.json|preamble\.md)"
-    r"|omp/native/[^/]+/extensions/[^/]+\.ts"
-    r"|docs/(?:oh-my-pi|plugins/plan-review)\.md"
-)
 
 
 def scope(path: str) -> tuple[list[str], str]:
@@ -62,27 +49,6 @@ def select(changed: list[str], controls: list[dict]) -> tuple[list[dict], list[s
         affected.update(modules)
 
     return paths, sorted(control["id"] for control in controls if control["module"] in affected)
-
-
-def model_trial_reason(
-    path: str,
-) -> Literal["code-review-eval-required", "plan-review-eval-required", "model-trial-recommended"] | None:
-    """Distinguish the maintainer's required evals from a path-based recommendation.
-
-    Whether a Plan Review change also needs the reviewer comparison depends on
-    the diff, which a path cannot show.
-    """
-    for prefix, reason in _REQUIRED_EVALS:
-        if path.startswith(prefix):
-            return None if path.startswith(f"{prefix}tests/") else reason
-    if _MODEL_TRIAL_PATHS.fullmatch(path):
-        return "model-trial-recommended"
-    return None
-
-
-def model_trial(changed: list[str]) -> list[str]:
-    """Return sorted paths that require or warrant checking model behavior."""
-    return sorted(path for path in changed if model_trial_reason(path) is not None)
 
 
 def rules_changed(changed: list[str]) -> list[str]:

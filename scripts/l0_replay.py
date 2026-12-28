@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
@@ -117,15 +117,24 @@ class ReplayWork:
 
 def _git_env() -> dict[str, str]:
     # Hooks can export repository selectors that override git -C.
-    return {key: value for key, value in os.environ.items() if key not in _GIT_REPO_ENV}
+    return {
+        **{key: value for key, value in os.environ.items() if key not in _GIT_REPO_ENV},
+        "GIT_NO_REPLACE_OBJECTS": "1",
+    }
 
 
-def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(["git", "-C", repo, *args], env=_git_env(), capture_output=True, check=False)
+def git_result(repo: Path, *args: str, repo_config_only: bool = False) -> subprocess.CompletedProcess[bytes]:
+    env = _git_env()
+    if repo_config_only:
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        # A driver check and the merge must see the same repository configuration.
+        for key in ("GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"):
+            env.pop(key, None)
+    return subprocess.run(["git", "-C", repo, *args], env=env, capture_output=True, check=False)
 
 
 def git_bytes(repo: Path, *args: str) -> bytes:
-    result = _git(repo, *args)
+    result = git_result(repo, *args)
     if result.returncode:
         raise ValueError(f"Git {args[0]} failed: {os.fsdecode(result.stderr).strip()}")
     return result.stdout
@@ -136,14 +145,14 @@ def resolve_revision(repo: Path, rev: str) -> str:
 
 
 def default_base(repo: Path, head: str) -> str:
-    has_origin_head = not _git(repo, "rev-parse", "--verify", "--quiet", "origin/HEAD").returncode
-    result = _git(repo, "merge-base", head, "origin/HEAD" if has_origin_head else "origin/master")
+    has_origin_head = not git_result(repo, "rev-parse", "--verify", "--quiet", "origin/HEAD").returncode
+    result = git_result(repo, "merge-base", head, "origin/HEAD" if has_origin_head else "origin/master")
     if result.returncode:
         raise ValueError("Cannot find a merge base with origin/HEAD or origin/master; specify --base.")
     return result.stdout.decode().strip()
 
 
-def _revision_blobs(repo: Path, revision: str) -> list[tuple[Path, bytes, bytes]]:
+def revision_blobs(repo: Path, revision: str, *, gitlinks: bool = False) -> list[tuple[Path, bytes, bytes]]:
     rows = git_bytes(repo, "ls-tree", "-r", "-z", revision, "--").split(b"\0")
     require(rows.pop() == b"", "Git ls-tree", "invalid_git_tree")
     blobs = []
@@ -155,9 +164,10 @@ def _revision_blobs(repo: Path, revision: str) -> list[tuple[Path, bytes, bytes]
         decoded = os.fsdecode(name)
         require(not any(part.lower() in ("", ".", "..", ".git") for part in decoded.split("/")),
                 decoded, "unsafe_path")
-        if (mode, kind) == (b"160000", b"commit"):
+        is_link = (mode, kind) == (b"160000", b"commit")
+        if is_link and not gitlinks:
             continue
-        require(kind == b"blob" and mode in (b"100644", b"100755", b"120000")
+        require((is_link or kind == b"blob" and mode in (b"100644", b"100755", b"120000"))
                 and len(oid) in (40, 64) and not oid.translate(None, b"0123456789abcdef"),
                 "Git ls-tree", "invalid_git_tree")
         blobs.append((Path(decoded), mode, oid))
@@ -165,13 +175,12 @@ def _revision_blobs(repo: Path, revision: str) -> list[tuple[Path, bytes, bytes]
     return blobs
 
 
-def _write_blob(stream: IO[bytes], path: Path, size: int) -> None:
-    with path.open("xb") as file:
-        while size:
-            block = stream.read(min(size, 1024 * 1024))
-            require(block, "Git cat-file", "invalid_git_blob_stream")
-            file.write(block)
-            size -= len(block)
+def _chunks(stream: IO[bytes], size: int) -> Iterator[bytes]:
+    while size:
+        block = stream.read(min(size, 1024 * 1024))
+        require(block, "Git cat-file", "invalid_git_blob_stream")
+        yield block
+        size -= len(block)
 
 
 def _require_local_link(source: Path, target: Path, root: Path) -> None:
@@ -179,45 +188,55 @@ def _require_local_link(source: Path, target: Path, root: Path) -> None:
             str(source.relative_to(root)), "unsafe_symlink")
 
 
-def export_revision(repo: Path, root: Path, revision: str) -> None:
-    """Read Git blobs directly so export attributes cannot hide or rewrite files."""
-    blobs = _revision_blobs(repo, revision)
-    root.mkdir(parents=True)
+def _stream_blobs(repo: Path, revision: str) -> Iterator[tuple[Path, bytes, IO[bytes], int]]:
+    blobs = revision_blobs(repo, revision)
     if not blobs:
         return
 
-    root = root.resolve()
-    created = {root}
-    links = []
     with subprocess.Popen(["git", "-C", repo, "cat-file", "--batch"], env=_git_env(), stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         stdin, stdout = process.stdin, process.stdout
         assert stdin is not None and stdout is not None
-        for relative, mode, oid in blobs:
-            stdin.write(oid + b"\n")
-            stdin.flush()
-            header = stdout.readline(128)
-            prefix = oid + b" blob "
-            length = header[len(prefix):-1]
-            require(header.startswith(prefix) and header.endswith(b"\n") and length.isdigit(),
-                    "Git cat-file", "invalid_git_blob_stream")
-            size = int(length)
-            path = root / relative
-            if path.parent not in created:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                created.add(path.parent)
-            if mode == b"120000":
-                require(0 < size <= sys.maxsize, "Git symlink blob", "invalid_git_blob_stream")
-                target = stdout.read(size)
-                require(len(target) == size and b"\0" not in target, "Git symlink blob", "invalid_git_blob_stream")
-                links.append((path, os.fsdecode(target)))
-            else:
-                _write_blob(stdout, path, size)
-                if mode == b"100755":
-                    path.chmod(0o755)
-            require(stdout.read(1) == b"\n", "Git cat-file", "invalid_git_blob_stream")
-        stdin.close()
-        require(not stdout.read(1) and process.wait() == 0, "Git cat-file", "invalid_git_blob_stream")
+        try:
+            for relative, mode, oid in blobs:
+                stdin.write(oid + b"\n")
+                stdin.flush()
+                header = stdout.readline(128)
+                prefix = oid + b" blob "
+                length = header[len(prefix):-1]
+                require(header.startswith(prefix) and header.endswith(b"\n") and length.isdigit(),
+                        "Git cat-file", "invalid_git_blob_stream")
+                yield relative, mode, stdout, int(length)
+                require(stdout.read(1) == b"\n", "Git cat-file", "invalid_git_blob_stream")
+            stdin.close()
+            require(not stdout.read(1) and process.wait() == 0, "Git cat-file", "invalid_git_blob_stream")
+        finally:
+            if process.returncode is None:
+                process.kill()
+
+
+def export_revision(repo: Path, root: Path, revision: str) -> None:
+    """Read Git blobs directly so export attributes cannot hide or rewrite files."""
+    root.mkdir(parents=True)
+    root = root.resolve()
+    created = {root}
+    links = []
+    for relative, mode, stream, size in _stream_blobs(repo, revision):
+        path = root / relative
+        if path.parent not in created:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            created.add(path.parent)
+        if mode == b"120000":
+            require(0 < size <= sys.maxsize, "Git symlink blob", "invalid_git_blob_stream")
+            target = stream.read(size)
+            require(len(target) == size and b"\0" not in target, "Git symlink blob", "invalid_git_blob_stream")
+            links.append((path, os.fsdecode(target)))
+        else:
+            with path.open("xb") as file:
+                for block in _chunks(stream, size):
+                    file.write(block)
+            if mode == b"100755":
+                path.chmod(0o755)
 
     # Create all parents and write all files before installing links, even on a case-insensitive filesystem.
     for path, target in links:
@@ -258,6 +277,24 @@ def export_worktree(repo: Path, root: Path) -> None:
         shutil.copy(source, target, follow_symlinks=False)
 
 
+def _file_fingerprint(kind: str, content: str, executable: bool) -> str:
+    return digest([kind, content, executable])
+
+
+def revision_tree_sha256(repo: Path, revision: str) -> str:
+    """Hash a committed tree in the L0 export format without writing a snapshot."""
+    files = {}
+    for path, mode, stream, size in _stream_blobs(repo, revision):
+        content = hashlib.sha256()
+        for block in _chunks(stream, size):
+            content.update(block)
+        link = mode == b"120000"
+        files[path.as_posix()] = _file_fingerprint("symlink" if link else "file",
+                                                  content.hexdigest(), mode != b"100644")
+
+    return digest(files)
+
+
 def _file_map(root: Path) -> dict[str, str]:
     files = {}
     for directory, subdirs, names in os.walk(root, followlinks=False):
@@ -273,7 +310,7 @@ def _file_map(root: Path) -> dict[str, str]:
                 with path.open("rb") as handle:
                     content = hashlib.file_digest(handle, "sha256").hexdigest()
             key = path.relative_to(root).as_posix()
-            files[key] = digest([kind, content, bool(mode & stat.S_IXUSR)])
+            files[key] = _file_fingerprint(kind, content, bool(mode & stat.S_IXUSR))
 
     return files
 

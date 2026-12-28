@@ -14,6 +14,8 @@ from dataclasses import replace
 from pathlib import Path
 
 from eval_contract import encode
+from eval_select import TRIALS, Change, has_probe
+from eval_select import select as select_trials
 from l0_replay import (
     DRIVERS,
     MODULE_DEADLINE_S,
@@ -35,15 +37,10 @@ from l0_replay import (
     verify_trusted,
 )
 from l0_result import Recordings, Run, finish, prepare, stamp
-from l0_select import model_trial, model_trial_reason, rules_changed, select
+from l0_select import rules_changed, select
 
 SCRIPTS = Path(__file__).resolve().parent
 STATUSES = {"pass": "PASS", "fail": "FAIL", "gap": "INCOMPLETE"}
-_MODEL_REASONS = {
-    "code-review-eval-required": "maintainer's code-review eval required",
-    "model-trial-recommended": "model trial recommended; check the diff for mandatory evals",
-    "plan-review-eval-required": "maintainer's Plan Review replay required; check the diff for the reviewer comparison",
-}
 
 
 def network() -> str:
@@ -66,6 +63,19 @@ def _compare(repo: Path, work: Path, base_rev: str | None, head_rev: str | None)
     if not changed:
         raise ValueError("nothing to compare")
     return baseline, candidate, changed
+
+
+def _changes(base: Tree, candidate: Tree, changed: list[str]) -> list[Change]:
+    def blob(tree: Tree, path: str) -> bytes | None:
+        if path not in tree.files:
+            return None
+        file = tree.root / path
+        return os.fsencode(os.readlink(file)) if file.is_symlink() else file.read_bytes()
+
+    return [
+        Change(path, blob(base, path), blob(candidate, path)) if has_probe(path) else Change(path, None, None)
+        for path in changed
+    ]
 
 
 def _run_replays(base: Tree, candidate: Tree, controls: list[dict], recordings: Recordings,
@@ -165,7 +175,16 @@ def _print(summary: dict, out: Path, runs: list[Run]) -> None:
     if summary["model_trial"]:
         print("\nNeeds a maintainer eval or a model trial (recordings do not show how a changed prompt behaves):")
         for item in summary["model_trial"]:
-            print(_terminal(f"  {item['path']}: {_MODEL_REASONS[item['reason']]}"))
+            trial = TRIALS[item["reason"]]
+            if not trial.blocking:
+                label = "informational"
+            else:
+                label = "required before merge" if trial.stage == "pr" else "required before release"
+            print(_terminal(f"  {item['path']}: {trial.title} ({label})"))
+    if summary["unknown_paths"]:
+        print("\nNo rule for these paths; add one to RULES in scripts/eval_select.py:")
+        for path in summary["unknown_paths"]:
+            print(_terminal(f"  {path}"))
     if summary["rules_changed"]:
         print("\nChanged replay rules (this run used the trusted copy next to the script):")
         for path in summary["rules_changed"]:
@@ -207,6 +226,7 @@ def _run(args: argparse.Namespace, clock: Callable[[], float], recording_timeout
         base, candidate, changed = _compare(repo, Path(temp).resolve(), args.base, args.head)
         dirty = candidate.worktree and bool(git_bytes(repo, "status", "--porcelain", "--untracked-files=normal"))
         paths, affected = select(changed, controls)
+        trial_scope = select_trials(_changes(base, candidate, changed))
         selected = requested or set(affected)
         chosen = [row for row in controls if row["id"] in selected]
         recordings = Recordings({cid: [row for row in rows if row.control == cid] for cid in selected}, index_sha)
@@ -227,6 +247,11 @@ def _run(args: argparse.Namespace, clock: Callable[[], float], recording_timeout
         outcome = "INCOMPLETE"
     else:
         outcome = "PASS"
+    trial_paths = {
+        (path, requirement["trial"])
+        for requirement in trial_scope["requirements"] if requirement["trial"] != "l0"
+        for path in requirement["paths"]
+    }
     summary = {
         "kind": "l0", "schema_version": 1, "outcome": outcome,
         "base": _tree_row(base, False), "candidate": _tree_row(candidate, dirty),
@@ -235,7 +260,8 @@ def _run(args: argparse.Namespace, clock: Callable[[], float], recording_timeout
                      "within_target": elapsed <= MODULE_TARGET_S} for module, elapsed in sorted(timings.items())],
         "skipped": [{"control": cid, "reason": "unaffected"} for cid in sorted(known - selected - set(affected))],
         "not_checked": not_checked,
-        "model_trial": [{"path": path, "reason": model_trial_reason(path)} for path in model_trial(changed)],
+        "model_trial": [{"path": path, "reason": trial} for path, trial in sorted(trial_paths)],
+        "unknown_paths": trial_scope["unknown"],
         "rules_changed": rules_changed(changed), "network": diagnostic,
         "hardware": {"platform": platform.system(), "machine": platform.machine(), "cpu_count": os.cpu_count(),
                      "python": platform.python_version()},
