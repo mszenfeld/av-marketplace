@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -26,7 +27,7 @@ class ReadinessCliTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.repo = self.root / "candidate"
+        self.repo = self.root / "candidate's checkout"
         self.repo.mkdir()
         git(self.repo, "init", "-q")
         self.base = self.commit("README.md")
@@ -114,7 +115,12 @@ class ReadinessCliTests(unittest.TestCase):
             self.assertEqual({key: rows[requirement["id"]][key] for key in requirement}, requirement)
         self.assertIn(f"evidence-{CODE_REVIEW}", report)
         self.assertIn("no_history", report)
-        self.assertIn(f"--base {fork_point} --head {head}", report)
+        command = rows["l0:rules"]["next"]["command"]
+        self.assertIn(command, report)
+        self.assertIn(f"--base {fork_point} --head {head}", command)
+        argv = shlex.split(command)
+        self.assertIn("--repo", argv)
+        self.assertEqual(argv[argv.index("--repo") + 1], str(self.repo.resolve()))
         self.assertEqual(self.check_range(head, *args, code=1), report)
         self.assertEqual(self.out.read_bytes(), first)
 
@@ -161,6 +167,56 @@ class ReadinessCliTests(unittest.TestCase):
                 self.assertIn(verdict, report)
                 self.assertEqual(json.loads(self.out.read_bytes())["outcome"], verdict)
 
+    def test_pr_summary_distinguishes_nonblocking_trials_from_required_approval(self) -> None:
+        head = self.commit("plugins-omp/delivery/scripts/route_task.py")
+        target = "delivery-scenario:delivery"
+        index = self.write_json("index.json", {
+            "kind": "evidence_index", "schema_version": 1, "entries": [],
+            "runners": [{
+                "target": target, "command": "delivery-trial {head}", "maximum_usd": 42,
+                "excludes": [], "approval_ref": None, "duration_reason": "no_history",
+                "configuration": {"roles": {"executor": "provider/model"}, "models": [], "harness": []},
+            }],
+        })
+
+        report = self.check_range(head, "--index", index, code=1)
+        self.assertIn("| Requirement | State | Blocks | Reason |", report)
+        delivery = next(line for line in report.splitlines() if line.startswith(f"| {target} |"))
+        self.assertIn("| missing | no | no_evidence; Required before release. |", delivery)
+        self.assertIn("| 42 USD | no_history | required |", delivery)
+        self.assertIn(f"delivery-trial {head}", report)
+        self.assertIn("| full-flow:flow | missing | no | "
+                      "no_evidence; No tool runs this trial on a candidate revision yet. |", report)
+
+    def test_readiness_blocks_when_a_failed_run_loses_its_proof(self) -> None:
+        head = self.commit("plugins-omp/delivery/commands/debug.md")
+        index = self.index(head, (DEBUG, "omp", "PASS", []))
+        doc = json.loads(index.read_bytes())
+        passing = doc["entries"][0]
+        proof = save(self.root, "failed.json", {"complete": True})
+        failed = dict(passing, id="failed-run", verdict="FAIL", blocking_failed=True, files=[proof])
+        unknown = dict(failed, id="unknown-run", candidate_sha="0" * 40)
+        stale = dict(failed, id="stale-run", candidate_sha=self.base)
+        doc["entries"].extend((failed, unknown, stale))
+        self.write_json(index.name, doc)
+        args = ("--base", self.base, "--head", head, "--stage", "release",
+                "--out", self.out, "--index", index, "--root", f"eval={self.root}", "--root", f"r={self.root}")
+
+        self.assertIn("## Readiness: FAIL", self.cli("check", *args, code=1))
+        (self.root / proof["path"]).unlink()
+
+        report = self.cli("check", *args, code=1)
+        result = json.loads(self.out.read_bytes())
+        self.assertEqual(result["outcome"], "INCOMPLETE")
+        row = next(row for row in result["units"][0]["requirements"] if row["id"] == DEBUG)
+        self.assertEqual((row["state"], row["reason"], row["basis"]["id"]), ("error", "evidence_missing", "failed-run"))
+        self.assertIn("## Readiness: INCOMPLETE", report)
+        self.assertIn(f"| {DEBUG} | error | yes | evidence_missing | failed-run", report)
+        self.assertIn(f"| {DEBUG} | unknown-run | error | unknown_revision |", report)
+        self.assertEqual({item["id"] for item in row["rejected"]}, {passing["id"], "unknown-run", "stale-run"})
+        self.assertNotIn("stale-run", report)
+        self.assertNotIn(passing["id"], report)
+
     def test_range_waiver_accepts_and_explains_a_metric_regression(self) -> None:
         head = self.commit("plugins/code-review/commands/review.md")
         index = self.index(head, (CODE_REVIEW, "claude", "FAIL", ["latency"]))
@@ -176,12 +232,31 @@ class ReadinessCliTests(unittest.TestCase):
         self.assertTrue(row["waived"])
         self.assertIn(f"waived: latency: {reason}", report)
 
+    def test_range_waiver_cannot_hide_a_nonmetric_failure_reason(self) -> None:
+        head = self.commit("plugins/code-review/commands/review.md")
+        index = self.index(head, (CODE_REVIEW, "claude", "FAIL", ["latency"]))
+        doc = json.loads(index.read_bytes())
+        reasons = ["latency", "missing_judgment"]
+        doc["entries"][0]["reasons"] = reasons
+        self.write_json(index.name, doc)
+
+        report = self.check_range(head, "--index", index, "--root", f"eval={self.root}",
+                                  "--waiver", "latency=Known latency tradeoff", code=1)
+
+        result = json.loads(self.out.read_bytes())
+        row = next(row for row in result["units"][0]["requirements"] if row["id"] == CODE_REVIEW)
+        self.assertEqual(result["outcome"], "FAIL")
+        self.assertEqual((row["reason"], row["waived"]), ("other_reasons", False))
+        self.assertEqual(row["basis"]["reasons"], reasons)
+        self.assertIn("missing_judgment", report)
+
     def test_runner_quote_and_literal_command_are_printed(self) -> None:
         head = self.commit("plugins/code-review/commands/review.md")
         merge_base = self.base
         git(self.repo, "checkout", "-q", "--detach", merge_base)
         self.base = self.commit("docs/upstream.md")
-        command = "./eval.py batch <case> --arm {head} --base {base} --merge-base {merge_base} && ./eval.py judge > out"
+        command = ("./eval.py batch <case> --arm {head} --base {base} --merge-base {merge_base}"
+                   " && ./eval.py judge --label 'example````&#39;' > out")
         expected = command.format(head=head, base=self.base, merge_base=merge_base)
         for duration, label in (
             ({"duration_s": {"low": 10, "expected": 20, "high": 30}}, "20 s (10–30 s)"),
@@ -196,7 +271,7 @@ class ReadinessCliTests(unittest.TestCase):
                 report = self.check_range(head, "--index", index, code=1)
                 row = next(line for line in report.splitlines() if line.startswith(f"| {CODE_REVIEW} |"))
                 self.assertIn(f"| 460 USD | {label} | approved |", row)
-                self.assertIn(f"- {CODE_REVIEW}: {expected}", report.splitlines())
+                self.assertRegex(report, rf"(?m)^(?P<fence>`{{5,}})\n{re.escape(expected)}\n(?P=fence)$")
 
     def test_bundle_rejection_is_printed_and_profile_changes_omp_quality(self) -> None:
         head = self.commit("plugins-omp/delivery/commands/debug.md")

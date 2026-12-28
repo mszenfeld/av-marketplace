@@ -5,6 +5,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from hashlib import sha256
+from itertools import chain
 from typing import Literal
 
 from l0_select import scope
@@ -44,7 +45,8 @@ class Rule:
     covered: bool = True
 
 
-# AVH-125 sets this to True once an approved baseline exists.
+# AVH-125 sets this to True only after an OMP baseline is approved and
+# av_eval_ready.py passes trusted TrialContract objects to bundle_evidence().
 OMP_BASELINE_REQUIRED = False
 
 WORK_KINDS: dict[str, str] = {
@@ -347,26 +349,25 @@ def projected_input(trial: str, path: str, data: bytes) -> bytes:
 
 _TEMPLATE = rb"`(?:\\[\s\S]|[^\\`])*`\s*;"
 _ARGS = rb"\[(?:\"(?:\\[\s\S]|[^\\\"])*\"|'(?:\\[\s\S]|[^\\'])*'|[^\]\"';])*\]\s*;"
-_DECLARATIONS = {
-    name: (
-        re.compile(
-            rb"(?:^|(?<=[;{}]))[ \t]*(?:(?:export|declare)[ \t]+)*(?:const|let|var)[ \t]+"
-            + name.encode() + rb"\b",
-            re.M,
-        ),
-        re.compile(rb"\s*(?::[^=\n]+)?=\s*" + value),
-    )
+_INLINE_VALUE = rb'''(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|[^"';`{}/\r\n])+;'''
+_DECLARATION_START = rb"(?:^|(?<=[;{}]))[ \t]*(?:(?:export|declare)[ \t]+)*(?:const|let|var)[ \t]+"
+_INITIALIZER = rb"\s*(?::[^=\n]+)?=\s*"
+_SIMPLE_DECLARATION = re.compile(_INITIALIZER + rb"(?:" + _TEMPLATE + b"|" + _INLINE_VALUE + rb")")
+_DECLARATION_VALUES = {
+    name: re.compile(_INITIALIZER + value)
     for name, value in (
-        ("REVIEW_TIMEOUT_MS", rb"[^;\n]+;"),
-        ("REVIEWER_ARGS", _ARGS),
-        ("REVIEWER_PROMPT", _TEMPLATE),
-        ("PLAN_REVIEW_PROMPT", _TEMPLATE),
-        ("PLAN_FORMAT", _TEMPLATE),
+        (b"REVIEW_TIMEOUT_MS", rb"[^;\n]+;"),
+        (b"REVIEWER_ARGS", _ARGS),
+        (b"REVIEWER_PROMPT", _TEMPLATE),
+        (b"PLAN_REVIEW_PROMPT", _TEMPLATE),
+        (b"PLAN_FORMAT", _TEMPLATE),
     )
 }
 _EXEC = re.compile(rb'''\bawait\s+pi\.exec\s*\(\s*(?:"omp"|'omp')\s*,''')
-_EXEC_TOKENS = re.compile(rb'''//[^\n]*|/\*[\s\S]*?\*/|(["'`])(?:\\[\s\S]|(?!\1)[^\\])*\1|[()"'`]''')
+# An unclosed block comment consumes the rest of the input.
+_TS_TOKENS = re.compile(rb'''//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|(["'`])(?:\\[\s\S]|(?!\1)[^\\])*\1|[()"'`]''')
 _EXEC_END = re.compile(rb"\s*;")
+_INTERPOLATION = re.compile(rb"\\[\s\S]|\$\{\s*([A-Za-z_$][\w$]*)\s*\}")
 
 
 def _only_match(pattern: re.Pattern[bytes], data: bytes) -> re.Match[bytes] | None:
@@ -375,12 +376,15 @@ def _only_match(pattern: re.Pattern[bytes], data: bytes) -> re.Match[bytes] | No
     return first if next(matches, None) is None else None
 
 
-def _declaration(data: bytes, name: str) -> bytes | None:
-    prefix, value = _DECLARATIONS[name]
+def _declaration(data: bytes, name: bytes) -> bytes | None:
+    prefix = re.compile(_DECLARATION_START + re.escape(name) + rb"(?![\w$])", re.M)
     declaration = _only_match(prefix, data)
-    if declaration is None or (end := value.match(data, declaration.end())) is None:
+    if declaration is None:
         return None
-    return data[declaration.start():end.end()]
+
+    value = _DECLARATION_VALUES.get(name, _SIMPLE_DECLARATION)
+    end = value.match(data, declaration.end())
+    return data[declaration.start():end.end()] if end is not None else None
 
 
 def _reviewer_exec(data: bytes) -> bytes | None:
@@ -389,7 +393,7 @@ def _reviewer_exec(data: bytes) -> bytes | None:
         return None
 
     depth = 1
-    for token in _EXEC_TOKENS.finditer(data, call.end()):
+    for token in _TS_TOKENS.finditer(data, call.end()):
         piece = token.group()
         if piece == b"(":
             depth += 1
@@ -404,45 +408,65 @@ def _reviewer_exec(data: bytes) -> bytes | None:
     return None
 
 
-def _reviewer_fragments(data: bytes) -> Iterator[bytes | None]:
-    for name in ("REVIEW_TIMEOUT_MS", "REVIEWER_ARGS", "REVIEWER_PROMPT"):
-        yield _declaration(data, name)
-    yield _reviewer_exec(data)
-
-
-def _reviewer_hash(data: bytes) -> str | None:
+def _facet_hash(data: bytes, names: tuple[bytes, ...], *extra: bytes | None) -> str | None:
     digest = sha256()
-    for fragment in _reviewer_fragments(data):
+    pending = list(names)
+    seen = set(names)
+
+    # Declarations can themselves interpolate other values; visit each name once.
+    for fragment in chain(extra, (_declaration(data, name) for name in pending)):
         if fragment is None:
             return None
         digest.update(fragment)
+        for token in _TS_TOKENS.finditer(fragment):
+            if token[1] != b"`":
+                continue
+            for match in _INTERPOLATION.finditer(fragment, token.start() + 1, token.end() - 1):
+                name = match[1]
+                if name is not None and name not in seen:
+                    seen.add(name)
+                    pending.append(name)
+
     return digest.hexdigest()
 
 
 def facets(path: str, data: bytes | None) -> dict[str, str]:
-    """Fingerprint each relevant fragment, falling back to the file when extraction is ambiguous."""
+    """Fingerprint fragments and their interpolated declarations, or the file if extraction fails."""
     if data is None or path not in (_PLAN_REVIEW, _DELIVERY_EXTENSION):
         return {}
 
     if path == _DELIVERY_EXTENSION:
-        planner = _declaration(data, "PLAN_FORMAT")
-        return {"planner": sha256(data if planner is None else planner).hexdigest()}
+        planner = _facet_hash(data, (b"PLAN_FORMAT",))
+        return {"planner": sha256(data).hexdigest() if planner is None else planner}
 
-    reviewer = _reviewer_hash(data)
-    planner = _declaration(data, "PLAN_REVIEW_PROMPT")
+    reviewer = _facet_hash(data, (b"REVIEW_TIMEOUT_MS", b"REVIEWER_ARGS", b"REVIEWER_PROMPT"), _reviewer_exec(data))
+    planner = _facet_hash(data, (b"PLAN_REVIEW_PROMPT",))
     file_hash = sha256(data).hexdigest() if reviewer is None or planner is None else ""
     return {
         "reviewer": file_hash if reviewer is None else reviewer,
-        "planner": file_hash if planner is None else sha256(planner).hexdigest(),
+        "planner": file_hash if planner is None else planner,
     }
 
 
-_FENCED_BLOCK = re.compile(
-    r"^ {0,3}(?P<fence>`{3,})(?P<language>[^`\n]*)\n(?P<body>.*?)^ {0,3}(?P=fence)`*[ \t]*\r?$",
-    re.M | re.S,
-)
+_FENCE_LINE = re.compile(r"^ {0,3}(`{3,})([^`\n]*)$", re.M)
 _MODEL_HEADER = re.compile(r"^modelRoles:[ \t]*(?:#.*)?\r?$", re.M)
 _MODEL_ROW = re.compile(r" {2}([^\s:]+):[ \t]+(\S+)(?:[ \t]+#.*)?[ \t]*")
+
+
+def _yaml_blocks(text: str) -> Iterator[str]:
+    fence_length = 0
+    body_start = None
+    for line in _FENCE_LINE.finditer(text):
+        width = line.end(1) - line.start(1)
+        suffix = line[2]
+        if not fence_length:
+            fence_length = width
+            body_start = line.end() + 1 if suffix.strip() == "yaml" else None
+        elif width >= fence_length and not suffix.removesuffix("\r").strip(" \t"):
+            if body_start is not None:
+                yield text[body_start:line.start()]
+            fence_length = 0
+            body_start = None
 
 
 def recommended_models(data: bytes | None) -> dict[str, str]:
@@ -450,10 +474,7 @@ def recommended_models(data: bytes | None) -> dict[str, str]:
     if data is None:
         return {}
 
-    for block in _FENCED_BLOCK.finditer(data.decode()):
-        if block["language"].strip() != "yaml":
-            continue
-        body = block["body"]
+    for body in _yaml_blocks(data.decode()):
         header = _MODEL_HEADER.search(body)
         if header is None:
             continue
@@ -462,13 +483,14 @@ def recommended_models(data: bytes | None) -> dict[str, str]:
         for line in body[header.end():].splitlines():
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
-            if not line.startswith(" "):
+            if not line.startswith((" ", "\t")):
                 break
-            if (row := _MODEL_ROW.fullmatch(line)) is not None:
-                role, model = row.groups()
-                if role in roles:
-                    raise ValueError(f"The modelRoles block repeats {role}.")
-                roles[role] = model
+            if (row := _MODEL_ROW.fullmatch(line)) is None:
+                raise ValueError(f"The modelRoles block contains a malformed row: {line!r}")
+            role, model = row.groups()
+            if role in roles:
+                raise ValueError(f"The modelRoles block repeats {role}.")
+            roles[role] = model
         return roles
 
     return {}

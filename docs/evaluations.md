@@ -24,7 +24,7 @@ If a run directory is missing, a timestamped ledger ID can still identify a retr
 
 ## Try the contract
 
-Use Python 3.11 or newer and the standard library from the repository root. Start in an empty directory outside the repository:
+Use Python 3.11 or newer and the standard library from the repository root. The tests also need Git 2.40 or newer. Start in an empty directory outside the repository:
 
 ```sh
 out=$(mktemp -d)
@@ -90,9 +90,13 @@ sudo unshare --net setpriv --reuid "$(id -u)" --regid 65534 --clear-groups --no-
 The [L0 replay workflow](../.github/workflows/l0-replay.yml) installs its
 dependencies first, then runs selection, tests and replay without network
 access. For pull requests it writes the [trial selection](#choose-trials-and-check-readiness)
-to the job summary, even if a later test or replay fails. CI runs L0 against
-the PR's base SHA but does not check private evidence. A push to `master`
-runs only the tests, with no selection or baseline comparison.
+to the job summary, even if a later test or replay fails. A path listed
+under **No rule** fails the job. A new file without a rule already fails
+the tests, so replay does not run. If `select` cannot classify a changed
+`modelRoles` recommendation, the workflow reports the selection failure
+only after the tests and replay run. CI runs L0 against the PR's base SHA
+but does not check private evidence. A push to `master` runs only the
+tests, with no selection or baseline comparison.
 
 **Trust boundary.** L0 executes candidate module code through fixed
 entrypoints and inputs, without passing API keys in the driver environment.
@@ -285,13 +289,34 @@ python3 scripts/av_eval_ready.py check --package "$package" --stage release \
 
 `select` prints Markdown with the affected roles, reasons, paths and cost
 units. Use `--out FILE` to also save the selection as JSON. It exits `1` for
-a path it cannot classify (shown under **No rule**); add a rule in
-[`scripts/eval_select.py`](../scripts/eval_select.py) rather than assuming
-the path needs no trial. **No evaluator** is different: the path has a rule,
-but no trial covers it. `check` writes readiness JSON and prints a Markdown
-summary, with suggested commands below each unit's table. It exits `0` for
-`PASS` or `NOT_REQUIRED` and `1` for `FAIL` or `INCOMPLETE`; the JSON is
-written in either case. Invalid input or an execution error returns `2`.
+a path it cannot classify (shown under **No rule**). Fix unreadable
+`modelRoles` rows in the recommendation documents. If no rule matches the
+path, add one in [`scripts/eval_select.py`](../scripts/eval_select.py) rather
+than assuming the path needs no trial. **No evaluator** is different: the
+path has a rule, but no trial covers it.
+
+`check` writes readiness JSON and prints a Markdown summary, with suggested
+commands in code blocks below each unit's table. When the candidate is in
+another checkout, the suggested L0 command already includes `--repo`. Run it
+from the trusted checkout. `check` exits `0` for `PASS` or `NOT_REQUIRED` and `1` for `FAIL` or
+`INCOMPLETE`; the JSON is written in either case. Invalid input or an
+execution error returns `2`.
+
+`check --profile FILE` takes the approved OMP quality profile (the `profile`
+document described in [Before the first attempt](#before-the-first-attempt)).
+Today it changes only the OMP quality baseline status, not the readiness
+outcome. The Markdown summary does not print that status. The JSON written
+to `--out` includes:
+
+- `units[].omp_quality`: `state` is `not_applicable` when no selected trial
+  runs in the OMP edition, `missing` when there is no approved OMP profile,
+  `unconfirmed` when a selected OMP trial lacks evidence recorded against
+  that profile, and `confirmed` otherwise.
+- `units[].unverified`: non-blocking requirements whose state is not
+  `checked`, `reused` or `regression`, each with a `why_open` reason.
+- `units[].requirements[].rejected`: every matching evidence entry not
+  chosen as the basis, including the passing and `stale` entries the
+  Markdown summary omits.
 
 ### Trials
 
@@ -322,8 +347,9 @@ A/A threshold unless waived. QA, planning, `/fix` and the full workflow are
 informational because no tool runs those trials on a candidate revision yet.
 Role decision comparisons are informational because the full review series
 already gates the pull request. OMP Code Review is informational because
-no OMP baseline has been approved yet (AVH-125). Readiness reports the
-missing OMP quality baseline separately without blocking.
+no OMP baseline has been approved yet (AVH-125). The readiness JSON reports
+the OMP quality baseline status separately in `units[].omp_quality`; it
+does not block today.
 
 L0's replay selection is deliberately broader than the `l0:rules` requirement.
 For example, L0 runs all modules for a root README change even though
@@ -343,7 +369,7 @@ committed `--head`; a dirty working-tree run does not qualify.
 | `stale` | Code inputs, Git base or model configuration do not match, or the required configuration was not recorded. |
 | `incomplete` | The scope, verdict or required controls are incomplete. |
 | `regression` | Applicable evidence failed. An allowed metric waiver leaves this state visible but satisfies the requirement. |
-| `error` | The evidence cannot be verified, for example because a file is missing, a checksum differs or the edition is wrong. |
+| `error` | The evidence cannot be verified, for example because a file is missing, a checksum differs or the edition is wrong. With the reason `recommendation_conflict`, the problem is in these model recommendation documents instead: they disagree on a role the trial uses, or a `modelRoles` row is unreadable or repeated. Correct `docs/oh-my-pi.md` or `docs/plugins/plan-review.md` and run `check` again before you rerun the trial. |
 | `not_applicable` | No changed path selects this trial. |
 
 | Outcome | Meaning |
@@ -357,26 +383,44 @@ Evidence must match the trial's edition and effective inputs. The verifier
 compares those inputs at the tested commit and candidate head, and rejects
 evidence if the target tip has different inputs from the merge base. Inputs
 can be whole files or parts of files, like the Plan Review reviewer prompt
-and invocation. Delivery's identity includes the plugins it installs and
-the native Plan Review inputs that generate its plans. Debug's includes
-the whole generated OMP edition and the marketplace it installs from.
+and invocation. Prompt fingerprints include local declarations referenced
+by simple `${NAME}` interpolations, such as the round limit or the reviewer's
+plan body. When a declaration cannot be identified unambiguously, the
+fingerprint uses the whole file. Delivery's identity includes the plugins
+it installs and the native Plan Review inputs that generate its plans.
+Debug's includes the whole generated OMP edition and the marketplace it
+installs from.
 Their runtime manifest checks keep fields that affect what is installed or
 loaded, such as a plugin source or extension entrypoint. Pure version,
 description or category edits do not select a scenario through those
 manifests; a version boundary that changes how the pilot obtains its plan
 is a runtime change. For OMP trials, the relevant recorded role models
 must match the candidate's recommendations, including reasoning levels
-where specified. For L0, `check` verifies the result against the saved
+where specified. Evidence also becomes stale if a recommendation for one
+of those roles changes between the merge base and the target tip. `check`
+reads the recommendations from the first YAML `modelRoles` block in each of
+[`docs/oh-my-pi.md`](oh-my-pi.md#recommended-models) and
+[`docs/plugins/plan-review.md`](plugins/plan-review.md#setup). Both blocks
+must name the same model, including any reasoning suffix, for each role
+they share. For L0, `check` verifies the result against the saved
 execution evidence, trusted recording index and Git tree fingerprints for
 both exact revisions; it does not trust `l0.json` alone.
 
 Waivers apply only to metric regressions in `code-review-eval` and
-`plan-review-reviewers`. Each regressed metric needs a nonempty maintainer
-reason: record `Eval waiver: <metric>: <reason>` in the PR body and pass
+`plan-review-reviewers`. If any reason on a `FAIL` does not name one of its
+regressed metrics, the failure cannot be waived. Each regressed metric needs
+a nonempty maintainer reason: record `Eval waiver: <metric>: <reason>` in the PR body and pass
 `--waiver 'METRIC=REASON'` for each one to a PR check. In a release package,
 every PR that selects the affected comparison must carry the waiver for
 that metric. No waiver or passing rerun can hide a non-waivable failure on
-the same inputs. Keep the PR-body disclosures from
+the same inputs. If a run on matching inputs records a failure but its
+proof is missing or has changed, the requirement stays in `error` rather
+than passing. An unresolved blocking requirement yields `INCOMPLETE`
+unless a verified regression or another failure takes precedence. Readiness
+includes the selected evidence's recorded reasons in both JSON and Markdown.
+Reasons on a `PASS` can be notices and do not change the result. The Markdown
+report also lists rejected evidence that did not pass, with its reason, but
+leaves out `stale` entries. Keep the PR-body disclosures from
 [`CLAUDE.md`](../CLAUDE.md#code-review-eval): comparison and replay file
 references and verdicts, the replay's lost blocker count, and the
 not-evaluated note for OMP-only changes to the review sources named there.
@@ -409,7 +453,9 @@ runner supplies `configuration`, its `roles` must include every role that
 each with the recommended model. A missing role or a model mismatch is
 reported as `runner_incompatible`. Delivery must always supply
 `configuration`, including `executor`. A reviewer runner must include
-`{advisor}` in its command so `check` can insert the recommended selector.
+`{advisor}` in its command. `check` inserts it only if there is exactly
+one recommended advisor selector and it matches `[A-Za-z0-9._:/@+-]+`;
+otherwise it reports `runner_incompatible` and does not suggest a command.
 Runner commands may also use `{head}`, `{base}` and `{merge_base}`. A quote
 or suggested command does not start a run.
 
@@ -417,10 +463,16 @@ AVH-108 series passed with `--bundle` cannot satisfy a readiness requirement
 today. Otherwise eligible series appear under **Ignored evidence** with
 `no_trial_contract`: no trusted contract yet specifies the approved
 baseline, required cases and repetitions, and acceptance rules for those
-targets. For the same reason `--estimate` has no effect on readiness or
-its suggested cost and duration today.
+targets. The OMP baseline cannot be confirmed until `av_eval_ready.py`
+passes those trusted contracts to `bundle_evidence()`. For the same reason
+`--estimate` has no effect on readiness or its suggested cost and duration
+today.
 
 ### Release package
+
+`check --package` needs Git 2.40 or newer because it replays each source
+pick with `git merge-tree --merge-base`. If the repository's own Git config
+defines a merge driver, the check stops with `package_mismatch: git merge drivers`.
 
 A `package` document (`kind: "package"`, `schema_version: 1`) contains:
 

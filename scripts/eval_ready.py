@@ -1,6 +1,7 @@
 """Verify readiness evidence against committed inputs; never run the proposed trials."""
 
 import os
+import re
 import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -34,7 +35,9 @@ _TARGET_ROLES = {
 }
 _PLAN_EXTENSION = "omp/native/plan-review/extensions/plan-review.ts"
 _DELIVERY_EXTENSION = "plugins-omp/delivery/extensions/delivery.ts"
-_STATES = ("regression", "checked", "reused", "error", "incomplete", "stale")
+_ENTRY_RANK = {state: rank for rank, state in enumerate((
+    "regression", "unverified_failure", "waived_regression", "checked", "reused", "error", "incomplete", "stale",
+))}
 _FILE_KEYS = ("root", "path", "sha256", "selector")
 _RULE_FILES = ("eval_select.py", "eval_ready.py", "l0_select.py", "l0_recordings/index.json")
 
@@ -431,12 +434,16 @@ def _role_matches(expected: str, observed: str) -> bool:
     return expected == (observed if ":" in expected else observed.partition(":")[0])
 
 
+def _role_recommendations(target: str, tree: Revision) -> dict[str, set[str]]:
+    models = recommendations(tree)
+    return {role: models[role] for role in _TARGET_ROLES[target] if role in models}
+
+
 def _role_check(target: str, head: Revision, observed: dict[str, str]) -> tuple[str, str] | None:
     try:
-        models = recommendations(head)
+        relevant = _role_recommendations(target, head)
     except ValueError:
         return "error", "recommendation_conflict"
-    relevant = {role: models[role] for role in _TARGET_ROLES[target] if role in models}
     if any(len(configs) > 1 for configs in relevant.values()):
         return "error", "recommendation_conflict"
     if relevant.keys() - observed.keys():
@@ -444,6 +451,11 @@ def _role_check(target: str, head: Revision, observed: dict[str, str]) -> tuple[
     if any(not _role_matches(next(iter(configs)), observed[role]) for role, configs in relevant.items()):
         return "stale", "configuration_changed"
     return None
+
+
+def _acceptance_failed(entry: dict) -> bool:
+    acceptance = entry["acceptance"]
+    return acceptance is not None and acceptance["passed"] < acceptance["required"]
 
 
 def _entry_state(entry: dict, requirement: dict, subject: Unit, evidence: Evidence,
@@ -468,7 +480,16 @@ def _entry_state(entry: dict, requirement: dict, subject: Unit, evidence: Eviden
     if identity(trial, subject.base) != identity(trial, subject.merge_base):
         return "stale", "base_moved", []
     if entry["edition"] == "omp":
-        if mismatch := _role_check(requirement["id"], subject.head, entry["configuration"]["roles"]):
+        target = requirement["id"]
+        if any(subject.base.entries.get(path) != subject.merge_base.entries.get(path) for path in MODEL_DOCS):
+            try:
+                base_roles = _role_recommendations(target, subject.base)
+                merge_base_roles = _role_recommendations(target, subject.merge_base)
+            except ValueError:
+                return "error", "recommendation_conflict", []
+            if base_roles != merge_base_roles:
+                return "stale", "base_moved", []
+        if mismatch := _role_check(target, subject.head, entry["configuration"]["roles"]):
             return mismatch[0], mismatch[1], []
 
     for ref in entry["files"]:
@@ -487,10 +508,15 @@ def _entry_state(entry: dict, requirement: dict, subject: Unit, evidence: Eviden
         return "incomplete", "verdict_incomplete", []
     if entry["blocking_failed"]:
         return "regression", "blocking_rule", []
-    if (acceptance := entry["acceptance"]) and acceptance["passed"] < acceptance["required"]:
+    if _acceptance_failed(entry):
         return "regression", "acceptance_failed", []
     if entry["verdict"] == "FAIL":
-        return "regression", "metrics" if entry["regressions"] else "unidentified", []
+        regressions = entry["regressions"]
+        if not regressions:
+            return "regression", "unidentified", []
+        if entry["reasons"] and not set(regressions).issuperset(entry["reasons"]):
+            return "regression", "other_reasons", []
+        return "regression", "metrics", []
     return ("checked" if tree.sha == subject.head.sha else "reused"), None, []
 
 
@@ -515,7 +541,7 @@ def _l0_state(requirement: dict, subject: Unit, evidence: dict) -> tuple[str, st
 
 def _basis(entry: dict) -> dict:
     return {key: entry[key] for key in ("id", "candidate_sha", "baseline_id", "completed_at", "scope", "files",
-                                        "series_id", "profile_sha256", "regressions") if key in entry}
+                                        "series_id", "profile_sha256", "regressions", "reasons") if key in entry}
 
 
 def _accepted(entry: dict, reason: str | None, subject: Unit) -> dict[str, str]:
@@ -580,7 +606,10 @@ def _runner_command(target: str, subject: Unit, runner: dict) -> str | None:
             return None
         if len(advisors) != 1 or "{advisor}" not in command:
             return None
-        command = command.replace("{advisor}", shlex.quote(next(iter(advisors))))
+        advisor = next(iter(advisors))
+        if not re.fullmatch(r"[A-Za-z0-9._:/@+-]+", advisor):
+            return None
+        command = command.replace("{advisor}", advisor)
 
     for key in ("head", "base", "merge_base"):
         command = command.replace("{" + key + "}", getattr(subject, key).sha)
@@ -589,7 +618,10 @@ def _runner_command(target: str, subject: Unit, runner: dict) -> str | None:
 
 def _next(target: str, subject: Unit, evidence: Evidence, entry: dict | None) -> dict:
     if target == _L0:
-        return {"command": f"python3 scripts/av_l0.py run --base {subject.merge_base.sha} --head {subject.head.sha} --out DIR",
+        repo = subject.head.repo
+        repo_arg = "" if repo == SCRIPTS.parent else f" --repo {shlex.quote(str(repo))}"
+        command = f"python3 scripts/av_l0.py run{repo_arg} --base {subject.merge_base.sha} --head {subject.head.sha} --out DIR"
+        return {"command": command,
                 "maximum_usd": 0, "cost_reason": None, "duration_s": None, "duration_reason": "no_history", "approval": "not_needed"}
 
     runner = next((row for row in evidence.runners if row["target"] == target), None)
@@ -610,9 +642,20 @@ def _next(target: str, subject: Unit, evidence: Evidence, entry: dict | None) ->
             "duration_reason": duration_reason, "approval": "not_needed" if usd == 0 else "approved" if approval_ref else "required"}
 
 
+def _entry_rank(status: str, reason: str | None, entry: dict, *, waived: bool) -> int:
+    if waived:
+        return _ENTRY_RANK["waived_regression"]
+    # These errors occur only after the trial inputs match. Do not treat
+    # unverified evidence as proof of failure, but do not let a pass hide it.
+    if (status == "error" and reason in ("evidence_missing", "evidence_mismatch")
+        and (entry["verdict"] == "FAIL" or entry["blocking_failed"] or _acceptance_failed(entry))):
+        return _ENTRY_RANK["unverified_failure"]
+    return _ENTRY_RANK[status]
+
+
 def judge(requirement: dict, unit: Unit, evidence: Evidence, *, stage: str = "pr",
           revisions: dict[str, Revision | None] | None = None) -> dict:
-    """Judge one selected target, with an unwaived regression dominating any retest."""
+    """Judge one target without letting a pass or waiver hide a matched failure."""
     target = requirement["id"]
     basis, rejected, waiver_reasons, delta, selected = None, [], {}, [], None
     state, reason = "missing", "no_evidence"
@@ -631,10 +674,11 @@ def judge(requirement: dict, unit: Unit, evidence: Evidence, *, stage: str = "pr
             accepted = _accepted(entry, why, unit)
             candidates.append((status, why, affected, accepted, entry))
         if candidates:
-            rank = {name: index for index, name in enumerate(_STATES)}
             profile_sha = digest(evidence.profile) if len(candidates) > 1 and evidence.profile is not None else None
-            candidates.sort(key=lambda c: (rank[c[0]], bool(c[3]), c[1] == "metrics",
-                                           profile_sha is None or c[4].get("profile_sha256") != profile_sha))
+            candidates.sort(key=lambda c: (
+                _entry_rank(c[0], c[1], c[4], waived=bool(c[3])), c[1] == "metrics",
+                profile_sha is None or c[4].get("profile_sha256") != profile_sha,
+            ))
             state, reason, delta, waiver_reasons, selected = candidates[0]
             basis = _basis(selected)
             rejected = [{"id": entry["id"], "state": status, "reason": why,
@@ -759,7 +803,8 @@ def _adaptation(repo: Path, previous: str, pick: dict, fork: str, path: str) -> 
         _package_require(_parents(repo, applied) == [previous], path + ".applied_sha")
     replay = git_result(repo, "-c", "merge.renormalize=false", "merge-tree", "--write-tree",
                         "--merge-base=" + parents[0], previous, source, repo_config_only=True)
-    _package_require(replay.returncode in (0, 1), path + ".source_sha")
+    if replay.returncode not in (0, 1):
+        raise ValueError(f"Git merge-tree failed: {os.fsdecode(replay.stderr).strip()}")
     exact = replay.returncode == 0 and replay.stdout.partition(b"\n")[0] == _tree(repo, applied or previous)
     if applied is None:
         _package_require(exact and adapted is None, path + ".applied_sha")

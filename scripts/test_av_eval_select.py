@@ -187,6 +187,9 @@ class ProbeTests(unittest.TestCase):
             (b"15 * 60_000", b"20 * 60_000", {REVIEWERS}),
             (b"// so a rename fails those tests.", b"// Keep this name stable.", set()),
             (b"This session has the plan-review plugin:", b"Plan Review is installed:", {PLANNER}),
+            (b"const MAX_ROUNDS = 2;", b"const MAX_ROUNDS = 3;", {PLANNER}),
+            (b"const body = writable ? withoutOpenFindings(plan.content) : plan.content;",
+             b"const body = plan.content;", {REVIEWERS}),
             (b"const REVIEWER_ARGS =", b"const RETIRED_ARGS =", {REVIEWERS}),
             (b"const REVIEWER_ARGS =", b"const REVIEWER_ARGS = []; const REVIEWER_ARGS =", {REVIEWERS}),
             (b"Plan (${plan.url}):", b"Proposal (${plan.url}):", {REVIEWERS}),
@@ -195,6 +198,31 @@ class ProbeTests(unittest.TestCase):
                 edited = source.replace(before, after, 1)
                 self.assertNotEqual(edited, source)
                 self.assertEqual(targets(select([Change(PLAN_REVIEW, source, edited)])), {L0, REPLAY} | expected)
+
+    def test_unresolved_prompt_interpolation_uses_the_whole_file(self) -> None:
+        source = (REPO / PLAN_REVIEW).read_bytes()
+        for declaration in (
+            b"import { MAX_ROUNDS } from './limits';",
+            b"const MAX_ROUNDS = 2;\nfunction other() { const MAX_ROUNDS = 3; }",
+        ):
+            with self.subTest(declaration=declaration):
+                before = source.replace(b"export const MAX_ROUNDS = 2;", declaration)
+                after = before + b"\n// An unrelated comment.\n"
+                self.assertEqual(targets(select([Change(PLAN_REVIEW, before, after)])), {L0, REPLAY, PLANNER})
+
+    def test_unclosed_reviewer_block_comment_uses_the_whole_file(self) -> None:
+        source = (
+            b"const REVIEW_TIMEOUT_MS = 100;\n"
+            b"const REVIEWER_ARGS = [];\n"
+            b"const REVIEWER_PROMPT = `review`;\n"
+            b"const PLAN_REVIEW_PROMPT = `plan`;\n"
+            b'const result = await pi.exec("omp", /* note{end});\n'
+        )
+        for end, expected in ((b" */ []", {L0, REPLAY}), (b"", {L0, REPLAY, REVIEWERS})):
+            with self.subTest(end=end):
+                before = source.replace(b"{end}", end)
+                after = before + b"// An unrelated comment.\n"
+                self.assertEqual(targets(select([Change(PLAN_REVIEW, before, after)])), expected)
 
     def test_delivery_template_includes_escaped_backticks_and_semicolons(self) -> None:
         before = b"const PLAN_FORMAT = `An escaped \\`; change text here`;\nconst OTHER = 0;\n"
@@ -224,6 +252,13 @@ class ProbeTests(unittest.TestCase):
         )
         self.assertEqual(recommended_models(original), {"executor": "host/current:xhigh"})
         self.assertEqual(targets(select([Change(MODEL_DOCS[0], original, prose_edit)])), set())
+
+    def test_yaml_examples_inside_a_longer_fence_are_not_recommendations(self) -> None:
+        example = b"  ````markdown\r\n" + model_doc(advisor="local/example")
+        self.assertEqual(recommended_models(example), {})
+
+        doc = example + b"   ````` \t\r\n" + model_doc(advisor="host/current")
+        self.assertEqual(recommended_models(doc), {"advisor": "host/current"})
 
     def test_executor_and_other_runner_roles_route_to_their_actual_trials(self) -> None:
         for role, expected in (
@@ -269,7 +304,13 @@ class ProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "advisor"):
             recommended_models(duplicate)
 
-        for after in (model_doc(unrecognized_role="host/model"), duplicate):
+        advisor = model_doc(advisor="host/model")
+        for after in (
+            model_doc(unrecognized_role="host/model"),
+            duplicate,
+            advisor.replace(b"  advisor:", b"    advisor:"),
+            advisor.replace(b"  advisor:", b"\tadvisor:"),
+        ):
             path = MODEL_DOCS[1]
             with self.subTest(after=after):
                 result = select([Change(path, None, after)])

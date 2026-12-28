@@ -3,6 +3,7 @@
 
 import argparse
 import os
+import re
 import sys
 from html import escape
 from pathlib import Path
@@ -70,19 +71,27 @@ def _render_selection(selection: dict) -> str:
 
 
 def _requirement_row(row: dict) -> str:
-    reason = row["reason"] or "—"
+    reason = row["reason"]
+    blocks = "yes" if row["blocks"] else "no"
+    if not row["blocks"]:
+        why_open = row["why_open"] or "Required before release."
+        reason = f"{reason}; {why_open}" if reason else why_open
     if row["waived"]:
         waivers = "; ".join(f"{metric}: {why}" for metric, why in row["waiver_reasons"].items())
         reason += f" (waived: {waivers})"
     basis = row["basis"]
+    if basis and (reasons := basis.get("reasons")):
+        recorded = f"evidence: {', '.join(reasons)}"
+        reason = f"{reason}; {recorded}" if reason else recorded
+    reason = reason or "—"
     source = f"{basis['id']} ({basis['candidate_sha']}, baseline {basis['baseline_id']})" if basis else "—"
     if (action := row["next"]) is None:
-        return _table_row(row["id"], row["state"], reason, source, "—", "—", "—")
+        return _table_row(row["id"], row["state"], blocks, reason, source, "—", "—", "—")
 
     usd, seconds = action["maximum_usd"], action["duration_s"]
     cost = f"{usd} USD" if usd is not None else action["cost_reason"]
     duration = f"{seconds['expected']} s ({seconds['low']}–{seconds['high']} s)" if seconds is not None else action["duration_reason"]
-    return _table_row(row["id"], row["state"], reason, source, cost, duration, action["approval"])
+    return _table_row(row["id"], row["state"], blocks, reason, source, cost, duration, action["approval"])
 
 
 def _render_readiness(result: dict) -> str:
@@ -105,17 +114,26 @@ def _render_readiness(result: dict) -> str:
         lines.extend(f"- No rule: {_markdown(path)}" for path in row["unknown"])
         if row["requirements"]:
             lines.extend((
-                "", "| Requirement | State | Reason | Basis | Maximum cost | Time | Approval |",
-                "| --- | --- | --- | --- | --- | --- | --- |",
+                "", "| Requirement | State | Blocks | Reason | Basis | Maximum cost | Time | Approval |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- |",
             ))
-            commands = []
+            commands, rejected = [], []
             for requirement in row["requirements"]:
                 lines.append(_requirement_row(requirement))
                 action = requirement["next"]
                 if action is not None and (command := action["command"]):
-                    commands.append(f"- {_terminal(requirement['id'])}: {_terminal(command)}")
+                    longest = max((len(run[0]) for run in re.finditer(r"`+", command)), default=0)
+                    fence = "`" * max(3, longest + 1)
+                    commands.extend(("", f"{_markdown(requirement['id'])}:", "", fence, _terminal(command), fence))
+                rejected.extend(
+                    _table_row(requirement["id"], item["id"], item["state"], item["reason"])
+                    for item in requirement["rejected"] if item["state"] not in ("checked", "reused", "stale")
+                )
+            if rejected:
+                lines.extend(("", "Rejected evidence:", "", "| Requirement | Evidence | State | Reason |",
+                              "| --- | --- | --- | --- |", *rejected))
             if commands:
-                lines.extend(("", "Commands:", "", *commands))
+                lines.extend(("", "Commands:", *commands))
 
     if result["ignored"]:
         lines.extend(("", "### Ignored evidence", ""))

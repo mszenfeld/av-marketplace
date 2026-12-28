@@ -37,6 +37,7 @@ QA = "plugins-omp/qa/agents/be-tester.md"
 COMPARE = "code-review-eval:code-review"
 REPLAY = "plan-review-replay:plan-review"
 REVIEWERS = "plan-review-reviewers:reviewer"
+PLANNER = "planning-scenario:planner"
 DELIVERY = "delivery-scenario:delivery"
 DEBUG = "debug-scenario:debug"
 L0 = "l0:rules"
@@ -76,6 +77,7 @@ class ReadyTests(unittest.TestCase):
         edition, acceptance = {
             COMPARE: ("claude", None), REPLAY: ("none", None), REVIEWERS: ("omp", None),
             DELIVERY: ("omp", {"passed": 2, "required": 2}),
+            PLANNER: ("omp", {"passed": 2, "required": 2}),
         }[target]
         return {
             "id": "compare", "target": target, "edition": edition,
@@ -105,6 +107,7 @@ class ReadyTests(unittest.TestCase):
             ({"verdict": "FAIL", "blocking_failed": True}, ("regression", "blocking_rule")),
             ({"verdict": "FAIL"}, ("regression", "unidentified")),
             ({"verdict": "FAIL", "regressions": ["latency"]}, ("regression", "metrics")),
+            ({"reasons": ["recomputed_differs"]}, ("checked", None)),
             ({}, ("checked", None)),
         )
         for fields, expected in cases:
@@ -114,13 +117,32 @@ class ReadyTests(unittest.TestCase):
         self.assertEqual((row["state"], row["basis"]["id"], row["rejected"][0]["state"]), ("regression", "fail", "checked"))
         self.assertEqual(state(self.proof_state(COMPARE)), ("missing", "no_evidence"))
 
+    def test_matched_failure_with_unverifiable_evidence_outranks_passes(self) -> None:
+        self.head = self.commit("Delivery inputs", {IMPLEMENTER: "after"})
+        reused = self.entry(DELIVERY, id="older-pass")
+        self.head = self.commit("same trial inputs", {"README.md": "after"})
+        checked = self.entry(DELIVERY, id="current-pass")
+        for proof, reason in (
+            (dict(self.proof, path="missing"), "evidence_missing"),
+            (dict(self.proof, sha256="0" * 64), "evidence_mismatch"),
+        ):
+            for fields in (
+                {"verdict": "FAIL"},
+                {"blocking_failed": True},
+                {"acceptance": {"passed": 1, "required": 2}},
+            ):
+                with self.subTest(reason=reason, fields=fields):
+                    fail = self.entry(DELIVERY, id="failed", files=[proof], **fields)
+                    row = self.proof_state(DELIVERY, checked, reused, fail)
+                    self.assertEqual((row["state"], row["reason"], row["basis"]["id"]), ("error", reason, "failed"))
+
     def test_non_regression_states_follow_their_precedence(self) -> None:
         old = self.entry(id="reused")
         self.head = self.commit("same trial inputs", {"README.md": "after"})
         evidence = [
             self.entry(id="stale", candidate_sha=self.base),
             self.entry(id="incomplete", verdict="INCOMPLETE"),
-            self.entry(id="error", edition="none"),
+            self.entry(id="error", candidate_sha="0" * 40, verdict="FAIL"),
             old,
             self.entry(id="checked"),
         ]
@@ -163,6 +185,28 @@ class ReadyTests(unittest.TestCase):
         self.assertEqual(state(by_id[REPLAY]), ("checked", None))
         self.assertIn(f"--base {self.base} --head {self.head}", by_id[L0]["next"]["command"])
 
+    def test_upstream_recommendation_changes_only_stale_evidence_for_relevant_roles(self) -> None:
+        model_roles = "```yaml\nmodelRoles:\n  advisor: provider/a\n  tester: provider/t\n```\n"
+        self.base = self.commit("model recommendations", {MODEL_DOCS[0]: model_roles})
+        self.head = self.commit("reviewer timeout", {PLAN: "const REVIEW_TIMEOUT_MS = 20;"})
+        reviewed = self.entry(REVIEWERS, configuration={"roles": {"advisor": "provider/a:high"}})
+        for change, updated, expected in (
+            ("advisor", model_roles.replace("provider/a", "provider/new"), ("stale", "base_moved")),
+            ("tester", model_roles.replace("provider/t", "provider/new"), ("checked", None)),
+            ("duplicate", model_roles.replace("tester:", "advisor:"), ("error", "recommendation_conflict")),
+        ):
+            with self.subTest(change=change):
+                git(self.repo, "checkout", "-q", "--detach", self.base)
+                moved = self.commit("upstream recommendation", {MODEL_DOCS[0]: updated})
+                self.assertEqual(state(self.proof_state(REVIEWERS, reviewed, base=moved)), expected)
+
+    def test_unreadable_recommendations_do_not_accept_other_models(self) -> None:
+        malformed = note("provider/recommended").replace("  advisor:", "    advisor:")
+        self.base = self.commit("unreadable recommendations", dict.fromkeys(MODEL_DOCS, malformed))
+        self.head = self.commit("reviewer timeout", {PLAN: "const REVIEW_TIMEOUT_MS = 20;"})
+        reviewed = self.entry(REVIEWERS, configuration={"roles": {"advisor": "provider/other"}})
+        self.assertEqual(state(self.proof_state(REVIEWERS, reviewed)), ("error", "recommendation_conflict"))
+
     def test_facets_and_model_recommendations_have_independent_identities(self) -> None:
         prompt = "\n".join(("const REVIEW_TIMEOUT_MS = 15;", 'const REVIEWER_ARGS = ["review"];',
                            "const REVIEWER_PROMPT = `review`;", "const PLAN_REVIEW_PROMPT = `plan`;",
@@ -185,6 +229,17 @@ class ReadyTests(unittest.TestCase):
         self.assertEqual(state(self.proof_state(REPLAY, dict(replay, candidate_sha=newer), base=newer, head=agreed)), ("reused", None))
         self.assertEqual(state(self.proof_state(REVIEWERS, reviewed)), ("checked", None))
 
+    def test_planner_evidence_is_stale_when_an_interpolated_value_changes(self) -> None:
+        source = (SCRIPTS.parent / PLAN).read_text(encoding="utf-8")
+        self.base = self.commit("original planner prompt", {PLAN: source})
+        prompt = source.replace("This session has the plan-review plugin:", "Plan Review is installed:")
+        self.head = self.commit("updated planner prompt", {PLAN: prompt})
+        evidence = self.entry(PLANNER)
+        comment = self.commit("unrelated comment", {PLAN: prompt + "\n// An unrelated comment.\n"})
+        self.assertEqual(state(self.proof_state(PLANNER, evidence, head=comment)), ("reused", None))
+        changed = self.commit("new round limit", {PLAN: prompt.replace("const MAX_ROUNDS = 2;", "const MAX_ROUNDS = 3;")})
+        self.assertEqual(state(self.proof_state(PLANNER, evidence, head=changed)), ("stale", "inputs_changed"))
+
     def test_runtime_manifest_projection_preserves_extension_changes(self) -> None:
         manifest = "plugins-omp/delivery/package.json"
         self.head = self.commit("manifest", {manifest: '{"name":"delivery","version":"1","omp":{"extensions":["a.ts"]}}'})
@@ -195,7 +250,7 @@ class ReadyTests(unittest.TestCase):
         self.assertNotEqual(recorded, identity("delivery-scenario", revision(self.repo, switched)))
 
     def test_waivers_require_every_metric_and_never_hide_a_blocker(self) -> None:
-        fail = self.entry(verdict="FAIL", regressions=["cost", "latency"])
+        fail = self.entry(verdict="FAIL", regressions=["cost", "latency"], reasons=["cost", "latency"])
         self.assertFalse(self.proof_state(COMPARE, fail, waivers={"cost": "accepted"})["waived"])
         waivers = {"cost": "accepted", "latency": "accepted"}
         self.assertTrue(self.proof_state(COMPARE, fail, waivers=waivers)["waived"])
@@ -204,6 +259,11 @@ class ReadyTests(unittest.TestCase):
         blocker = self.entry(id="blocker", verdict="FAIL", blocking_failed=True)
         row = self.proof_state(COMPARE, fail, blocker, waivers=waivers)
         self.assertEqual((row["reason"], row["waived"]), ("blocking_rule", False))
+        unreadable = dict(blocker, id="unreadable", files=[dict(self.proof, path="missing")])
+        row = self.proof_state(COMPARE, fail, unreadable, waivers=waivers)
+        self.assertEqual((state(row), row["waived"]), (("error", "evidence_missing"), False))
+        row = self.proof_state(COMPARE, unreadable, blocker, waivers=waivers)
+        self.assertEqual(state(row), ("regression", "blocking_rule"))
         self.head = self.commit("replay inputs", {PLAN: "changed again"})
         self.assertFalse(self.proof_state(REPLAY, self.entry(REPLAY, verdict="FAIL", regressions=["cost"]), waivers=waivers)["waived"])
 
@@ -242,6 +302,14 @@ class ReadyTests(unittest.TestCase):
         ])["next"]
         self.assertEqual(compatible["command"], f"plan-compare --head {self.head} --reviewer provider/advisor:high")
         self.assertEqual(compatible["approval"], "required")
+
+    def test_reviewer_runner_rejects_an_invalid_candidate_advisor(self) -> None:
+        self.head = self.commit("invalid advisor", {MODEL_DOCS[0]: note("provider/advisor&#39;")})
+        runner = {"target": REVIEWERS, "command": "plan-compare --head {head} --reviewer {advisor}", "maximum_usd": 200,
+                  "excludes": [], "duration_reason": "no_history", "approval_ref": None}
+        action = self.proof_state(REVIEWERS, runners=[runner])["next"]
+        self.assertIsNone(action["command"])
+        self.assertEqual(action["cost_reason"], "runner_incompatible")
 
     def test_omp_runner_with_mismatched_roles_is_not_offered(self) -> None:
         models = "```yaml\nmodelRoles:\n  executor: provider/new:high\n```\n"
@@ -482,6 +550,17 @@ class ReadyTests(unittest.TestCase):
         unrelated = self.commit("unrelated upstream", {"README.md": "outside"})
         with self.assertRaisesRegex(Invalid, "package_mismatch: base"):
             package(self.repo, dict(doc, upstream_base=unrelated), Evidence(), "pr")
+
+    def test_package_reports_git_pick_replay_failure(self) -> None:
+        run = subprocess.run
+
+        def git_run(args: list[str | Path], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            if "merge-tree" in args:
+                return subprocess.CompletedProcess(args, 129, b"", b"error: unknown option 'merge-base'\n")
+            return run(args, **kwargs)
+
+        with patch("subprocess.run", new=git_run), self.assertRaisesRegex(ValueError, "unknown option 'merge-base'"):
+            package(self.repo, self.package_doc(self.head, self.head), Evidence(), "pr")
 
     def test_package_exempts_docs_but_an_unknown_requirement_keeps_it_pending(self) -> None:
         head = self.commit("docs only", {"README.md": "updated"})
