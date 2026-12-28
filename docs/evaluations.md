@@ -34,7 +34,32 @@ python3 scripts/av_eval.py report --bundle "$out/demo/bundle.json" \
 python3 -m unittest discover -s scripts -p 'test_av_eval*.py' -v
 ```
 
-The example generator creates inputs, not canned verdicts. The HTML, tab-separated CLI tables and readiness consumers use the same `result.json`. Open `report.html` locally. Its evidence links are relative to the output directory; keep the inputs in place. The HTML contains no remote assets. Reports and file names can identify private work. Never publish them. Only the code, documentation and synthetic examples belong in this repository.
+The example generator creates inputs, not canned verdicts. For the report
+examples, including an incomplete series, a package with a blocker and a
+comparison with earlier results, run:
+
+```sh
+python3 scripts/av_eval_report_examples.py --out "$out/examples"
+(cd "$out/examples/improvement/report" && shasum -a 256 -c report.sha256)
+```
+
+The second generator writes inputs and a `report/` directory for each example.
+The checksum check prints `OK` for each of the three files it covers. Each
+report output directory contains:
+
+| File | Contents |
+|---|---|
+| `result.json` | The structured contract result used by the report, CLI tables and readiness consumers. |
+| `report.html` | The four answers in Polish, with series details and source tables below. |
+| `summary.txt` | The same four answers in plain text. The CLI prints this summary before the tab-separated tables. |
+| `report.sha256` | SHA-256 checksums of the other three files. |
+
+Open `report.html` locally. Its evidence links are relative to the output
+directory; keep the inputs in place. The HTML contains no remote assets.
+Reports and file names can identify private work. Never publish them. Only
+the code, documentation and synthetic examples belong in this repository.
+
+The first generator's bundle (`$out/demo`) contains these series:
 
 | Synthetic series | Expected observation |
 |---|---|
@@ -46,6 +71,186 @@ The example generator creates inputs, not canned verdicts. The HTML, tab-separat
 | `missing-time`, `missing-tariff`, `partial-cost`, `zero-baseline` | Distinct gaps and a defined absolute change without a percentage |
 | `extra-repetition`, `reused-evidence` | Unplanned work or the same execution presented twice prevents PASS |
 | `single`, `below-p95`, `percentiles` | One value, 19 samples without p95, 20 with p95 |
+
+## Read the report
+
+Read the four answers at the top first. Expand the series details for
+measurements, rules, case results and evidence gaps. The original contract
+tables are under “Dane źródłowe w formacie kontraktu”.
+
+| Question | How to read the answer |
+|---|---|
+| “Czy jest OK?” | “OK” means the required rules passed; “Do poprawy” means a rule failed or a candidate control failed; “Brak danych” means the evidence does not establish a decision. A failed L0 candidate control is “Do poprawy” even when the comparative verdict in `result.json` is `PASS` because the base failed too. |
+| “Czy jest lepiej niż w bazie OMP?” | “Lepiej” means a material quality improvement, “Gorzej” a material regression, and “Wynik mieszany” both. “Bez istotnej zmiany” means no material change was established. “Nie da się porównać” means the evidence does not support a comparison. Savings and shorter waits do not affect the quality answer. |
+| “Ile kosztuje i jak długo trwa ta praca?” | Read cost first, then waiting time. “Taniej i szybciej” means cheaper and faster; “Taniej, ale wolniej” means cheaper but slower. “Pomiary jednej wersji” shows measurements for only one arm, with no change. “Kosztu nie porównujemy; czasu nie porównujemy” means measurements may be available, but neither change is calculated. “Brak pomiaru kosztu; brak pomiaru czasu” means both measurements are missing. “Koszt bez istotnej zmiany; czas bez istotnej zmiany” means both changes are within their thresholds. Without a threshold, a direction is marked “(bez progu)”. |
+| “Co dalej?” | Follow the first blocker or release requirement, then the next issue in the evidence. “Zaplanuj co najmniej 2 pary.” asks for a larger sample; “Uruchom pełną próbę na zestawie zamkniętym.” asks for a full holdout trial. “W tym zakresie nic nie blokuje.” means the report has no further action for this scope, not that a release has been approved. |
+
+“Tylko test wstępny” marks L0, L1, a series outside the `holdout` split,
+or an import without a frozen plan. For a comparison involving a model in
+either arm, the plan must include at least two required pairs. One pair is
+one case and repetition run in both arms. One model pair can pass a rule
+without supporting a report comparison: look for “Nie da się porównać”
+and “Za mała próba (potrzeba co najmniej 2 par).” The minimum does not
+apply to model-free controls.
+
+For each metric, the report uses its category from the frozen metric profile
+and its own rule's `max_regression` as the threshold. A change at or below
+that threshold in either direction is not material. Without a threshold
+(“bez progu A/A, nie oceniamy”), a measurement can show a difference but
+cannot establish a material change. Check the per-case regressions and
+unfinished attempts even when overall quality improves.
+
+When the contract says a series is not comparable, the report keeps the
+available measurements but withholds changes. Check for a missing or
+unapproved baseline, mismatched execution conditions, missing evidence,
+or an incomplete series. Missing measurements are not zero. Compare costs
+only on the same billing basis and in the same currency. Tariff costs
+also need a recorded, matching tariff version. With a zero baseline,
+only the percentage change is unavailable. At
+“Brak sukcesów”, read the total work cost rather than a cost per success.
+“Bez kosztu modelu” is a model-free result. A shorter wait is not counted
+as faster when the candidate has more unfinished attempts or no successes.
+
+The next step distinguishes missing repetitions from missing measurements.
+An active stop can still block a series with every repetition present.
+Resolve the recorded stop before resuming; if a limit is exhausted, obtain
+valid approval for further work where the limit allows it. A report does
+not authorize another run. Follow [Claim, settle, recover](#claim-settle-recover).
+
+### Work units
+
+Use this `work_unit` vocabulary when writing metric profiles or assembling
+the AVH-126 readiness inputs. All rows use `wait_s` in seconds, from first
+start to visible result, including retries. The labels describe the intended
+start and finish of each work unit.
+
+| `work_unit` | Work | Cost measurement | Waiting time |
+|---|---|---|---|
+| `review` | Code Review | `cost_per_unit`, per PR review | From request to report |
+| `decision` | Challenger or a single role | `cost_per_success`, per correct decision | To a decision on the same input |
+| `plan` | Planning | `cost_per_success`, per completed plan | From request to completed plan, including revisions |
+| `plan_review` | Plan Review | `cost_per_unit`, per plan review | To the verdict |
+| `card` | Delivery or configuration comparison | `cost_per_success`, per card that passed independent checks | From request to acceptance, including fixes |
+| `scenario` | QA | `cost_per_success`, per correctly assessed scenario, including a correct FAIL | To a verdict with evidence |
+| `diagnosis` | Debug | `cost_per_success`, per confirmed diagnosis | To a cause supported by evidence |
+| `control` | Model-free control | `cost_per_unit`, per control; no model cost | To the control result |
+| Other | Other work | `cost_per_unit`, per started unit | From start to visible result |
+
+An unrecognized name is allowed. For an import without a plan, the report
+can infer the work unit from the adapter. For Code Review, define
+`confirmed_findings` with `unit: count` and `sum` aggregation and record the
+independently confirmed findings in the observations. The report divides
+each arm's work cost by its measured count. A missing count or cost, or
+zero findings, leaves the cost per finding unavailable.
+
+### Claude Code controls
+
+Pass `--control-profile FILE` for series with `purpose: claude_control`.
+These use their own approved baseline and thresholds; `--profile` supplies
+the OMP baseline, not a fallback for Claude Code. The report shows Claude Code
+under “Zgodność z Claude Code”. Those controls do not contribute to any of
+the four answers or to release readiness. The `claude-only-pass` example
+shows a passing control alongside missing OMP baseline evidence. With only
+Claude Code in the bundle and no scope, the answers are “Brak danych”,
+“Nie da się porównać”, “Brak pomiaru kosztu; brak pomiaru czasu”, and
+“Uruchom serię OMP.”
+
+### Scope and release readiness
+
+Pass `--scope FILE` to group OMP series by PR and record the other release
+requirements. See `scope.json` in `package-one-blocker`. Use short labels
+and factual notes. Do not put secrets or client content in this file:
+titles, exemption reasons and requirement details can appear in the report.
+
+| Field | Value |
+|---|---|
+| `kind`, `schema_version` | `"scope"` and the integer `1`. |
+| `package` | `null` or an object with `name` and `version`, both nonempty strings. |
+| `started_at`, `reported_at` | Each is `null` or an ISO 8601 timestamp with a time zone. If both are set, `reported_at` cannot precede `started_at`. These bound the elapsed time for checking the package. |
+| `pull_requests` | A nonempty array. Each PR has the fields below. The listed order is used when choosing among blockers of the same status. |
+| `pull_requests[].number`, `pull_requests[].title` | A unique positive integer and a nonempty title. |
+| `pull_requests[].candidate_sha` | A full, lowercase 40-character Git SHA that the series should have tested. For upstream readiness, use the SHA after porting the change. |
+| `pull_requests[].series` | An array of nonempty series IDs. Do not repeat an ID within one PR; the same series may be listed under several PRs. |
+| `pull_requests[].exempt` | Optional nonempty reason, allowed only with an empty `series` array. The PR is shown as “Nie dotyczy”. |
+| `requirements` | An array, possibly empty. Each entry has nonempty `name` and `detail` strings and `state` set to `met`, `unmet` or `unknown`. |
+
+All fields except `exempt` must be present. Do not include additional fields.
+A non-exempt PR is “Do poprawy” if any of its OMP series fails. Otherwise
+it is “Brak danych” if a listed series is missing, there is no OMP series,
+a series tested a different SHA, or its evidence is incomplete. If a
+blocking PR has no selectable OMP series, the report points to the gap and
+says “Uruchom próbę OMP dla tego PR-a.” It does not use another PR's measurements
+to explain the block.
+
+If a non-failing OMP series tested a different SHA from the `candidate_sha`
+of any PR listing it, the package counts that series as “Nie da się porównać”,
+even if it matches another PR that lists it. The comparison for the
+mismatched PR keeps the available measurements visible without changes,
+even when `result.json` says `comparable: true`. If that SHA mismatch is
+the first blocker, “Powtórz próbę na SHA wskazanym w zakresie.” asks you
+to repeat the trial on the SHA named in the scope.
+
+Unlisted OMP series appear as “Poza zakresem” and still count toward the
+overall status and quality. The report lists failures before evidence gaps
+and points to the series that actually blocks a PR. Without scope, the
+overall status uses the OMP series directly.
+
+The report shows “Gotowość do wydania: gotowa” or “Gotowość do wydania:
+zablokowana:” followed by the blockers. It shows neither unless the scope
+names a package and at least one requirement, every requirement has been
+checked, and the result includes an OMP series. To be ready, every
+requirement must be `met`, every non-exempt PR must be `OK`, and every
+contributing OMP series, including those outside the listed PRs, must have
+`release: eligible`, pass the comparison checks and not be preliminary.
+Thus a failing, preliminary or one-pair model series can block readiness
+even if the other PRs are ready. A simulated result is never release evidence.
+
+### Cost estimates
+
+Repeat `--estimate FILE` to attach one `estimate` with a quote and coverage
+snapshot per series. Duplicate series or malformed explicit estimates are
+input errors, including estimates with a valid header but missing quote or
+coverage fields. Use an estimate from the reported frozen plan and refresh
+it after attempts settle. For a series in the result, the report checks
+trial states and attempt counts against the execution, not just
+`plan_sha256`. The report withholds spent, remaining and avoided amounts
+and the forecast in these cases:
+
+- “brak wyceny: plik dotyczy innego planu” — the estimate is for a different frozen plan.
+- “koszt nieznany: wycena nie odzwierciedla wykonanych prób” — the snapshot does not match the recorded execution.
+- “koszt nieznany: próby lub opłaty nie zostały rozliczone” — trials are running, ambiguous or invalid, or reservations are still outstanding.
+
+The report can show an estimate for a series not yet present in the
+bundle, but has no execution to match it against.
+
+For several series without a package, “Osobno dla każdej roli” summarizes
+the individual directions without averaging unlike work. With a package,
+“Koszt i czas sprawdzenia paczki” shows the new cost of checking it only if
+every OMP series has a usable spent amount. It shows elapsed package check
+time and the estimated cost of missing trials separately. Missing amounts
+are incomplete data, not zero. API charges and subscription work valued
+at tariff remain separate. Look in “Zakres” for each series' forecast;
+parallel forecasts are not added.
+
+### Earlier results
+
+Pass `--history DIR` to read `DIR/*/result.json`. The report ignores copies
+of the current result and duplicate past results. Unreadable, unsupported
+or malformed files are listed under “Pominięte pliki historii” with a
+relative path and a diagnostic code, including files with a valid header
+but missing result or decision fields.
+
+“Historia” shows earlier series with the same purpose, variable and work
+unit. It uses the current plan's first required quality metric throughout.
+Rows with another metric profile or without that required metric show
+`other_metrics`. A different set of required cases or repetitions, or
+different frozen case settings such as the input, initial state, tools
+or case limits, gives `other_cases`. A different level, split, stop limits,
+test version or grader version gives `other_conditions`. Rows that cannot
+establish a comparison, including model series with fewer than two pairs,
+show `not_comparable`. These rows do not contribute a quality delta. A
+baseline change is shown separately from the candidate's change against
+its own baseline.
 
 ## Model-free replay (L0)
 
@@ -431,7 +636,7 @@ An `attempt` binds `series_id`, `plan_sha256`, `quality_baseline_id`, `arm` (`ba
 
 ## Measurement and decisions
 
-Both arms use one metric profile: `version`, `work_unit` (see inventory), `start_event: started_at`, `end_event: visible_at`, `criterion_id`, `aggregation`, `p95_min_n` and `metrics`. The criterion identifies the independent check against the case's expected result. A metric specifies `unit`, `category` (`quality`, `cost`, `time`), `direction` (`higher`, `lower`, `neutral`), optional aggregation override and `basis` for expenses. Use `sum` for counts, `ratio` for summed `{numerator, denominator}` pairs, `distribution` for samples. `success_rate` uses assessed units. `wait_s` measures from first start to visible result, including retries. Use `wait_p95_s` for a separate p95 rule. A single observation stands alone; otherwise the primary value is p50. At the planned sample minimum, p95 uses rank `ceil(0.95 × n)` starting at 1. Series duration is end minus start, never summed parallel work. Queue, human waiting and active human time are separate, not additions to wall time.
+Both arms use one metric profile: `version`, `work_unit` (see [Work units](#work-units)), `start_event: started_at`, `end_event: visible_at`, `criterion_id`, `aggregation`, `p95_min_n` and `metrics`. The criterion identifies the independent check against the case's expected result. A metric specifies `unit`, `category` (`quality`, `cost`, `time`), `direction` (`higher`, `lower`, `neutral`), optional aggregation override and `basis` for expenses. Use `sum` for counts, `ratio` for summed `{numerator, denominator}` pairs, `distribution` for samples. `success_rate` uses assessed units. `wait_s` measures from first start to visible result, including retries. Use `wait_p95_s` for a separate p95 rule. A single observation stands alone; otherwise the primary value is p50. At the planned sample minimum, p95 uses rank `ceil(0.95 × n)` starting at 1. Series duration is end minus start, never summed parallel work. Queue, human waiting and active human time are separate, not additions to wall time.
 
 Each charge names `charge_id`, `scope`, `basis`, `amount`, `unit`, `billing_source` and the `evidence` key. Include `tariff_version` if known and a `window` for quota. Do not combine `paid`, `quota`, `tariff` and `forecast`, currencies or quota windows. A subscription does not imply a zero bill. `work` includes normal Delivery review, failed attempts, timeouts and retries. `setup`, extra `calibration` and independent `judging` contribute to the series total, not the work numerator. `cost_per_unit` divides work cost by started units; `cost_per_success` divides it by independently confirmed successes. Keep the numerator at zero successes and report `no_successes`. Missing prices or incomplete observations are not zero.
 
@@ -443,4 +648,4 @@ Cost limits use charges known at the end of each attempt. A concurrent start doe
 
 - `plan`, `differences`, `execution`, `completeness`, `comparable`, `reasons`, `variants`, `metrics`, `rule_results`. Measurements distinguish `measured`, `partial`, `missing` and `not_applicable` with reasons for gaps. `execution_status` (completed, error, timeout, limit, interrupted or unobserved), `model_status`, `functional_outcome` and `attempt_verdict` are separate.
 - `verdict`: INCOMPLETE when required evidence is missing or not comparable, otherwise FAIL for a broken required rule or PASS. `change` describes required trends before tolerance: improved, regressed, mixed, unchanged or unknown. `release` is eligible, blocked or undetermined for OMP confirmation, otherwise not applicable. A simulated result is never release evidence.
-- Never infer decisions from color, prose or process exit status. Reject unknown versions or absent decision fields. `report` returns 0 for a successfully written diagnostic report too. Invalid commands, unreadable manifests and write failures return 2. Rebuilding replaces the two generated files, not the input records.
+- For automation, read the structured decision fields rather than inferring them from color, prose or exit status. Reject unknown versions or absent decision fields. `report` returns 0 for a successfully written diagnostic report too. Invalid commands, unreadable manifests and write failures return 2. Before writing, `report` checks all four output paths. Identical files are left untouched and missing files are created. A differing output file returns 2 with `occupied_output` without changing any files. Use a new `--out` directory for changed inputs.
