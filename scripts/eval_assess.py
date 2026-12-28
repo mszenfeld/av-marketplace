@@ -7,17 +7,8 @@ from decimal import Decimal
 
 from eval_contract import ARMS
 from eval_metrics import measure, summarize
+from eval_select import WORK_KINDS
 
-WORK_KINDS: dict[str, str] = {
-    "review": "cost_per_unit",
-    "decision": "cost_per_success",
-    "plan": "cost_per_success",
-    "plan_review": "cost_per_unit",
-    "card": "cost_per_success",
-    "scenario": "cost_per_success",
-    "diagnosis": "cost_per_success",
-    "control": "cost_per_unit",
-}
 ADAPTER_KINDS = {
     "review": "review",
     "slow_bench": "review",

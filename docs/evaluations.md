@@ -160,7 +160,9 @@ Claude Code in the bundle and no scope, the answers are “Brak danych”,
 ### Scope and release readiness
 
 Pass `--scope FILE` to group OMP series by PR and record the other release
-requirements. See `scope.json` in `package-one-blocker`. Use short labels
+requirements. [`check --package … --scope-out FILE`](#release-package)
+writes this file from verified evidence; prefer it to writing the entries
+by hand. See `scope.json` in `package-one-blocker`. Use short labels
 and factual notes. Do not put secrets or client content in this file:
 titles, exemption reasons and requirement details can appear in the report.
 
@@ -708,7 +710,8 @@ whole package range. It verifies all of them against the final package
 head. For `--l0` use the package's `base` and `head`; for `--index` and
 `--root` use the same trusted evidence inputs as for a PR check.
 `--scope-out` with `--package` also writes a scope document with external
-checks, blocking requirements and PR coverage.
+checks, blocking requirements and PR coverage. Pass it to `av_eval.py report`
+with [`--scope`](#scope-and-release-readiness).
 
 ## Before the first attempt
 

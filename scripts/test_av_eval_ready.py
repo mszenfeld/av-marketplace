@@ -6,7 +6,6 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
-from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,18 +15,13 @@ from eval_ready import (
     Evidence, TrialContract, assess, bundle_evidence, changes, identity, judge,
     l0_evidence, package, readiness, revision, scope_document, unit, validate_index,
 )
+from eval_scope import validate_scope
 from eval_select import MODEL_DOCS, select
 from l0_replay import export_tree, load_index
 from l0_result import Recordings, Run, finish, prepare, stamp
 from test_av_eval_contract import STAMP, inputs
 from test_av_eval_evidence import save, trial
 from test_av_l0_cli import git
-
-
-if find_spec("eval_scope") is not None:
-    from eval_scope import validate_scope
-else:
-    validate_scope = None
 
 SCRIPTS = Path(__file__).resolve().parent
 CODE = "plugins/code-review/commands/review.md"
@@ -610,8 +604,7 @@ class ReadyTests(unittest.TestCase):
         self.assertEqual(set(scope), {"kind", "schema_version", "package", "started_at", "reported_at", "pull_requests", "requirements"})
         self.assertEqual(scope["pull_requests"][0]["candidate_sha"], second)
         self.assertIn({"name": "Pull request #2", "state": "unknown", "detail": "INCOMPLETE"}, scope["requirements"])
-        if validate_scope is not None:
-            validate_scope(scope)
+        validate_scope(scope)
         doc["requirements"] = [{"name": "CI", "state": "unmet", "detail": "failed"}]
         self.assertEqual(package(self.repo, doc, Evidence(), "pr")["outcome"], "FAIL")
 
