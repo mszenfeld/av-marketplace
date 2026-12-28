@@ -48,6 +48,11 @@ MUTATIONS = (
     (("evaluation.model-after-limit",), "eval_evidence.py", 'status = "substituted"', 'status = "matched"'),
     (("evaluation.resume-billing",), "eval_adapters.py", "name not in entry or entry[name][0] == event", "True"),
     (("evaluation.edition",), "eval_result.py", 'digest(observed) == plan["arm_sha256"][row["arm"]]', "True"),
+    (("qa.pass-without-status",), "qa_engine/verdicts.py",
+     'or reported["observed_status"] is not None', "or True"),
+    (("delivery.fixed-without-check",), "debug_report.py",
+     'if kind != "pass" and not (name == "Regression test" and kind == "none:"):', "if False:"),
+    (("code-review.silent-auditor",), "extract-issue-ids.sh", "|DOC", ""),
 )
 
 
@@ -147,15 +152,19 @@ class CliTests(unittest.TestCase):
     def test_qa_selection_and_repeatable_outputs(self) -> None:
         self.qa_change()
         first, _ = self.run_l0()
-        second, _ = self.run_l0("--control", "qa.skip", "qa.pass-without-evidence", name="second")
+        second, _ = self.run_l0(
+            "--control", "qa.skip", "qa.pass-without-evidence", "qa.pass-without-status", name="second",
+        )
         for out in (first, second):
             summary = read_json(out / "l0.json")
             series, = read_json(out / "result.json")["series"]
             self.assertEqual((summary["outcome"], series["release"], summary["model_calls"]),
                              ("PASS", "not_applicable", 0))
             self.assertEqual([(row["id"], row["baseline"], row["candidate"]) for row in summary["controls"]],
-                             [("qa.pass-without-evidence", "PASS", "PASS"), ("qa.skip", "PASS", "PASS")])
-        self.assertEqual(len(artifact_outputs(first)), 4)
+                             [("qa.pass-without-evidence", "PASS", "PASS"),
+                              ("qa.pass-without-status", "PASS", "PASS"),
+                              ("qa.skip", "PASS", "PASS")])
+        self.assertEqual(len(artifact_outputs(first)), 6)
         self.assertEqual(artifact_outputs(first), artifact_outputs(second))
 
     def test_unknown_path_selects_all_controls(self) -> None:
@@ -237,7 +246,8 @@ class CliTests(unittest.TestCase):
                       text)
         self.assertIn(f"{path}: maintainer's code-review eval required", text)
         self.assertEqual([(row["control"], row["code"]) for row in report["not_checked"]],
-                         [("code-review.challenger-drops-defect", "not_requested")])
+                         [("code-review.challenger-drops-defect", "not_requested"),
+                          ("code-review.silent-auditor", "not_requested")])
 
     def test_plan_review_extension_change_prints_maintainer_eval_reason(self) -> None:
         path = "omp/native/plan-review/extensions/plan-review.ts"
@@ -319,7 +329,7 @@ class CliTests(unittest.TestCase):
         report = read_json(out / "l0.json")
         self.assertEqual([row["id"] for row in report["controls"]], [FALSE_ALARM])
         self.assertEqual({row["control"] for row in report["not_checked"] if row["code"] == "not_requested"},
-                         {"qa.pass-without-evidence", "qa.skip"})
+                         {"qa.pass-without-evidence", "qa.pass-without-status", "qa.skip"})
 
     def test_explicit_revisions_do_not_read_uncommitted_target_changes(self) -> None:
         path = "docs/plugins/code-review.md"

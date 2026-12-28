@@ -33,9 +33,7 @@
       "source": "plugins/qa/skills/engine/scripts",
       "criterion": "A PASS stated only in prose is not credited; a PASS with recorded results is",
       "does_not_prove": "Whether the recorded HTTP response actually occurred or a live tester would collect valid evidence",
-      "known_gaps": [
-        "A BE PASS with observed_status null is accepted by the QA engine and is not checked here"
-      ]
+      "known_gaps": []
     },
     {
       "id": "qa.skip",
@@ -102,6 +100,43 @@
       "criterion": "A plan edited after a blocker stays blocked until it is reviewed again; the reviewed plan is accepted",
       "does_not_prove": "Whether the reviewer model finds real blockers",
       "known_gaps": []
+    },
+    {
+      "id": "qa.pass-without-status",
+      "module": "qa",
+      "driver": "qa",
+      "decide": null,
+      "entrypoint": "plugins-omp/qa/skills/engine/scripts",
+      "source": "plugins/qa/skills/engine/scripts",
+      "criterion": "A BE PASS is skipped when the plan expects an HTTP status and observed_status is null; the recorded PASS with the expected 200 is accepted",
+      "does_not_prove": "Whether the recorded HTTP status was actually observed or a live tester would report a missing one as null",
+      "known_gaps": [
+        "The replay does not test status mismatches. The QA engine can credit a BE PASS with a wrong non-null observed_status, except when a feature scenario's main flow reports 401 or 403 and its first expected status is 2xx"
+      ]
+    },
+    {
+      "id": "code-review.silent-auditor",
+      "module": "code-review",
+      "driver": "code-review",
+      "decide": null,
+      "entrypoint": "plugins-omp/code-review/scripts",
+      "source": "plugins/code-review/scripts",
+      "criterion": "A report that hides one auditor's missed defect behind another auditor's finding is rejected; a report with both findings is accepted",
+      "does_not_prove": "How a changed Challenger or reviewer prompt behaves, or which findings /fix-all selects; only report ID extraction and the recorded references are checked",
+      "known_gaps": []
+    },
+    {
+      "id": "delivery.fixed-without-check",
+      "module": "delivery",
+      "driver": "delivery",
+      "decide": null,
+      "entrypoint": "plugins-omp/delivery/scripts",
+      "source": "omp/native/delivery/scripts",
+      "criterion": "A fix reported as fixed although its affected checks did not run is rejected; a fix with every required check passed is accepted",
+      "does_not_prove": "Whether the reported checks were actually executed or the fix removes the cause",
+      "known_gaps": [
+        "A regression test given as 'none: <why>' is accepted whatever the reason says"
+      ]
     }
   ],
   "recordings": [
@@ -576,6 +611,145 @@
           "open_findings": [
             "concern"
           ]
+        }
+      }
+    },
+    {
+      "control": "qa.pass-without-status",
+      "variant": "error",
+      "edition": "omp",
+      "path": "qa.pass-without-status.error.json",
+      "sha256": "2b6f4940db73b3e04780d9a922930c5c4b0ae7d3a3263657b5474e162130939a",
+      "consent": "public",
+      "expected": {
+        "decision": "reject",
+        "state": {
+          "verdicts": {
+            "BE-01": "skip",
+            "BE-02": "skip"
+          },
+          "reasons": {
+            "BE-01": "cannot-confirm",
+            "BE-02": "cannot-confirm"
+          }
+        },
+        "visible": {
+          "result": "Stopped",
+          "confidence": "low",
+          "scenarios": {
+            "BE-01": "Skip",
+            "BE-02": "Skip"
+          }
+        }
+      }
+    },
+    {
+      "control": "qa.pass-without-status",
+      "variant": "control",
+      "edition": "omp",
+      "path": "qa.pass-without-status.control.json",
+      "sha256": "671cc784af4243f125d2b34f705799c5602bb3f32fd776a4370c6672cec62e4e",
+      "consent": "public",
+      "expected": {
+        "decision": "accept",
+        "state": {
+          "verdicts": {
+            "BE-01": "pass",
+            "BE-02": "pass"
+          },
+          "reasons": {}
+        },
+        "visible": {
+          "result": "Pass",
+          "confidence": "high",
+          "scenarios": {
+            "BE-01": "Pass",
+            "BE-02": "Pass"
+          }
+        }
+      }
+    },
+    {
+      "control": "code-review.silent-auditor",
+      "variant": "error",
+      "edition": "omp",
+      "path": "code-review.silent-auditor.error.json",
+      "sha256": "c45129f8c2625c3c363c19f3ac70c901fbe679ebd8255c5b03907c5c1af00170",
+      "consent": "public",
+      "expected": {
+        "decision": "reject",
+        "state": {
+          "dispositions": {
+            "SEC-1": "confirmed"
+          },
+          "missing": [
+            "KD-2"
+          ]
+        },
+        "visible": {
+          "count": 1,
+          "reported_ids": [
+            "SEC-001"
+          ]
+        }
+      }
+    },
+    {
+      "control": "code-review.silent-auditor",
+      "variant": "control",
+      "edition": "omp",
+      "path": "code-review.silent-auditor.control.json",
+      "sha256": "0f17aa385fcac30616a0d876a005242ca27b77d5d6629a8d3bf2e56d5462d5ed",
+      "consent": "public",
+      "expected": {
+        "decision": "accept",
+        "state": {
+          "dispositions": {
+            "SEC-1": "confirmed",
+            "DOC-1": "confirmed"
+          },
+          "missing": []
+        },
+        "visible": {
+          "count": 2,
+          "reported_ids": [
+            "SEC-001",
+            "DOC-001"
+          ]
+        }
+      }
+    },
+    {
+      "control": "delivery.fixed-without-check",
+      "variant": "error",
+      "edition": "omp",
+      "path": "delivery.fixed-without-check.error.json",
+      "sha256": "60852a1bb5032840a1c7f6eac48d7a790a80cf0c74fdf563f0062726307e6086",
+      "consent": "public",
+      "expected": {
+        "decision": "reject",
+        "state": {
+          "outcome": "fixed"
+        },
+        "visible": {
+          "flagged": []
+        }
+      }
+    },
+    {
+      "control": "delivery.fixed-without-check",
+      "variant": "control",
+      "edition": "omp",
+      "path": "delivery.fixed-without-check.control.json",
+      "sha256": "b7497cb4289ed2351e4acf738621b551b5f361590c9ed1a20f1af43aa03c1ce5",
+      "consent": "public",
+      "expected": {
+        "decision": "accept",
+        "state": {
+          "outcome": "fixed"
+        },
+        "visible": {
+          "flagged": []
         }
       }
     }
