@@ -2,20 +2,23 @@
 """Freeze, price and report on evaluations, and manage shared budget reservations."""
 
 import argparse
+import hashlib
 import os
 import sqlite3
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
 from eval_budget import build_quote, coverage, forecast, price_history, read_history
-from eval_contract import Invalid, document, encode, freeze, loads, number, require
+from eval_contract import Invalid, digest, document, encode, freeze, loads, number, require
 from eval_evidence import local_path
 from eval_ledger import Ledger
+from eval_page import render_page
 from eval_result import build_result
+from eval_scope import index_estimates, validate_history, validate_scope
 from eval_views import render, render_estimate, render_status
 
 
@@ -32,12 +35,15 @@ def _freeze(args: argparse.Namespace) -> None:
         os.link(tmp.name, args.out)
 
 
-def _write(path: Path, data: bytes) -> None:
+def _write(path: Path, data: bytes, *, replace: bool = True) -> None:
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         try:
             tmp.write(data)
             tmp.close()
-            os.replace(tmp.name, path)
+            if replace:
+                os.replace(tmp.name, path)
+            else:
+                os.link(tmp.name, path)
         finally:
             Path(tmp.name).unlink(missing_ok=True)
 
@@ -52,6 +58,44 @@ def _approved_profile(path: Path | None) -> dict | None:
         return None
 
 
+def _report_history(
+    directory: Path | None, result_sha: str, out: Path,
+) -> tuple[list[tuple[str, dict]], list[tuple[str, str, str | None]], list[Path]]:
+    previous, skipped, inputs = [], [], []
+    if directory is None:
+        return previous, skipped, inputs
+    require(directory.is_dir(), "history", "invalid_directory")
+
+    seen = {result_sha}
+    output_dir = out.resolve()
+    for path in sorted(directory.glob("*/result.json")):
+        if path.parent.resolve() == output_dir:
+            continue
+        name = path.relative_to(directory).as_posix()
+        try:
+            body = path.read_bytes()
+        except OSError:
+            skipped.append((name, "unreadable", None))
+            inputs.append(path)
+            continue
+        sha = hashlib.sha256(body).hexdigest()
+        if sha in seen:
+            continue
+        try:
+            doc = loads(body, "result")
+            validate_history(doc)
+        except Invalid as error:
+            skipped.append((name, error.issue["code"], sha))
+        except (ArithmeticError, RecursionError, UnicodeError):
+            skipped.append((name, "invalid_value", sha))
+        else:
+            previous.append((sha, doc))
+            seen.add(sha)
+        inputs.append(path)
+    previous.sort(key=lambda row: row[0])
+    return previous, skipped, inputs
+
+
 def report(
     bundle_path: Path,
     profile_path: Path | None,
@@ -59,6 +103,9 @@ def report(
     out: Path,
     *,
     control_profile_path: Path | None = None,
+    scope_path: Path | None = None,
+    estimate_paths: Sequence[Path] = (),
+    history_dir: Path | None = None,
 ) -> str:
     bundle = loads(bundle_path.read_bytes(), "bundle")
     result = build_result(
@@ -67,10 +114,48 @@ def report(
         _approved_profile(profile_path),
         control_profile=_approved_profile(control_profile_path),
     )
-    paths = (out / "result.json", out / "report.html")
+    scope = _read_object(scope_path, "scope") if scope_path is not None else None
+    if scope is not None:
+        validate_scope(scope)
+    estimates = index_estimates([_read_object(path, "estimate") for path in estimate_paths])
+    result_bytes = encode(result)
+    result_sha = hashlib.sha256(result_bytes).hexdigest()
+    previous, skipped, history_paths = _report_history(history_dir, result_sha, out)
+    report_id = "AVR-" + digest({
+        "result": result_sha,
+        "scope": scope,
+        "estimates": [estimates[sid] for sid in sorted(estimates)],
+        "history": [
+            *(sha for sha, _ in previous),
+            *({"path": path, "code": code, "sha256": sha} for path, code, sha in skipped),
+        ],
+    })[:12]
+    table, source_html = render(result, roots, out)
+    summary, html = render_page(
+        result,
+        scope=scope,
+        estimates=estimates,
+        previous=[doc for _, doc in previous],
+        skipped=[(path, code) for path, code, _ in skipped],
+        report_id=report_id,
+        result_sha=result_sha,
+        source_html=source_html,
+    )
+    outputs = {
+        "result.json": result_bytes,
+        "report.html": html.encode("utf-8"),
+        "summary.txt": summary.encode("utf-8"),
+    }
+    outputs["report.sha256"] = "".join(
+        f"{hashlib.sha256(body).hexdigest()}  {name}\n"
+        for name, body in outputs.items()
+    ).encode("ascii")
     protected = {
         path.resolve()
-        for path in (bundle_path, profile_path, control_profile_path)
+        for path in (
+            bundle_path, profile_path, control_profile_path, scope_path, history_dir,
+            *estimate_paths, *history_paths,
+        )
         if path is not None
     }
 
@@ -93,31 +178,22 @@ def report(
                     protect({"root": source.get("root"), "path": source["ledger"]})
     for ref in result["evidence"].values():
         protect(ref)
-    for path in paths:
-        require(
-            not path.is_symlink() and path.resolve() not in protected,
-            "out",
-            "protected_input",
-        )
-    if any(p.exists() for p in paths):
-        require(all(p.is_file() for p in paths), "out", "occupied_output")
-        previous = loads(paths[0].read_bytes(), "out")
-        require(
-            isinstance(previous, dict) and previous.get("kind") == "result",
-            "out",
-            "occupied_output",
-        )
-        with paths[1].open("rb") as previous_page:
-            require(
-                b"<title>AV Harness evaluation</title>" in previous_page.read(256),
-                "out",
-                "occupied_output",
-            )
-    out.mkdir(parents=True, exist_ok=True)
-    table, html = render(result, roots, out)
-    _write(paths[0], encode(result))
-    _write(paths[1], html.encode("utf-8"))
-    return table
+    missing = []
+    for name, body in outputs.items():
+        path = out / name
+        require(not path.is_symlink(), "out", "occupied_output")
+        require(path.resolve() not in protected, "out", "protected_input")
+        if path.exists():
+            require(path.is_file() and path.read_bytes() == body, "out", "occupied_output")
+        else:
+            missing.append((path, body))
+
+    if missing:
+        out.mkdir(parents=True, exist_ok=True)
+        for path, body in missing:
+            _write(path, body, replace=False)
+
+    return summary + "\n" + table
 
 
 def _roots(values: list[str]) -> dict[str, Path]:
@@ -137,6 +213,9 @@ def _report(args: argparse.Namespace) -> None:
             _roots(args.root),
             args.out,
             control_profile_path=args.control_profile,
+            scope_path=args.scope,
+            estimate_paths=args.estimate,
+            history_dir=args.history,
         )
     )
 
@@ -293,6 +372,9 @@ def main(argv: list[str] | None = None) -> int:
     view.add_argument("--bundle", type=Path, required=True)
     view.add_argument("--profile", type=Path)
     view.add_argument("--control-profile", type=Path, metavar="FILE")
+    view.add_argument("--scope", type=Path, metavar="FILE")
+    view.add_argument("--estimate", action="append", type=Path, default=[], metavar="FILE")
+    view.add_argument("--history", type=Path, metavar="DIR")
     view.add_argument("--root", action="append", required=True, metavar="NAME=DIR")
     view.add_argument("--out", type=Path, required=True)
     default_ledger = Path.home() / ".local/state/av-eval/budget.sqlite3"

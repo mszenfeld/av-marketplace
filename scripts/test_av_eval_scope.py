@@ -1087,6 +1087,22 @@ class SeriesHistoryTests(ResultFixture):
                 )
                 self.assertEqual(rows[0]["date"], STAMP)
 
+    def test_history_rejects_malformed_attempt_fields_used_in_assessment(self) -> None:
+        self.profile["metric_profiles"]["quality"]["metrics"]["confirmed_findings"] = {
+            "category": "quality", "unit": "count", "direction": "higher", "aggregation": "sum",
+        }
+        for field in ("observations", "charges"):
+            with self.subTest(field=field):
+                doc = self.run_result(field)
+                row = doc["series"][0]["execution"]["attempts"][0]
+                if field == "observations":
+                    row[field]["confirmed_findings"] = {"numerator": 1, "denominator": 2}
+                else:
+                    row[field][0]["window"] = None
+
+                with self.assertRaises(Invalid):
+                    validate_history(doc)
+
     def test_invalid_end_date_is_rejected_for_comparable_history(self) -> None:
         doc = self.run_result("old")
         doc["series"][0]["execution"]["ended_at"] = "bad"

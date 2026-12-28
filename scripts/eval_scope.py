@@ -307,12 +307,16 @@ def _series_unit(item: dict) -> dict:
 
 def _pr_unit(pr: dict, by_id: dict[str, dict]) -> dict:
     unit = dict(pr, kind="pull_request", series_id=None, status="exempt", reason=None)
-    if "exempt" in pr:
-        return unit
-
     omp = [
         by_id[sid] for sid in pr["series"] if sid in by_id and not by_id[sid]["control"]
     ]
+    unit["stale_series"] = {
+        item["series_id"] for item in omp
+        if item["status"] != "fix" and item["candidate_sha"] != pr["candidate_sha"]
+    }
+    if "exempt" in pr:
+        return unit
+
     failure = next((item for item in omp if item["status"] == "fix"), None)
     if failure is not None:
         return dict(unit, series_id=failure["series_id"], status="fix")
@@ -324,7 +328,7 @@ def _pr_unit(pr: dict, by_id: dict[str, dict]) -> dict:
     if not omp:
         return dict(unit, reason="no_omp")
     for item in omp:
-        if item["candidate_sha"] != pr["candidate_sha"]:
+        if item["series_id"] in unit["stale_series"]:
             return dict(unit, series_id=item["series_id"], reason="stale_sha")
     for item in omp:
         if item["status"] == "no_data":
@@ -372,9 +376,8 @@ def _readiness(
     }
 
 
-def _quality(omp: list[dict]) -> str:
-    statuses = {item["quality"]["status"] for item in omp}
-    if "mixed" in statuses or {"better", "worse"} <= statuses:
+def _quality(statuses: Counter[str]) -> str:
+    if "mixed" in statuses or {"better", "worse"} <= statuses.keys():
         return "mixed"
     return next(
         (
@@ -389,13 +392,15 @@ def _quality(omp: list[dict]) -> str:
 def overview(items: list[dict], scope: dict | None) -> dict:
     """Summarize OMP only, retaining the specific blocked PR or series."""
     omp = [item for item in items if not item["control"]]
-    requirements, outside, by_id = [], [], {}
+    requirements, outside, by_id, stale_series = [], [], {}, set()
     if scope is None:
         units = [_series_unit(item) for item in omp]
     else:
         by_id = {item["series_id"]: item for item in items}
         units = [_pr_unit(pr, by_id) for pr in scope["pull_requests"]]
-        assigned = {sid for pr in scope["pull_requests"] for sid in pr["series"]}
+        assigned = {sid for unit in units for sid in unit["series"]}
+        # Count a shared series once and withhold the package comparison if any PR has a different SHA.
+        stale_series = {sid for unit in units for sid in unit["stale_series"]}
         outside = [
             _series_unit(item) for item in omp if item["series_id"] not in assigned
         ]
@@ -418,9 +423,15 @@ def overview(items: list[dict], scope: dict | None) -> dict:
         and omp
         else None
     )
+    quality_counts = Counter(
+        "not_comparable" if item["series_id"] in stale_series else item["quality"]["status"]
+        for item in omp
+    )
     return {
         "status": status,
-        "quality": _quality(omp),
+        "quality": _quality(quality_counts),
+        "quality_counts": quality_counts,
+        "stale_series": stale_series,
         "preliminary": any(item["preliminary"] for item in omp),
         "units": units,
         "outside": outside,
@@ -440,9 +451,15 @@ def _validate_measure(measurement: dict, path: str) -> None:
         strings(measurement, path, "reason")
     if value is not None or state == "measured":
         number(value, path + ".value")
+    if (numerator := measurement.get("numerator")) is not None:
+        number(numerator, path + ".numerator")
+        number(measurement.get("denominator"), path + ".denominator")
+    if state == "partial":
+        for key in ("n", "expected"):
+            number(measurement.get(key), f"{path}.{key}")
 
 
-def _validate_attempt(row: dict, path: str, definitions: dict) -> None:
+def _validate_attempt(row: dict, path: str, profile: dict) -> None:
     _needs(
         row,
         path,
@@ -463,9 +480,12 @@ def _validate_attempt(row: dict, path: str, definitions: dict) -> None:
     require(isinstance(row["observations"], dict), path + ".observations")
     if row["functional_outcome"] != "unknown":
         for key, value in row["observations"].items():
-            if key not in definitions or value is None:
+            spec = profile["metrics"].get(key)
+            if spec is None or value is None:
                 continue
             field = f"{path}.observations.{key}"
+            ratio = spec.get("aggregation", profile["aggregation"]) == "ratio"
+            require(ratio == isinstance(value, dict), field, "invalid_metric")
             if isinstance(value, dict):
                 fields(value, field, "numerator denominator")
                 for part in value.values():
@@ -481,9 +501,10 @@ def _validate_attempt(row: dict, path: str, definitions: dict) -> None:
         _needs(charge, path + ".charges", "charge_id unit basis scope amount")
         strings(charge, path + ".charges", "charge_id unit basis scope")
         number(charge["amount"], path + ".charges.amount")
-        for key in ("window", "tariff_version"):
-            if charge.get(key) is not None:
-                text(charge[key], f"{path}.charges.{key}")
+        if "window" in charge:
+            text(charge["window"], path + ".charges.window")
+        if charge.get("tariff_version") is not None:
+            text(charge["tariff_version"], path + ".charges.tariff_version")
 
 
 def _validate_attempt_times(attempts: list[dict]) -> None:
@@ -546,7 +567,7 @@ def _validate_history_entry(entry: dict, path: str) -> None:
     attempts = items(execution["attempts"], path + ".execution.attempts", empty=True)
     if plan is not None:
         for i, row in enumerate(attempts):
-            _validate_attempt(row, f"{path}.execution.attempts[{i}]", definitions)
+            _validate_attempt(row, f"{path}.execution.attempts[{i}]", plan["metric_profile"])
         _validate_attempt_times(attempts)
     for reason in items(entry["reasons"], path + ".reasons", empty=True):
         require(isinstance(reason, dict), path + ".reasons")

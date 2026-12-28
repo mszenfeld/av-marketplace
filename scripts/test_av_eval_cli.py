@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -9,9 +10,10 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from eval_contract import encode, freeze
+from eval_contract import encode, freeze, loads
 from test_av_eval_adapters import judge_records, save_jsonl
-from test_av_eval_contract import CLI
+from test_av_eval_contract import CLI, STAMP, inputs
+from test_av_eval_evidence import save, trial
 from test_av_eval_ledger import settlement
 
 
@@ -53,7 +55,7 @@ class ConsumerTests(unittest.TestCase):
             capture_output=True,
         )
 
-    def report(self, *args: str, code: int = 0) -> str:
+    def report(self, *args: str | Path, code: int = 0, error: str | None = None) -> str:
         proc = subprocess.run(
             [
                 sys.executable,
@@ -73,7 +75,16 @@ class ConsumerTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, code, proc.stderr)
         self.assertNotIn("PRIVATE", proc.stderr)
+        if error is not None:
+            self.assertIn(error, proc.stderr)
         return proc.stdout
+
+    def keep_series(self, series_id: str) -> dict:
+        bundle = loads(self.bundle.read_bytes())
+        series, = [entry for entry in bundle["series"] if entry["series_id"] == series_id]
+        bundle["series"] = [series]
+        self.bundle.write_bytes(encode(bundle))
+        return series
 
     def test_examples_are_reproducible_and_agree_in_both_views(self) -> None:
         path = self.out / "result.json"
@@ -84,7 +95,8 @@ class ConsumerTests(unittest.TestCase):
         self.assertIs(result["synthetic"], True)
         series = {s["series_id"]: s for s in result["series"]}
         parsed = Tables()
-        parsed.feed((self.out / "report.html").read_text())
+        html = (self.out / "report.html").read_text()
+        parsed.feed(html)
         for name, verdict, trend, release in [
             ("improvement", "PASS", "improved", "eligible"),
             ("cheaper-regression", "FAIL", "regressed", "blocked"),
@@ -161,6 +173,9 @@ class ConsumerTests(unittest.TestCase):
         self.assertEqual(series["interrupted"]["completeness"], "partial")
         self.assertTrue(parsed.links)
         for url in parsed.links:
+            if re.fullmatch(r"#s-\d+", url):
+                self.assertIn(f'id="{url[1:]}"', html)
+                continue
             link = urlsplit(url)
             self.assertIn(link.scheme, ("file", ""))
             self.assertTrue((self.out / unquote(link.path)).is_file())
@@ -172,7 +187,8 @@ class ConsumerTests(unittest.TestCase):
                 )
 
     def test_missing_profile_and_non_destructive_error(self) -> None:
-        self.report("--profile", str(self.root / "absent"))
+        self.out = self.root / "report-no-profile"
+        self.report("--profile", self.root / "absent")
         data = json.loads((self.out / "result.json").read_bytes())
         self.assertTrue(all(s["verdict"] == "INCOMPLETE" for s in data["series"]))
         self.bundle.write_text("{PRIVATE")
@@ -202,7 +218,7 @@ class ConsumerTests(unittest.TestCase):
                     "schema_version": 1,
                     "kind": "bundle",
                     "series": [
-                        {"series_id": "<script>&", "sources": [source]},
+                        {"series_id": "<script>&\u202e", "sources": [source]},
                         {
                             "series_id": "missing",
                             "sources": [dict(source, path="no-file")],
@@ -211,18 +227,45 @@ class ConsumerTests(unittest.TestCase):
                 }
             )
         )
+        self.out = self.root / "report-archive"
         cli = self.report()
         html = (self.out / "report.html").read_text()
         data = (self.out / "result.json").read_text()
         self.assertIn("&lt;script&gt;&amp;", html)
         self.assertNotIn("<script>", html)
+        self.assertNotIn("\u202e", cli + html)
         self.assertNotIn("PRIVATE", cli + html + data)
         self.assertIn("qa.wall_s", cli)
         self.assertIn("evidence_missing", html)
         self.assertNotIn("no-file", html)
         self.assertEqual(len(json.loads(data)["series"]), 2)
 
+    def test_archive_work_cost_is_visible_in_summary_and_details(self) -> None:
+        (self.root / "archive.csv").write_text(
+            "task,arm,rep,attempt,valid,cost_total_usd,wall_min\n"
+            "fixture,old-model,1,1,True,4.5,1.5\n"
+        )
+        self.bundle.write_bytes(encode({
+            "kind": "bundle", "schema_version": 1,
+            "series": [{
+                "series_id": "archive",
+                "sources": [{
+                    "adapter": "slow_bench", "consent": "local_only",
+                    "root": "demo", "path": "archive.csv",
+                }],
+            }],
+        }))
+        self.out = self.root / "report-archived-cost"
+        self.report()
+        summary = (self.out / "summary.txt").read_text()
+        self.assertIn("Pomiary jednej wersji\nKoszt za przegląd PR-a: old-model: 4,50 USD", summary)
+        page = (self.out / "report.html").read_text()
+        work = page.split("<summary>Koszt i czas pracy</summary>", 1)[1].split("</details>", 1)[0]
+        self.assertIn('<th scope="col">old-model</th>', work)
+        self.assertIn("<td>4,50 USD</td>", work)
+
     def test_invalid_proof_is_not_clickable(self) -> None:
+        self.out = self.root / "report-invalid-proof"
         (self.root / "improvement/baseline-1.out.json").write_text("PRIVATE")
         self.report("--profile", str(self.root / "profile.json"))
         tables = Tables()
@@ -231,6 +274,271 @@ class ConsumerTests(unittest.TestCase):
             any("improvement/baseline-1.out.json" in url for url in tables.links)
         )
         self.assertTrue(any("evidence_mismatch" in row for row in tables.rows))
+
+    def scope(self, series_ids: list[str], sha: str) -> Path:
+        path = self.root / "scope.json"
+        path.write_bytes(encode({
+            "kind": "scope",
+            "schema_version": 1,
+            "package": None,
+            "started_at": None,
+            "reported_at": None,
+            "pull_requests": [{
+                "number": 62,
+                "title": "<script>&\u202e",
+                "candidate_sha": sha,
+                "series": series_ids,
+            }],
+            "requirements": [],
+        }))
+        return path
+
+    def test_stale_sha_preserves_failure_but_disables_passing_comparison(self) -> None:
+        original = self.bundle.read_bytes()
+        for series_id, status, quality, efficiency, measurements in (
+            (
+                "cheaper-regression", "Do poprawy", "Gorzej", "Taniej (bez progu)",
+                "4,00 USD → 2,00 USD (−2,00 USD, −50%)",
+            ),
+            (
+                "zero-baseline", "Brak danych", "Nie da się porównać",
+                "Kosztu nie porównujemy; czasu nie porównujemy", "0,00 USD → 1,00 USD",
+            ),
+        ):
+            with self.subTest(series=series_id):
+                self.bundle.write_bytes(original)
+                self.keep_series(series_id)
+                scope = self.scope([series_id], "0" * 40)
+                self.out = self.root / f"report-stale-{series_id}"
+                self.report("--profile", self.root / "profile.json", "--scope", scope)
+                summary = (self.out / "summary.txt").read_text()
+                self.assertIn(f"Czy jest OK?\n{status}", summary)
+                self.assertIn(f"Czy jest lepiej niż w bazie OMP?\n{quality}", summary)
+                cost_card = summary.split("ta praca?\n", 1)[1].split("\n\n", 1)[0]
+                self.assertTrue(cost_card.startswith(efficiency))
+                self.assertIn(f"Koszt za przegląd PR-a: {measurements}\n", cost_card)
+                self.assertIn("inne SHA niż wskazane w zakresie", summary.split("Co dalej?\n", 1)[1])
+                tables = Tables()
+                tables.feed((self.out / "report.html").read_text())
+                row, = [row for row in tables.rows if row and row[0].startswith("PR #62:")]
+                self.assertTrue(row[2].startswith(status))
+                self.assertEqual(row[3], quality)
+                self.assertTrue(row[4].startswith(efficiency))
+                self.assertIn(measurements, row[5])
+                self.assertIn("inne SHA niż wskazane w zakresie", row[5])
+
+    def test_missing_pr_series_does_not_borrow_another_prs_measurements(self) -> None:
+        series = self.keep_series("improvement")
+        scope = self.scope(["improvement"], series["candidate_sha"])
+        doc = loads(scope.read_bytes())
+        doc["pull_requests"].append({
+            "number": 63, "title": "Missing", "candidate_sha": series["candidate_sha"],
+            "series": ["not-run"],
+        })
+        scope.write_bytes(encode(doc))
+        self.out = self.root / "report-missing-one-pr"
+        self.report("--profile", self.root / "profile.json", "--scope", scope)
+        summary = (self.out / "summary.txt").read_text()
+        self.assertIn("Czy jest lepiej niż w bazie OMP?\nNie da się porównać\nPR #63:", summary)
+        self.assertIn(
+            "Ile kosztuje i jak długo trwa ta praca?\nBrak pomiaru kosztu; brak pomiaru czasu\n\n",
+            summary,
+        )
+        self.assertIn("Uruchom próbę OMP dla tego PR-a.\nPR #63:", summary)
+
+    def test_report_outputs_are_immutable_and_checksummed(self) -> None:
+        names = ("result.json", "report.html", "summary.txt", "report.sha256")
+        before = {name: (self.out / name).read_bytes() for name in names}
+        manifest = {
+            name: sha
+            for line in before["report.sha256"].decode().splitlines()
+            for sha, name in (line.split("  ", 1),)
+        }
+        self.assertEqual(manifest, {
+            name: hashlib.sha256(before[name]).hexdigest() for name in names[:-1]
+        })
+        profile = self.root / "profile.json"
+        cli = self.report("--profile", profile)
+        self.assertTrue(cli.startswith(before["summary.txt"].decode() + "\n"))
+        (self.out / "summary.txt").unlink()
+        series, *_ = json.loads(before["result.json"])["series"]
+        scope = self.scope([series["series_id"]], series["plan"]["candidate_sha"])
+        self.report("--profile", profile, "--scope", scope, code=2, error="occupied_output")
+        self.assertFalse((self.out / "summary.txt").exists())
+        self.report("--profile", profile)
+        self.report("--profile", profile, "--scope", scope, code=2, error="occupied_output")
+        self.assertEqual(before, {name: (self.out / name).read_bytes() for name in names})
+
+        self.out = self.root / "report-with-scope"
+        self.report("--profile", profile, "--scope", scope)
+        page = (self.out / "report.html").read_text()
+        self.assertIn("&lt;script&gt;&amp;", page)
+        for token in ("\u202e", "<script", "http:", "https:", "src=", "@import"):
+            self.assertNotIn(token, page)
+        identifier = r"AVR-[0-9a-f]{12}"
+        self.assertNotEqual(
+            re.findall(identifier, page), re.findall(identifier, before["report.html"].decode())
+        )
+        self.assertRegex(page, identifier)
+
+    def test_changed_result_in_history_directory_is_occupied_output(self) -> None:
+        names = ("result.json", "report.html", "summary.txt", "report.sha256")
+        before = {name: (self.out / name).read_bytes() for name in names}
+        self.keep_series("improvement")
+        self.report("--profile", self.root / "profile.json", "--history", self.root,
+                    code=2, error="occupied_output")
+        self.assertEqual(before, {name: (self.out / name).read_bytes() for name in names})
+
+    def test_history_skips_invalid_entries_and_excludes_current_result(self) -> None:
+        no_history_id = (self.out / "summary.txt").read_text().splitlines()[1].split()[0]
+        history_dir = self.root / "previous"
+        for label, content in (
+            ("broken", b"{"),
+            ("bad-header", b'{"kind":"plan","schema_version":1}'),
+            ("bad-body", b'{"kind":"result","schema_version":1,"series":[{}]}'),
+            ("current", (self.out / "result.json").read_bytes()),
+        ):
+            path = history_dir / label / "result.json"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(content)
+        unreadable = history_dir / "unreadable" / "result.json"
+        unreadable.mkdir(parents=True)
+        self.out = self.root / "report-history"
+        options = ("--profile", self.root / "profile.json", "--history", history_dir)
+        self.report(*options)
+        page = (self.out / "report.html").read_text()
+        self.assertIn("Pominięte pliki historii", page)
+        for label in ("broken", "bad-header", "bad-body", "unreadable"):
+            self.assertIn(f"{label}/result.json", page)
+        self.assertNotIn("current/result.json", page)
+        self.assertNotIn(str(history_dir), page)
+        with_history_id = (self.out / "summary.txt").read_text().splitlines()[1].split()[0]
+        self.assertNotEqual(no_history_id, with_history_id)
+
+        (history_dir / "broken" / "result.json").write_bytes(b"{{")
+        self.out = self.root / "report-changed-history"
+        self.report(*options)
+        changed_id = (self.out / "summary.txt").read_text().splitlines()[1].split()[0]
+        self.assertNotEqual(with_history_id, changed_id)
+
+        unreadable.parent.rename(history_dir / "renamed")
+        self.out = self.root / "report-renamed-history"
+        self.report(*options)
+        renamed_id = (self.out / "summary.txt").read_text().splitlines()[1].split()[0]
+        self.assertNotEqual(changed_id, renamed_id)
+
+    def test_history_skips_invalid_measurements(self) -> None:
+        body = (self.out / "result.json").read_bytes()
+        self.keep_series("improvement")
+        for label, arm, changes, missing in (
+            ("missing-denominator", "baseline", {}, "denominator"),
+            ("invalid-numerator", "candidate", {"numerator": "x"}, None),
+            ("partial-without-sample", "candidate",
+             {"state": "partial", "reason": "missing_observation"}, "n"),
+            ("partial-without-total", "candidate",
+             {"state": "partial", "reason": "missing_observation"}, "expected"),
+        ):
+            with self.subTest(label=label):
+                doc = loads(body)
+                prior, = [entry for entry in doc["series"] if entry["series_id"] == "improvement"]
+                doc["series"] = [prior]
+                success_rate, = [row for row in prior["metrics"] if row["metric"] == "success_rate"]
+                measure = success_rate[arm]
+                measure.update(changes)
+                if missing:
+                    del measure[missing]
+                history_dir = self.root / f"previous-{label}"
+                path = history_dir / label / "result.json"
+                path.parent.mkdir(parents=True)
+                path.write_bytes(encode(doc))
+
+                self.out = self.root / f"report-{label}"
+                self.report("--profile", self.root / "profile.json", "--history", history_dir)
+                summary = (self.out / "summary.txt").read_text()
+                page = (self.out / "report.html").read_text()
+                self.assertIn(f"Pominięte pliki historii:\n{label}/result.json", summary)
+                self.assertIn(f"<h2>Pominięte pliki historii</h2><ul><li>{label}/result.json", page)
+
+    def test_history_keeps_one_row_for_identical_results(self) -> None:
+        doc = loads((self.out / "result.json").read_bytes())
+        earlier, = [entry for entry in doc["series"] if entry["series_id"] == "improvement"]
+        earlier["execution"]["ended_at"] = "2026-01-01T01:00:00Z"
+        doc["series"] = [earlier]
+        history_dir = self.root / "previous"
+        for label in ("first", "copy"):
+            path = history_dir / label / "result.json"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(encode(doc))
+        self.out = self.root / "report-one-past-result"
+        self.keep_series("improvement")
+        self.report("--profile", self.root / "profile.json", "--history", history_dir)
+        page = (self.out / "report.html").read_text()
+        history = page.split("<summary>Historia</summary>", 1)[1].split("</details>", 1)[0]
+        self.assertEqual(history.count("<td>2026-01-01T01:00:00Z</td>"), 1)
+        self.assertIn("<td>2026-01-02T00:00:10Z</td>", history)
+
+    def test_malformed_explicit_estimate_is_rejected(self) -> None:
+        self.out = self.root / "report-invalid-estimate"
+        estimate = self.root / "estimate.json"
+        estimate.write_bytes(encode({
+            "kind": "estimate", "schema_version": 1, "quote": {"series_id": "improvement"},
+            "coverage": {}, "forecast": {},
+        }))
+        self.report("--estimate", estimate, code=2, error="missing_field")
+        self.assertFalse(self.out.exists())
+
+    def test_only_claude_control_and_missing_scoped_series(self) -> None:
+        catalog, profile, plan = inputs()
+        catalog["cases"][0]["expected"] = "Text from expected must stay in the source JSON"
+        profile["baseline"]["edition"] = plan["candidate"]["edition"] = "claude"
+        plan["purpose"] = "claude_control"
+        plan["rules"][0]["source"]["edition"] = "claude"
+        plan["cases"][0]["repetition_ids"] = ["1", "2"]
+        lock = freeze(catalog, profile, plan, STAMP)
+        sources = []
+        for arm in ("baseline", "candidate"):
+            for rep in ("1", "2"):
+                name = f"control-{arm}-{rep}"
+                record = trial(self.root, lock, arm, rep=rep, name=name)
+                sources.append(dict(
+                    adapter="native", consent="public",
+                    **save(self.root, name, record),
+                ))
+        self.bundle.write_bytes(encode({
+            "kind": "bundle", "schema_version": 1,
+            "series": [{
+                **{key: plan[key] for key in ("series_id", "candidate_sha", "git_base_sha")},
+                "frozen_plan": save(self.root, "control-plan", lock),
+                "started_at": STAMP, "ended_at": "2026-01-01T00:00:10Z", "sources": sources,
+            }],
+        }))
+        control_profile = self.root / "claude.json"
+        control_profile.write_bytes(encode(profile))
+        scope = self.scope(["absent-series"], plan["candidate_sha"])
+        for name, options, action in (
+            ("claude-only", [], "Uruchom serię OMP."),
+            ("missing-pr-series", ["--scope", scope], "Uruchom próbę OMP dla tego PR-a."),
+        ):
+            with self.subTest(name=name):
+                self.out = self.root / name
+                cli = self.report(
+                    "--control-profile", control_profile, "--root", f"r={self.root}", *options
+                )
+                page = (self.out / "report.html").read_text()
+                summary = (self.out / "summary.txt").read_text()
+                result, = loads((self.out / "result.json").read_bytes())["series"]
+                self.assertEqual(result["verdict"], "PASS")
+                for text in (summary, page):
+                    for answer in (
+                        "Brak danych", "Nie da się porównać",
+                        "Brak pomiaru kosztu; brak pomiaru czasu", action,
+                    ):
+                        self.assertIn(answer, text)
+                self.assertIn("Zgodność z Claude Code", page)
+                self.assertNotIn("Pomiary jednej wersji", summary)
+                if options:
+                    self.assertIn("Brak wskazanej serii OMP.", summary)
+                self.assertNotIn(catalog["cases"][0]["expected"], page + summary + cli)
 
     def test_output_must_not_replace_input(self) -> None:
         self.bundle = self.out / "result.json"
@@ -826,6 +1134,45 @@ class BudgetCliTests(unittest.TestCase):
         self.assertNotIn("expected_s", estimate["forecast"])
         self.assertIn("evidence_missing", text)
 
+    def test_report_does_not_price_unsettled_or_outdated_coverage(self) -> None:
+        estimate, _ = self.estimate()
+        bundle = self.root / "bundle.json"
+        doc = self.load(bundle)
+        series = next(row for row in doc["series"] if row["series_id"] == "improvement")
+        doc["series"] = [series]
+        bundle.write_bytes(encode(doc))
+        scope = self.root / "scope.json"
+        scope.write_bytes(encode({
+            "kind": "scope", "schema_version": 1,
+            "package": {"name": "review", "version": "2"},
+            "started_at": None, "reported_at": None,
+            "pull_requests": [{
+                "number": 62, "title": "Review", "series": ["improvement"],
+                "candidate_sha": series["candidate_sha"],
+            }],
+            "requirements": [],
+        }))
+        for label, explanation in (
+            ("stale", "wycena nie odzwierciedla wykonanych prób"),
+            ("ambiguous", "próby lub opłaty nie zostały rozliczone"),
+        ):
+            with self.subTest(label=label):
+                if label == "ambiguous":
+                    states = estimate["coverage"]["states"]
+                    states[next(iter(states))] = "ambiguous"
+                    self.estimate_path.write_bytes(encode(estimate))
+                out = self.root / f"report-{label}"
+                subprocess.run([
+                    sys.executable, CLI, "report", "--bundle", bundle,
+                    "--profile", self.root / "profile.json", "--root", f"demo={self.root}",
+                    "--scope", scope, "--estimate", self.estimate_path, "--out", out,
+                ], check=True, capture_output=True)
+                self.assertIn(
+                    "Nowy koszt sprawdzenia: brak pełnych danych: 0 z 1 serii",
+                    (out / "summary.txt").read_text(),
+                )
+                self.assertIn(explanation, (out / "report.html").read_text())
+
     def test_stop_reason_flows_to_existing_result(self) -> None:
         estimate, _ = self.estimate()
         self.set_period()
@@ -844,7 +1191,9 @@ class BudgetCliTests(unittest.TestCase):
         )
         self.assertEqual(before["verdict"], "PASS")
         series["stop_reason"] = status["bundle_stop_reason"]
+        doc["series"] = [series]
         bundle.write_bytes(encode(doc))
+        result = self.root / "report-stopped" / "result.json"
         subprocess.run(
             [
                 sys.executable,
@@ -866,6 +1215,12 @@ class BudgetCliTests(unittest.TestCase):
             s for s in self.load(result)["series"] if s["series_id"] == "improvement"
         )
         self.assertEqual(after["verdict"], "INCOMPLETE")
+        self.assertFalse(after["execution"]["missing_required"])
+        for name in ("summary.txt", "report.html"):
+            view = (result.parent / name).read_text()
+            self.assertIn("payment_required", view)
+            self.assertIn("przyczynę zatrzymania", view)
+            self.assertNotIn("brakuje 0 prób", view)
 
     def test_approval_refusal_does_not_expose_the_model(self) -> None:
         estimate, _ = self.estimate()

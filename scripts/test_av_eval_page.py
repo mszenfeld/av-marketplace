@@ -1,0 +1,249 @@
+import re
+import tempfile
+import unittest
+from decimal import Decimal
+from html import unescape
+from pathlib import Path
+
+from av_eval_examples import generate
+from eval_contract import loads
+from eval_page import amount, elapsed, metric_value, render_page
+from test_av_eval_cli import Tables
+
+
+def _example_result(*series_ids: str) -> dict:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        generate(root)
+        result = loads((root / "report/result.json").read_bytes())
+    by_id = {entry["series_id"]: entry for entry in result["series"]}
+    return dict(result, series=[by_id[sid] for sid in series_ids])
+
+
+def _render(result: dict, scope: dict | None = None) -> tuple[str, str]:
+    return render_page(
+        result, scope=scope, estimates={}, previous=[], skipped=[],
+        report_id="AVR-example", result_sha="a" * 64, source_html="",
+    )
+
+
+class NumberTests(unittest.TestCase):
+    def test_rounding_and_units(self) -> None:
+        for actual, expected in (
+            (amount(Decimal("0.00415")), "0,0042 USD"),
+            (amount(Decimal("1234.495")), "1\u00a0234,50 USD"),
+            (amount(Decimal("-2.125")), "−2,13 USD"),
+            (elapsed(Decimal("59.96")), "1 min 0 s"),
+            (elapsed(Decimal("3599.6")), "1 h 00 min"),
+            (metric_value({"value": Decimal("0.75"), "numerator": 6, "denominator": 8}, "fraction"),
+             "75% (6/8)"),
+            (metric_value({"value": Decimal("0.75"), "numerator": Decimal("1.5"), "denominator": 2}, "fraction"),
+             "75% (1,5/2)"),
+            (metric_value({"value": Decimal("0.75"), "numerator": 1500, "denominator": 2000}, "fraction"),
+             "75% (1\u00a0500/2\u00a0000)"),
+        ):
+            with self.subTest(expected=expected):
+                self.assertEqual(actual, expected)
+
+
+class PageTests(unittest.TestCase):
+    def test_first_screen_and_summary_share_four_complete_answers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            generate(root)
+            page = (root / "report/report.html").read_text()
+            summary = (root / "report/summary.txt").read_text()
+        cards = re.findall(r'<article class="card">(.*?)</article>', page, re.S)
+        blocks = [
+            [unescape(line) for line in re.findall(r'<(?:h2|p|li)(?: [^>]*)?>(.*?)</(?:h2|p|li)>', card)]
+            for card in cards
+        ]
+        questions = [
+            "Czy jest OK?", "Czy jest lepiej niż w bazie OMP?",
+            "Ile kosztuje i jak długo trwa ta praca?", "Co dalej?",
+        ]
+        self.assertEqual([block[0] for block in blocks], questions)
+        for block in blocks:
+            self.assertLessEqual(len(block), 5)
+            self.assertIn("\n".join(block), summary)
+
+    def test_package_focuses_the_failing_series_not_the_first_series(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            generate(root)
+            result = loads((root / "report/result.json").read_bytes())
+        passing, failing, *_ = result["series"]
+        result["series"] = [passing, failing]
+        pull = {
+            "number": 62, "title": "Review prompt",
+            "candidate_sha": failing["plan"]["candidate_sha"],
+            "series": [passing["series_id"], failing["series_id"]],
+        }
+        scope = {
+            "package": {"name": "review", "version": "2"},
+            "started_at": None, "reported_at": None,
+            "pull_requests": [pull],
+            "requirements": [{"name": "CI", "state": "met", "detail": "OK"}],
+        }
+        for series_ids, blocker in (
+            (pull["series"], "PR #62"),
+            ([passing["series_id"]], failing["series_id"]),
+        ):
+            with self.subTest(blocker=blocker):
+                pull["series"] = series_ids
+                summary, page = render_page(
+                    result, scope=scope, estimates={}, previous=[], skipped=[],
+                    report_id="AVR-example", result_sha="a" * 64, source_html="",
+                )
+                quality = summary.split("Czy jest lepiej niż w bazie OMP?\n", 1)[1]
+                self.assertIn("100% (2/2) → 50% (1/2) (−50 pkt proc.)", quality.split("\n\n")[0])
+                self.assertIn("Gotowość do wydania: zablokowana", page)
+                self.assertIn(blocker, summary.split("Co dalej?\n", 1)[1])
+
+    def test_later_one_pair_series_needs_action_even_when_first_pr_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            generate(root)
+            result = loads((root / "report/result.json").read_bytes())
+        by_id = {entry["series_id"]: entry for entry in result["series"]}
+        eligible, single = (by_id[sid] for sid in ("improvement", "single"))
+        for entry in (eligible, single):
+            entry["plan"]["level"] = "L2"
+        result["series"] = [eligible, single]
+        pulls = [
+            {
+                "number": number, "title": entry["series_id"],
+                "candidate_sha": entry["plan"]["candidate_sha"],
+                "series": [entry["series_id"]],
+            }
+            for number, entry in enumerate(result["series"], 1)
+        ]
+        for prs, readiness in (
+            (pulls, "PR #2"),
+            ([dict(pulls[0], series=["improvement", "single"])], "PR #1"),
+            (pulls[:1], "seria spoza zakresu „single”"),
+            (None, None),
+        ):
+            with self.subTest(readiness=readiness):
+                scope = {
+                    "package": {"name": "review", "version": "2"},
+                    "started_at": None, "reported_at": None, "pull_requests": prs,
+                    "requirements": [{"name": "CI", "state": "met", "detail": "OK"}],
+                } if prs is not None else None
+                summary, page = render_page(
+                    result, scope=scope, estimates={}, previous=[], skipped=[],
+                    report_id="AVR-example", result_sha="a" * 64, source_html="",
+                )
+                if readiness:
+                    self.assertIn(f"Gotowość do wydania: zablokowana: {readiness}", summary)
+                self.assertIn("Co dalej?\nZaplanuj co najmniej 2 pary.", summary)
+                self.assertIn(">Zaplanuj co najmniej 2 pary.</p>", page)
+                quality = summary.split("Czy jest lepiej niż w bazie OMP?\n", 1)[1].split("\n\n", 1)[0]
+                self.assertIn("Seria single · ", quality)
+
+    def test_unblocked_focus_uses_its_own_pr_or_outside_series(self) -> None:
+        result = _example_result("improvement", "single")
+        first, single = result["series"]
+        first["plan"].update(candidate_id="cand-first", candidate_sha="a" * 40, level="L2")
+        single["plan"].update(candidate_id="cand-single", candidate_sha="b" * 40, level="L2")
+        first_pr = {
+            "number": 1, "title": "First", "series": ["improvement"], "candidate_sha": "a" * 40,
+        }
+        second_pr = {
+            "number": 2, "title": "Second", "series": ["single"], "candidate_sha": "b" * 40,
+        }
+        for entries, pulls, label in (
+            ([first, single], [first_pr, second_pr], "PR #2: Second"),
+            ([first, single], [first_pr], "Seria single"),
+            ([single], [dict(first_pr, series=[], exempt="Docs"), second_pr], "PR #2: Second"),
+        ):
+            with self.subTest(pulls=pulls):
+                summary, page = _render(dict(result, series=entries), {
+                    "package": None, "pull_requests": pulls, "requirements": [],
+                })
+                candidate_line = f"{label} · cand-single · bbbbbbbbbbbb"
+                action_line = f"{label} · Rola reviewer"
+                self.assertIn(candidate_line, summary.split("\n\n")[1])
+                self.assertIn(f"Co dalej?\nZaplanuj co najmniej 2 pary.\n{action_line}", summary)
+                self.assertIn(f"<li>{candidate_line}</li>", page)
+                self.assertIn(f"<li>{action_line}</li>", page)
+
+    def test_stale_passing_series_is_not_counted_as_a_comparison(self) -> None:
+        result = _example_result("improvement", "zero-baseline")
+        stale, unchanged = result["series"]
+        for entry in (stale, unchanged):
+            entry["rule_results"].append({
+                "metric": "wait_s", "decision": "pass", "scope": "informational",
+                "max_regression": 1,
+            })
+        summary, page = _render(result, {
+            "package": None,
+            "pull_requests": [
+                {"number": 1, "title": "Stale", "series": ["improvement"], "candidate_sha": "0" * 40},
+                {"number": 2, "title": "Current", "series": ["zero-baseline"],
+                 "candidate_sha": unchanged["plan"]["candidate_sha"]},
+            ],
+            "requirements": [],
+        })
+        tables = Tables()
+        tables.feed(page)
+        stale_row, = [row for row in tables.rows if row and row[0].startswith("PR #1:")]
+        self.assertEqual(stale_row[3:5], [
+            "Nie da się porównać", "Kosztu nie porównujemy; czasu nie porównujemy",
+        ])
+        self.assertIn(
+            "Czy jest lepiej niż w bazie OMP?\nNie da się porównać\n"
+            "Bez istotnej zmiany 1 · Nie da się porównać 1\n",
+            summary,
+        )
+        self.assertIn("szybciej 0 · wolniej 0 · bez istotnej zmiany 1 · bez porównania 1", summary)
+        anchor = tables.links[0].removeprefix("#")
+        detail = page.split(f'<section id="{anchor}">', 1)[1]
+        self.assertIn(
+            f"<p>{stale_row[2]} · {stale_row[3]}: seria sprawdzała inne SHA niż wskazane w zakresie.</p>",
+            detail.split("<details>", 1)[0],
+        )
+
+    def test_no_model_cost_is_not_shown_as_a_missing_measurement(self) -> None:
+        result = _example_result("improvement")
+        entry, = result["series"]
+        for attempt in entry["execution"]["attempts"]:
+            attempt.update(model_status="not_applicable", charges=[])
+        summary, page = _render(result, {
+            "package": None, "requirements": [],
+            "pull_requests": [{
+                "number": 1, "title": "Offline review", "series": ["improvement"],
+                "candidate_sha": entry["plan"]["candidate_sha"],
+            }],
+        })
+
+        label = "Koszt za przegląd PR-a"
+        self.assertIn("\nBez kosztu modelu; ", summary)
+        self.assertIn(f"{label}: bez kosztu modelu\n", summary)
+        scope = page.split("<h2>Zakres</h2>", 1)[1].split("</section>", 1)[0]
+        self.assertIn(f"{label}: bez kosztu modelu", scope)
+        detail = page.split("<summary>Koszt i czas pracy</summary>", 1)[1].split("</details>", 1)[0]
+        table = Tables()
+        table.feed(detail)
+        cost_row, = [row for row in table.rows if row and row[0] == label]
+        self.assertIn("bez kosztu modelu", cost_row)
+        self.assertNotIn("brak pomiaru kosztu", cost_row)
+
+    def test_unassessed_differences_count_as_measured_comparisons(self) -> None:
+        summary, _ = _render(_example_result("cheaper-regression", "zero-baseline"))
+        self.assertIn(
+            "Osobno dla każdej roli\n"
+            "taniej 0 · drożej 0 · bez istotnej zmiany 0 · bez progu 2 · bez porównania 0\n"
+            "szybciej 0 · wolniej 0 · bez istotnej zmiany 0 · bez progu 2 · bez porównania 0",
+            summary,
+        )
+
+    def test_partial_time_measurement_displays_sample_coverage(self) -> None:
+        result = _example_result("improvement")
+        attempts = result["series"][0]["execution"]["attempts"]
+        second, = [row for row in attempts if row["arm"] == "candidate" and row["repetition_id"] == "2"]
+        second["visible_at"] = None
+        summary, page = _render(result)
+        self.assertIn("brak pomiaru czasu", summary)
+        self.assertIn("Czas od zlecenia do raportu: 8,0 s → 10,0 s (pomiar 1 z 2)", summary)
+        self.assertIn("<td>10,0 s (pomiar 1 z 2)</td>", page)
