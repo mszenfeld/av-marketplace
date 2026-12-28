@@ -209,3 +209,8 @@ pull request body for each such metric; a FAIL of the blocking rule and an
 INCOMPLETE compare never merge. The pull request body names the compare file
 and its verdict. The eval lives only on the maintainer's machine and is never
 pushed, so a contributor without it leaves both checks to the maintainer.
+
+## Trial selection
+
+`scripts/eval_select.py` encodes both eval sections above. A pull request
+that changes either section updates `RULES` and `CLAUDE_RULES_SHA256` there.

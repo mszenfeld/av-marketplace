@@ -214,9 +214,17 @@ A plugin that covers a stage another plugin already owns says so in its pull req
    }
    ```
 
-6. **Test** your plugin thoroughly with Claude Code.
+6. **Classify the new paths.** Extend the matching pattern in `RULES` in
+   [`scripts/eval_select.py`](../scripts/eval_select.py) so every new path is
+   classified. For a plugin without an OMP edition, extend `claude-only`.
+   For a plugin with an OMP edition, extend `omp-source` and add or extend a
+   rule for its `plugins-omp/your-plugin/` files. If you add a new rule, add
+   an example to [`scripts/test_av_eval_select.py`](../scripts/test_av_eval_select.py).
+   See [Choose trials and check readiness](evaluations.md#choose-trials-and-check-readiness).
 
-7. **Submit a pull request** with:
+7. **Test** your plugin thoroughly with Claude Code.
+
+8. **Submit a pull request** with:
    - Clear description of plugin functionality
    - Usage examples
    - Any dependencies or prerequisites
@@ -275,6 +283,9 @@ Every pull request should include:
 - Clear description of what changed and why
 - Evidence of testing with Claude Code on at least one real project
 - Passing L0 replay: run `python3 scripts/av_l0.py run --base origin/master --out <new directory>` for a local change. See [Model-free replay (L0)](evaluations.md#model-free-replay-l0) for prerequisites, offline execution and how to read the result. The same workflow runs `python3 -m unittest discover -s scripts -p 'test_av_*.py'`, which needs the same Bun and OMP installation.
+  On pull requests it also runs `python3 scripts/av_eval_ready.py select` and
+  fails if a changed path is listed under **No rule**. See
+  [Choose trials and check readiness](evaluations.md#choose-trials-and-check-readiness).
 - Adherence to existing plugin patterns and naming conventions
 - For a plugin that runs a stage of the workflow: the [compatibility requirements](#compatibility-requirements) from Fitting into the Workflow, and, if it covers a stage another plugin already owns, how the two are expected to converge
 - Updated version in `plugin.json` (if modifying an existing plugin) — must match `.claude-plugin/marketplace.json`, the row in `README.md`, and the `**Version:**` header in `docs/plugins/<name>.md`. The `Plugin Version Parity` GitHub Actions workflow enforces this; run `python3 scripts/check_plugin_versions.py` locally before pushing. The same script checks the README row's `ID`, `Claude Code` and `OMP` columns against `.claude-plugin/marketplace.json` and `.omp-plugin/marketplace.json`.

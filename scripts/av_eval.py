@@ -7,7 +7,8 @@ import os
 import sqlite3
 import sys
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path, PurePath
 from typing import cast
@@ -35,17 +36,16 @@ def _freeze(args: argparse.Namespace) -> None:
         os.link(tmp.name, args.out)
 
 
-def _write(path: Path, data: bytes, *, replace: bool = True) -> None:
+@contextmanager
+def _stage_write(path: Path, data: bytes) -> Iterator[Path]:
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        staged = Path(tmp.name)
         try:
             tmp.write(data)
             tmp.close()
-            if replace:
-                os.replace(tmp.name, path)
-            else:
-                os.link(tmp.name, path)
+            yield staged
         finally:
-            Path(tmp.name).unlink(missing_ok=True)
+            staged.unlink(missing_ok=True)
 
 
 def _approved_profile(path: Path | None) -> dict | None:
@@ -120,10 +120,10 @@ def report(
         _approved_profile(profile_path),
         control_profile=_approved_profile(control_profile_path),
     )
-    scope = _read_object(scope_path, "scope") if scope_path is not None else None
+    scope = read_object(scope_path, "scope") if scope_path is not None else None
     if scope is not None:
         validate_scope(scope)
-    estimates = index_estimates([_read_object(path, "estimate") for path in estimate_paths])
+    estimates = index_estimates([read_object(path, "estimate") for path in estimate_paths])
     result_bytes = encode(result)
     result_sha = hashlib.sha256(result_bytes).hexdigest()
     previous, skipped, history_paths = _report_history(history_dir, result_sha, out)
@@ -197,12 +197,14 @@ def report(
     if missing:
         out.mkdir(parents=True, exist_ok=True)
         for path, body in missing:
-            _write(path, body, replace=False)
+            with _stage_write(path, body) as staged:
+                os.link(staged, path)
 
     return summary + "\n" + table
 
 
-def _roots(values: list[str]) -> dict[str, Path]:
+def parse_roots(values: list[str]) -> dict[str, Path]:
+    """Parse evidence root arguments without consulting the candidate repository."""
     roots = {}
     for value in values:
         alias, _, path = value.partition("=")
@@ -216,7 +218,7 @@ def _report(args: argparse.Namespace) -> None:
         report(
             args.bundle,
             args.profile,
-            _roots(args.root),
+            parse_roots(args.root),
             args.out,
             control_profile_path=args.control_profile,
             scope_path=args.scope,
@@ -226,7 +228,8 @@ def _report(args: argparse.Namespace) -> None:
     )
 
 
-def _read_object(path: Path, field: str) -> dict:
+def read_object(path: Path, field: str) -> dict:
+    """Read a JSON document with an object at the top level."""
     obj = loads(path.read_bytes(), field)
     if not isinstance(obj, dict):
         raise Invalid("invalid_field", field)
@@ -239,21 +242,32 @@ def _now() -> str:
 
 def _quote_inputs(args: argparse.Namespace) -> tuple[dict, dict, dict]:
     return (
-        _read_object(args.plan, "plan"),
-        _read_object(args.budget, "budget"),
-        _read_object(args.tariff, "tariff"),
+        read_object(args.plan, "plan"),
+        read_object(args.budget, "budget"),
+        read_object(args.tariff, "tariff"),
     )
 
 
-def _write_document(path: Path, doc: dict) -> None:
-    require(not path.is_symlink(), "out", "occupied_output")
-    if path.exists():
-        require(path.is_file(), "out", "occupied_output")
-        try:
-            document(_read_object(path, "out"), doc["kind"])
-        except Invalid as error:
-            raise Invalid("occupied_output", "out") from error
-    _write(path, encode(doc))
+def write_document(path: Path, doc: dict, *additional: tuple[Path, dict]) -> None:
+    """Stage all outputs before publishing; replace only documents of the same kind."""
+    outputs = ((path, doc), *additional)
+    if additional:
+        require(len({target.resolve() for target, _ in outputs}) == len(outputs), "out", "occupied_output")
+
+    with ExitStack() as stack:
+        stages = []
+        for target, output in outputs:
+            require(not target.is_symlink(), "out", "occupied_output")
+            if target.exists():
+                require(target.is_file(), "out", "occupied_output")
+                try:
+                    document(read_object(target, "out"), output["kind"])
+                except Invalid as error:
+                    raise Invalid("occupied_output", "out") from error
+            stages.append((stack.enter_context(_stage_write(target, encode(output))), target))
+
+        for staged, target in stages:
+            os.replace(staged, target)
 
 
 def _estimate(args: argparse.Namespace) -> None:
@@ -268,7 +282,7 @@ def _estimate(args: argparse.Namespace) -> None:
         "--history and --root must be supplied together",
     )
     history = (
-        read_history(_read_object(args.history, "history"), _roots(args.root))
+        read_history(read_object(args.history, "history"), parse_roots(args.root))
         if args.history is not None
         else []
     )
@@ -300,12 +314,12 @@ def _estimate(args: argparse.Namespace) -> None:
         "forecast": prediction,
         "history": [price_history(entry) for entry in history],
     }
-    _write_document(args.out, doc)
+    write_document(args.out, doc)
     sys.stdout.write(render_estimate(doc))
 
 
 def _period(args: argparse.Namespace) -> None:
-    Ledger(args.ledger).set_period(_read_object(args.period, "period"), _now())
+    Ledger(args.ledger).set_period(read_object(args.period, "period"), _now())
 
 
 def _approve(args: argparse.Namespace) -> None:
@@ -330,7 +344,7 @@ def _claim(args: argparse.Namespace) -> int:
     decision = Ledger(args.ledger).claim(
         args.series,
         args.trial,
-        _read_object(args.config, "config"),
+        read_object(args.config, "config"),
         tokens,
         args.requester,
         _now(),
@@ -341,7 +355,7 @@ def _claim(args: argparse.Namespace) -> int:
 
 def _settle(args: argparse.Namespace) -> None:
     ledger = Ledger(args.ledger)
-    settlement = _read_object(args.settlement, "settlement")
+    settlement = read_object(args.settlement, "settlement")
     at = _now()
     run = (
         ledger.settle(settlement, at)
@@ -362,7 +376,7 @@ def _close(args: argparse.Namespace) -> None:
 def _status(args: argparse.Namespace) -> None:
     doc = Ledger(args.ledger).status(args.series, _now())
     if args.out is not None:
-        _write_document(args.out, doc)
+        write_document(args.out, doc)
     sys.stdout.write(render_status(doc))
 
 

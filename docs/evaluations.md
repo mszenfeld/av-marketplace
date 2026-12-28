@@ -24,7 +24,7 @@ If a run directory is missing, a timestamped ledger ID can still identify a retr
 
 ## Try the contract
 
-Use Python 3.11 or newer and the standard library from the repository root. Start in an empty directory outside the repository:
+Use Python 3.11 or newer and the standard library from the repository root. The tests also need Git 2.40 or newer. Start in an empty directory outside the repository:
 
 ```sh
 out=$(mktemp -d)
@@ -298,9 +298,15 @@ sudo unshare --net setpriv --reuid "$(id -u)" --regid 65534 --clear-groups --no-
 ```
 
 The [L0 replay workflow](../.github/workflows/l0-replay.yml) installs its
-dependencies first, then runs the L0 and evaluation-contract tests without
-network access. For pull requests it also compares the checkout with the PR's
-base SHA. A push to `master` runs the tests without a baseline comparison.
+dependencies first, then runs selection, tests and replay without network
+access. For pull requests it writes the [trial selection](#choose-trials-and-check-readiness)
+to the job summary, even if a later test or replay fails. A path listed
+under **No rule** fails the job. A new file without a rule already fails
+the tests, so replay does not run. If `select` cannot classify a changed
+`modelRoles` recommendation, the workflow reports the selection failure
+only after the tests and replay run. CI runs L0 against the PR's base SHA
+but does not check private evidence. A push to `master` runs only the
+tests, with no selection or baseline comparison.
 
 **Trust boundary.** L0 executes candidate module code through fixed
 entrypoints and inputs, without passing API keys in the driver environment.
@@ -361,7 +367,9 @@ no verified offline boundary for private recordings.
 | `mode`, `paths`, `controls` | `changes` or `requested`; why each changed path selected its modules; each control's `id`, `module`, base (`baseline`) and candidate status, `elapsed_s` and candidate `evidence` paths relative to `--out` (`null` where absent). |
 | `skipped`, `not_checked` | Controls outside the selection (`unaffected`) and gaps or omissions within the affected or selected scope. |
 | `modules`, `elapsed_s`, `hardware` | Module time across both arms, `target_s` (60) and `within_target`; total time and the platform, machine, CPU count and Python version. The 60 s target is advisory. A separate 100 s deadline per module across both arms leaves unfinished replays as `timeout` gaps. Each recording also has a hard limit of 60 s; exceeding it is a `timeout` gap. |
-| `rules_changed`, `model_trial` | Paths that change trusted replay rules, recordings or the evaluation code that grades the run; maintainer-eval and model-trial flags, each with a `path` and a `reason`. |
+| `rules_changed` | Paths that change trusted replay rules, recordings or the evaluation code that grades the run. |
+| `model_trial` | One `{path, reason}` per changed path and selected non-L0 trial. `reason` is the trial ID from `scripts/eval_select.py`, without a role suffix. |
+| `unknown_paths` | Changed paths the trial selector could not classify. These are reported separately and do not change L0's own outcome. |
 | `network`, `model_calls`, `inference_cost` | `network` is a route diagnostic (`open` or `blocked`), not proof of isolation. Both model counters are zero. |
 | `result`, `report` | Relative paths to `result.json` and `report.html`. |
 
@@ -383,32 +391,30 @@ replay gaps. Interpret the codes as follows:
   L0 still replays the recordings against the generated edition, so a real
   candidate mismatch still makes `outcome` `FAIL`.
 
-A changed prompt or model needs a model trial: recordings cannot show the
-new behavior. `code-review-eval-required` marks changes under
-`plugins/code-review/` except `tests/`, where the
-[maintainer's code-review eval](../CLAUDE.md#code-review-eval) is mandatory.
-`plan-review-eval-required` marks changes under `omp/native/plan-review/`
-except `tests/`, where the
-[maintainer's Plan Review replay](../CLAUDE.md#plan-review-eval) is mandatory.
-Read the diff to determine whether its reviewer comparison is also required;
-a change to the `advisor` model recommended in `docs/oh-my-pi.md` or
-`docs/plugins/plan-review.md` requires it too.
-`model-trial-recommended` is a path-based suggestion. OMP-only source changes
-do not trigger the mandatory Claude Code review eval.
+L0 records `code-review-eval` for changes the
+[maintainer's Claude Code eval](../CLAUDE.md#code-review-eval) loads,
+`plan-review-replay` for changes that need the
+[maintainer's Plan Review replay](../CLAUDE.md#plan-review-eval), and
+`plan-review-reviewers` for changes to reviewer inputs or the recommended
+`advisor`. It also lists selected release and informational trials. These
+rows explain what else the change needs; L0 does not run or verify those
+trials. OMP-only source changes do not trigger the Claude Code review eval.
 
 ### Readiness and additional recordings
 
 For Readiness, run the script and rules from a trusted checkout outside the
 candidate repository. For Plan Review controls, run the `bun install` command
 above in the trusted checkout, not in the candidate repository. Pass explicit
-revisions and the control IDs to check:
+revisions:
 
 ```sh
 out=$(mktemp -d)/l0
 python3 /path/to/trusted/av-marketplace/scripts/av_l0.py run \
-  --repo /path/to/candidate --base "$BASE_SHA" --head "$HEAD_SHA" \
-  --control plan-review.blocker-after-edit evaluation.edition --out "$out"
+  --repo /path/to/candidate --base "$BASE_SHA" --head "$HEAD_SHA" --out "$out"
 ```
+
+Do not limit this run with `--control`: `check --l0` needs every control of
+each required module and reports `controls_missing` when one was left out.
 
 Read `outcome` and `controls` in `l0.json` before interpreting the comparative
 verdict. Then follow each arm's attempts and evidence references in
@@ -472,6 +478,237 @@ A run with private recordings compares expected and actual observations in memor
 withholds expected values, observations and driver errors from written
 artifacts. Run private recordings only against code you trust; this does not
 restrict what candidate code can do with files.
+
+## Choose trials and check readiness
+
+`select` explains what a change needs. `check` verifies local evidence for
+those requirements without running trials or making model calls. For
+readiness, run the scripts from a trusted checkout. If the candidate is in
+another checkout, pass `--repo "$candidate"` to each command. A subdirectory
+also works: `--repo` resolves to the repository root. Both commands read
+commits, not working-tree edits. With `--base` and `--head`, selection
+compares their merge base with the head.
+
+```sh
+python3 scripts/av_eval_ready.py select --base origin/master --head HEAD
+python3 scripts/av_eval_ready.py check --base origin/master --head HEAD --stage pr \
+  --l0 "$l0" --index "$index" --root "eval=$evidence_root" --out "$out"
+python3 scripts/av_eval_ready.py check --package "$package" --stage release \
+  --l0 "$l0" --index "$index" --root "eval=$evidence_root" --out "$out" --scope-out "$scope"
+```
+
+`select` prints Markdown with the affected roles, reasons, paths and cost
+units. Use `--out FILE` to also save the selection as JSON. It exits `1` for
+a path it cannot classify (shown under **No rule**). Fix unreadable
+`modelRoles` rows in the recommendation documents. If no rule matches the
+path, add one in [`scripts/eval_select.py`](../scripts/eval_select.py) rather
+than assuming the path needs no trial. **No evaluator** is different: the
+path has a rule, but no trial covers it.
+
+`check` writes readiness JSON and prints a Markdown summary, with suggested
+commands in code blocks below each unit's table. When the candidate is in
+another checkout, the suggested L0 command already includes `--repo`. Run it
+from the trusted checkout. `check` exits `0` for `PASS` or `NOT_REQUIRED` and `1` for `FAIL` or
+`INCOMPLETE`; the JSON is written in either case. Invalid input or an
+execution error returns `2`.
+
+`check --profile FILE` takes the approved OMP quality profile (the `profile`
+document described in [Before the first attempt](#before-the-first-attempt)).
+Today it changes only the OMP quality baseline status, not the readiness
+outcome. The Markdown summary does not print that status. The JSON written
+to `--out` includes:
+
+- `units[].omp_quality`: `state` is `not_applicable` when no selected trial
+  runs in the OMP edition, `missing` when there is no approved OMP profile,
+  `unconfirmed` when a selected OMP trial lacks evidence recorded against
+  that profile, and `confirmed` otherwise.
+- `units[].unverified`: non-blocking requirements whose state is not
+  `checked`, `reused` or `regression`, each with a `why_open` reason.
+- `units[].requirements[].rejected`: every matching evidence entry not
+  chosen as the basis, including the passing and `stale` entries the
+  Markdown summary omits.
+
+### Trials
+
+`TRIALS` defines what each trial proves; `RULES` and `ROLE_TARGETS` determine
+when it is selected. An evidence target is `trial:role`, for example
+`qa-scenario:be-tester`. A `pr` check gates merge; a `release` check also
+gates staging and release packages. Both show selected trials that do not
+block at their stage.
+
+| Trial ID | Blocks when selected | Selection and acceptance |
+|---|---|---|
+| `l0` | Merge and release | On paths marked for L0 or without a rule. Every required control must accept its valid recording and reject its error recording. |
+| `code-review-eval` | Merge and release | `plugins/code-review/` except `tests/`. The maintainer's Claude Code comparison must pass. |
+| `plan-review-replay` | Merge and release | `omp/native/plan-review/` except `tests/`, or a changed `advisor` recommendation. Replay must pass on every recorded segment. |
+| `plan-review-reviewers` | Merge and release | Changed reviewer prompt, arguments, timeout or reviewer invocation, or a changed `advisor` recommendation. The OMP reviewer comparison must pass. |
+| `delivery-scenario` | Release | Changes to Delivery and developer instructions, orchestration, runtime manifests or the relevant model recommendations. Every required case and repetition must pass its independent acceptance check. |
+| `debug-scenario` | Release | Changes to debug instructions, Delivery's plan format, runtime manifests or the relevant model recommendations. Every required case and repetition must pass its independent acceptance check. |
+| `qa-scenario` | Never | QA instructions or model recommendations for the affected QA roles. Every required case and repetition must pass its independent acceptance check. |
+| `planning-scenario` | Never | Changed planning prompts or `plan` recommendation. Every required case and repetition must pass its independent acceptance check. |
+| `fix-hidden-tests` | Never | Changed `/fix` instructions or relevant model recommendations. Independent hidden tests must pass and the fix must preserve the existing tests. |
+| `full-flow` | Never | Changed review, QA or Delivery handoffs. Every required case and repetition must pass its independent acceptance check. |
+| `role-decisions` | Never | Changed review agent instructions or models for affected roles. A blind comparison against the approved baseline must pass. |
+| `code-review-omp` | Never | Changed OMP review instructions or relevant model recommendations. A blind comparison against the approved baseline must pass. |
+
+The two maintainer comparisons require every case with its runs and current
+judgments, a passing blocking rule, and no regression beyond a measured
+A/A threshold unless waived. QA, planning, `/fix` and the full workflow are
+informational because no tool runs those trials on a candidate revision yet.
+Role decision comparisons are informational because the full review series
+already gates the pull request. OMP Code Review is informational because
+no OMP baseline has been approved yet (AVH-125). The readiness JSON reports
+the OMP quality baseline status separately in `units[].omp_quality`; it
+does not block today.
+
+L0's replay selection is deliberately broader than the `l0:rules` requirement.
+For example, L0 runs all modules for a root README change even though
+readiness requires none. `check` needs evidence for every candidate control
+in the required modules, but gaps in the baseline or failures in additional
+controls can affect L0's own outcome without deciding that requirement.
+For reusable readiness input, run L0 with the exact merge base and a
+committed `--head`; a dirty working-tree run does not qualify.
+
+### Reading a readiness decision
+
+| State | Meaning |
+|---|---|
+| `checked` | Valid passing evidence on the requested revision. |
+| `reused` | Valid passing evidence from another revision with identical trial inputs. |
+| `missing` | No evidence was supplied for the target. |
+| `stale` | Code inputs, Git base or model configuration do not match, or the required configuration was not recorded. |
+| `incomplete` | The scope, verdict or required controls are incomplete. |
+| `regression` | Applicable evidence failed. An allowed metric waiver leaves this state visible but satisfies the requirement. |
+| `error` | The evidence cannot be verified, for example because a file is missing, a checksum differs or the edition is wrong. With the reason `recommendation_conflict`, the problem is in these model recommendation documents instead: they disagree on a role the trial uses, or a `modelRoles` row is unreadable or repeated. Correct `docs/oh-my-pi.md` or `docs/plugins/plan-review.md` and run `check` again before you rerun the trial. |
+| `not_applicable` | No changed path selects this trial. |
+
+| Outcome | Meaning |
+|---|---|
+| `PASS` | All blocking requirements for the stage are met. Non-blocking work can remain. |
+| `FAIL` | A blocking trial has an unwaived regression, or a package prerequisite is `unmet`. This takes precedence over gaps. |
+| `INCOMPLETE` | An empty change, unknown path, unsatisfied blocking requirement or unknown package prerequisite prevents a decision. |
+| `NOT_REQUIRED` | The known change selected no blocking trials for this stage. This does not imply that anything was tested. |
+
+Evidence must match the trial's edition and effective inputs. The verifier
+compares those inputs at the tested commit and candidate head, and rejects
+evidence if the target tip has different inputs from the merge base. Inputs
+can be whole files or parts of files, like the Plan Review reviewer prompt
+and invocation. Prompt fingerprints include local declarations referenced
+by simple `${NAME}` interpolations, such as the round limit or the reviewer's
+plan body. When a declaration cannot be identified unambiguously, the
+fingerprint uses the whole file. Delivery's identity includes the plugins
+it installs and the native Plan Review inputs that generate its plans.
+Debug's includes the whole generated OMP edition and the marketplace it
+installs from.
+Their runtime manifest checks keep fields that affect what is installed or
+loaded, such as a plugin source or extension entrypoint. Pure version,
+description or category edits do not select a scenario through those
+manifests; a version boundary that changes how the pilot obtains its plan
+is a runtime change. For OMP trials, the relevant recorded role models
+must match the candidate's recommendations, including reasoning levels
+where specified. Evidence also becomes stale if a recommendation for one
+of those roles changes between the merge base and the target tip. `check`
+reads the recommendations from the first YAML `modelRoles` block in each of
+[`docs/oh-my-pi.md`](oh-my-pi.md#recommended-models) and
+[`docs/plugins/plan-review.md`](plugins/plan-review.md#setup). Both blocks
+must name the same model, including any reasoning suffix, for each role
+they share. For L0, `check` verifies the result against the saved
+execution evidence, trusted recording index and Git tree fingerprints for
+both exact revisions; it does not trust `l0.json` alone.
+
+Waivers apply only to metric regressions in `code-review-eval` and
+`plan-review-reviewers`. If any reason on a `FAIL` does not name one of its
+regressed metrics, the failure cannot be waived. Each regressed metric needs
+a nonempty maintainer reason: record `Eval waiver: <metric>: <reason>` in the PR body and pass
+`--waiver 'METRIC=REASON'` for each one to a PR check. In a release package,
+every PR that selects the affected comparison must carry the waiver for
+that metric. No waiver or passing rerun can hide a non-waivable failure on
+the same inputs. If a run on matching inputs records a failure but its
+proof is missing or has changed, the requirement stays in `error` rather
+than passing. An unresolved blocking requirement yields `INCOMPLETE`
+unless a verified regression or another failure takes precedence. Readiness
+includes the selected evidence's recorded reasons in both JSON and Markdown.
+Reasons on a `PASS` can be notices and do not change the result. The Markdown
+report also lists rejected evidence that did not pass, with its reason, but
+leaves out `stale` entries. Keep the PR-body disclosures from
+[`CLAUDE.md`](../CLAUDE.md#code-review-eval): comparison and replay file
+references and verdicts, the replay's lost blocker count, and the
+not-evaluated note for OMP-only changes to the review sources named there.
+`check` verifies evidence, not the contents of the PR body.
+
+### Local evidence index
+
+Supply the trusted maintainer-produced `evidence_index` with `--index`.
+It has `kind: "evidence_index"`, `schema_version: 1`, and arrays `entries`
+and `runners`. The index is a trust input, not a way to turn an arbitrary
+PASS report into proof. Keep it and the referenced files outside the
+repository.
+
+| Entry fields | Value |
+|---|---|
+| `id`, `target`, `edition` | Unique evidence ID, selected `trial:role` other than `l0:rules`, and `claude`, `omp` or `none` as required by the trial. L0 uses `--l0` instead. |
+| `candidate_sha`, `baseline_id`, `completed_at` | Full 40-character candidate commit, approved comparison baseline ID and UTC completion timestamp. |
+| `configuration` | `roles` maps role names to the model selectors recorded for the run, with reasoning suffixes when recorded. `models` and `harness` are lists of strings. |
+| `scope`, `acceptance` | `scope` has boolean `complete` and text `detail`. For trials requiring individual successes, set `acceptance` to `{required, passed}` with integer counts (`0 <= passed <= required` and `required > 0`); otherwise set it to `null`. |
+| `verdict`, `blocking_failed`, `regressions`, `reasons` | `PASS`, `FAIL` or `INCOMPLETE`, a boolean for blocking-rule failure, and lists of regressed metric IDs and reasons. |
+| `files` | Nonempty list of `{root, path, sha256}` references, optionally with `selector`. Use root aliases supplied via `--root NAME=DIR` and relative paths. The verifier checks the referenced bytes. |
+
+A runner entry has a unique `target`, a `command`, `maximum_usd` (or `null`
+if unknown), `excludes` (a list, for example costs quoted separately) and
+`approval_ref` (or `null`). Give either `duration_s` with ordered `low`,
+`expected` and `high` estimates in seconds, or `duration_reason`. Optional
+`configuration` has the same fields as in an evidence entry. If an OMP
+runner supplies `configuration`, its `roles` must include every role that
+`ROLE_TARGETS` maps to the target and that the candidate's docs recommend,
+each with the recommended model. A missing role or a model mismatch is
+reported as `runner_incompatible`. Delivery must always supply
+`configuration`, including `executor`. A reviewer runner must include
+`{advisor}` in its command. `check` inserts it only if there is exactly
+one recommended advisor selector and it matches `[A-Za-z0-9._:/@+-]+`;
+otherwise it reports `runner_incompatible` and does not suggest a command.
+Runner commands may also use `{head}`, `{base}` and `{merge_base}`. A quote
+or suggested command does not start a run.
+
+AVH-108 series passed with `--bundle` cannot satisfy a readiness requirement
+today. Otherwise eligible series appear under **Ignored evidence** with
+`no_trial_contract`: no trusted contract yet specifies the approved
+baseline, required cases and repetitions, and acceptance rules for those
+targets. The OMP baseline cannot be confirmed until `av_eval_ready.py`
+passes those trusted contracts to `bundle_evidence()`. For the same reason
+`--estimate` has no effect on readiness or its suggested cost and duration
+today.
+
+### Release package
+
+`check --package` needs Git 2.40 or newer because it replays each source
+pick with `git merge-tree --merge-base`. If the repository's own Git config
+defines a merge driver, the check stops with `package_mismatch: git merge drivers`.
+
+A `package` document (`kind: "package"`, `schema_version: 1`) contains:
+
+| Fields | Value |
+|---|---|
+| `name`, `version` | Package name and release version. |
+| `upstream_base`, `fork_head`, `base`, `head` | Full commit SHAs for the upstream starting point, the fork tip holding the source picks, the package base and the final applied tip. `base` must descend from or equal `upstream_base`; it can include earlier packages. |
+| `pull_requests` | Ordered nonempty list of `{number, title, waivers, picks}`. `waivers` maps metric IDs to reasons for that PR. Each PR has a nonempty ordered list of `{source_sha, applied_sha, adapted}` picks. |
+| `requirements` | List (possibly empty) of external checks such as CI. Each row has `name`, `state` (`met`, `unmet` or `unknown`) and text `detail`. |
+
+A source pick has one parent, is reachable from `fork_head`, and appears
+only once. The non-null applied SHAs must match the first-parent chain
+from `base` to `head` in order, and each applied commit has just the current
+package tip as its parent. Use `adapted: null` for an exact tree match on
+replay. `applied_sha: null` is valid only when the replay succeeds without
+changing the previous tree, and it also requires `adapted: null`. If the
+applied tree differs from the replay or the replay conflicts, provide a
+real applied commit and a nonempty reason in `adapted`. That commit must
+change at least one path and may change only paths in the source pick.
+
+`check` selects requirements from each PR's applied range and from the
+whole package range. It verifies all of them against the final package
+head. For `--l0` use the package's `base` and `head`; for `--index` and
+`--root` use the same trusted evidence inputs as for a PR check.
+`--scope-out` with `--package` also writes a scope document with external
+checks, blocking requirements and PR coverage.
 
 ## Before the first attempt
 
