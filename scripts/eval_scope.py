@@ -441,6 +441,12 @@ def overview(items: list[dict], scope: dict | None) -> dict:
     }
 
 
+def _history_number(value: object, path: str) -> None:
+    # Leave room for totals, percentage units and display rounding at Decimal's default precision.
+    amount = number(value, path)
+    require(amount == 0 or Decimal("1e-12") <= amount <= Decimal("1e12"), path, "invalid_value")
+
+
 def _validate_measure(measurement: dict, path: str) -> None:
     _needs(measurement, path, "state value")
     state, value = measurement["state"], measurement["value"]
@@ -450,13 +456,13 @@ def _validate_measure(measurement: dict, path: str) -> None:
     if state != "measured":
         strings(measurement, path, "reason")
     if value is not None or state == "measured":
-        number(value, path + ".value")
+        _history_number(value, path + ".value")
     if (numerator := measurement.get("numerator")) is not None:
-        number(numerator, path + ".numerator")
-        number(measurement.get("denominator"), path + ".denominator")
+        _history_number(numerator, path + ".numerator")
+        _history_number(measurement.get("denominator"), path + ".denominator")
     if state == "partial":
         for key in ("n", "expected"):
-            number(measurement.get(key), f"{path}.{key}")
+            _history_number(measurement.get(key), f"{path}.{key}")
 
 
 def _validate_attempt(row: dict, path: str, profile: dict) -> None:
@@ -476,7 +482,7 @@ def _validate_attempt(row: dict, path: str, profile: dict) -> None:
             text(row[key], f"{path}.{key}")
     for key in ("queue_s", "human_wait_s", "human_active_s", "wall_s", "elapsed_s"):
         if row.get(key) is not None:
-            number(row[key], f"{path}.{key}")
+            _history_number(row[key], f"{path}.{key}")
     require(isinstance(row["observations"], dict), path + ".observations")
     if row["functional_outcome"] != "unknown":
         for key, value in row["observations"].items():
@@ -489,9 +495,9 @@ def _validate_attempt(row: dict, path: str, profile: dict) -> None:
             if isinstance(value, dict):
                 fields(value, field, "numerator denominator")
                 for part in value.values():
-                    number(part, field)
+                    _history_number(part, field)
             else:
-                number(value, field)
+                _history_number(value, field)
     evidence = row["evidence"]
     require(isinstance(evidence, dict), path + ".evidence")
     for ref in evidence.values():
@@ -500,7 +506,7 @@ def _validate_attempt(row: dict, path: str, profile: dict) -> None:
     for charge in items(row["charges"], path + ".charges", empty=True):
         _needs(charge, path + ".charges", "charge_id unit basis scope amount")
         strings(charge, path + ".charges", "charge_id unit basis scope")
-        number(charge["amount"], path + ".charges.amount")
+        _history_number(charge["amount"], path + ".charges.amount")
         if "window" in charge:
             text(charge["window"], path + ".charges.window")
         if charge.get("tariff_version") is not None:
@@ -595,9 +601,9 @@ def _validate_history_entry(entry: dict, path: str) -> None:
                     row.get("scope") in ("required", "informational"), field + ".scope"
                 )
                 if row.get("max_regression") is not None or row["decision"] == "fail":
-                    number(row.get("max_regression"), field + ".max_regression")
+                    _history_number(row.get("max_regression"), field + ".max_regression")
                 if row["decision"] == "fail":
-                    number(row.get("adverse_delta"), field + ".adverse_delta")
+                    _history_number(row.get("adverse_delta"), field + ".adverse_delta")
         require(seen == definitions.keys(), field)
 
 

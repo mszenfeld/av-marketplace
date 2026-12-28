@@ -232,6 +232,7 @@ class ReportExamplesTests(unittest.TestCase):
         for view in self.report("incomplete"):
             self.assertIn(f"do {usd(remaining['api_usd'])} z API i {usd(remaining['plan_usd'])} abonamentu", view)
             self.assertIn("(niepełna seria)", view)
+            self.assertIn("Powód zatrzymania: interrupted", view)
 
     def test_case_outcomes_and_reliability_explain_the_answers(self) -> None:
         for name, failed in (("within-noise", {"case-4"}), ("cheaper-worse", {"case-2"})):
@@ -273,8 +274,10 @@ class ReportExamplesTests(unittest.TestCase):
         html, summary = self.report("package-one-blocker")
         self.assertNotIn("<script", html.lower())
         self.assertIn("&lt;script&gt;", html)
+        readiness = "Gotowość do wydania: zablokowana: PR #62"
+        self.assertIn(readiness, summary.splitlines())
+        self.assertIn(f"{readiness}</p>", html)
         for view in (html, summary):
-            self.assertIn("Gotowość do wydania: zablokowana: PR #62", view)
             self.assertIn("brak pełnych danych: 0 z 3 serii", view)
             self.assertIn("Czas od rozpoczęcia sprawdzania do raportu: 1 h 00 min", view)
         self.assertIn("\nPR #62:", summary.split("Co dalej?\n", 1)[1])

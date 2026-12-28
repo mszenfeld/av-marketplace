@@ -82,7 +82,7 @@ tables are under “Dane źródłowe w formacie kontraktu”.
 |---|---|
 | “Czy jest OK?” | “OK” means the required rules passed; “Do poprawy” means a rule failed or a candidate control failed; “Brak danych” means the evidence does not establish a decision. A failed L0 candidate control is “Do poprawy” even when the comparative verdict in `result.json` is `PASS` because the base failed too. |
 | “Czy jest lepiej niż w bazie OMP?” | “Lepiej” means a material quality improvement, “Gorzej” a material regression, and “Wynik mieszany” both. “Bez istotnej zmiany” means no material change was established. “Nie da się porównać” means the evidence does not support a comparison. Savings and shorter waits do not affect the quality answer. |
-| “Ile kosztuje i jak długo trwa ta praca?” | Read cost first, then waiting time. “Taniej i szybciej” means cheaper and faster; “Taniej, ale wolniej” means cheaper but slower. “Pomiary jednej wersji” shows measurements for only one arm, with no change. “Kosztu nie porównujemy; czasu nie porównujemy” means measurements may be available, but neither change is calculated. “Brak pomiaru kosztu; brak pomiaru czasu” means both measurements are missing. “Koszt bez istotnej zmiany; czas bez istotnej zmiany” means both changes are within their thresholds. Without a threshold, a direction is marked “(bez progu)”. |
+| “Ile kosztuje i jak długo trwa ta praca?” | Read cost first, then waiting time. “Taniej i szybciej” means cheaper and faster; “Taniej, ale wolniej” means cheaper but slower. “Pomiary jednej wersji” shows measurements for only one arm, with no change. “Kosztu nie porównujemy; czasu nie porównujemy” means measurements may be available, but neither change is calculated. “Brak pomiaru kosztu; brak pomiaru czasu” means cost and time each lack a complete measurement in at least one arm. Any value measured for the other arm remains visible. “Koszt bez istotnej zmiany; czas bez istotnej zmiany” means both changes are within their thresholds. Without a threshold, a direction is marked “(bez progu)”. |
 | “Co dalej?” | Follow the first blocker or release requirement, then the next issue in the evidence. “Zaplanuj co najmniej 2 pary.” asks for a larger sample; “Uruchom pełną próbę na zestawie zamkniętym.” asks for a full holdout trial. “W tym zakresie nic nie blokuje.” means the report has no further action for this scope, not that a release has been approved. |
 
 “Tylko test wstępny” marks L0, L1, a series outside the `holdout` split,
@@ -191,12 +191,14 @@ the first blocker, “Powtórz próbę na SHA wskazanym w zakresie.” asks you
 to repeat the trial on the SHA named in the scope.
 
 Unlisted OMP series appear as “Poza zakresem” and still count toward the
-overall status and quality. The report lists failures before evidence gaps
-and points to the series that actually blocks a PR. Without scope, the
-overall status uses the OMP series directly.
+overall status and quality. “Blokują:” names the failing units, or the
+units with evidence gaps if none failed. The counts and “Zakres” still
+show the rest, and the report points to the series that actually blocks a
+PR. Without scope, the overall status uses the OMP series directly.
 
 The report shows “Gotowość do wydania: gotowa” or “Gotowość do wydania:
-zablokowana:” followed by the blockers. It shows neither unless the scope
+zablokowana:” followed by the blockers, including every blocking PR in
+scope order. It shows neither unless the scope
 names a package and at least one requirement, every requirement has been
 checked, and the result includes an OMP series. To be ready, every
 requirement must be `met`, every non-exempt PR must be `OK`, and every

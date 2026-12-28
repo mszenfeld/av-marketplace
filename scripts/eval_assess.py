@@ -431,12 +431,14 @@ def _per_finding(profile: dict, summaries: dict[str, dict], cost: dict) -> dict:
             result[arm] = _missing(cost["values"][arm]["reason"], expected)
         else:
             work = cost["values"][arm]
-            result[arm] = measure(
-                cost["totals"][arm] / findings["value"],
-                work["n"],
-                work["expected"],
-                "missing_cost",
-            )
+            if work["state"] != "measured":
+                result[arm] = measure(None, work["n"], work["expected"], work["reason"])
+            else:
+                result[arm] = measure(
+                    cost["totals"][arm] / findings["value"],
+                    work["n"],
+                    work["expected"],
+                )
     return result
 
 

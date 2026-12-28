@@ -36,14 +36,14 @@ class AssessmentTests(unittest.TestCase):
         )
         if threshold is not None:
             self.plan["rules"].append(
-                dict(
-                    metric=name,
-                    direction=direction,
-                    unit=unit,
-                    scope=scope,
-                    max_regression=threshold,
-                    source=self.plan["rules"][0]["source"],
-                )
+                {
+                    "metric": name,
+                    "direction": direction,
+                    "unit": unit,
+                    "scope": scope,
+                    "max_regression": threshold,
+                    "source": self.plan["rules"][0]["source"],
+                }
             )
 
     def lock(self) -> dict:
@@ -386,6 +386,25 @@ class AssessmentTests(unittest.TestCase):
                     ("not_comparable", reason, None, None),
                 )
                 self.assertEqual(row["values"]["candidate"]["value"], 2)
+
+    def test_work_cost_ignores_judging_charges(self) -> None:
+        frozen = self.lock()
+        records = self.pairings(frozen)
+        for record in records:
+            record["charges"].append(
+                dict(
+                    record["charges"][0],
+                    charge_id=record["attempt_id"] + "-judge",
+                    scope="judging",
+                    window="judging",
+                    tariff_version="judge-v2",
+                    amount=5,
+                )
+            )
+
+        cost = assess(self.result(frozen, records))["cost"]
+        self.assertEqual(cost["delta"], 0)
+        self.assertEqual(cost["totals"], {"baseline": 4, "candidate": 4})
 
     def test_zero_baseline_leaves_absolute_delta_and_no_percent(self) -> None:
         frozen = self.lock()
@@ -875,6 +894,57 @@ class AssessmentTests(unittest.TestCase):
         self.assertEqual(rows["candidate"]["value"], 1)
         self.assertEqual(rows["baseline"]["reason"], "no_findings")
         self.assertEqual(answer["experiment"]["duration_s"]["value"], 10)
+
+    def test_experiment_cost_per_finding_requires_review_and_sum(self) -> None:
+        for work_unit, aggregation, expected in (
+            ("plan_review", "sum", {}),
+            (
+                "review",
+                "distribution",
+                {"baseline": "missing_metric", "candidate": "missing_metric"},
+            ),
+        ):
+            with self.subTest(work_unit=work_unit, aggregation=aggregation):
+                self.profile["metric_profiles"]["quality"]["work_unit"] = work_unit
+                self.metric(
+                    "confirmed_findings",
+                    "quality",
+                    "higher",
+                    "count",
+                    aggregation=aggregation,
+                )
+                frozen = self.lock()
+                records = self.pairings(frozen, "ss", "ss")
+                for record in records:
+                    record["observations"]["confirmed_findings"] = 1
+
+                rows = assess(self.result(frozen, records))["experiment"]["per_finding"]
+                self.assertEqual(
+                    {arm: row.get("reason") for arm, row in rows.items()}, expected
+                )
+
+    def test_experiment_cost_per_finding_with_an_uncharged_attempt(self) -> None:
+        self.metric(
+            "confirmed_findings", "quality", "higher", "count", aggregation="sum"
+        )
+        frozen = self.lock()
+        records = self.pairings(frozen, "ss", "ss")
+        for record in records:
+            record["observations"]["confirmed_findings"] = 1
+        records[-1]["charges"] = []
+
+        answer = assess(self.result(frozen, records))
+        self.assertEqual(answer["status"], "ok")
+        self.assertEqual(
+            answer["experiment"]["per_finding"]["candidate"],
+            {
+                "state": "partial",
+                "value": None,
+                "n": 1,
+                "expected": 2,
+                "reason": "missing_cost",
+            },
+        )
 
     def test_control_failure_overrides_comparative_pass_or_missing_data(self) -> None:
         self.no_model()

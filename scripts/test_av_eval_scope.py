@@ -336,6 +336,26 @@ class OverviewTests(ResultFixture):
         self.assertEqual(report["units"][0]["status"], "ok")
         self.assertEqual(report["readiness"]["state"], "ready")
 
+    def test_unlisted_claude_control_does_not_block_package_readiness(self) -> None:
+        passing = self.answer("omp")
+        report = overview([passing, self.control_answer()], scope(pull(62, "omp")))
+
+        self.assertEqual(report["outside"], [])
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(report["readiness"]["state"], "ready")
+
+    def test_preliminary_if_any_omp_series_is_preliminary(self) -> None:
+        full = self.answer("full")
+        self.plan["level"] = "L1"
+        for preliminary, expected in (
+            (self.answer("omp-l1"), True),
+            (self.control_answer(), False),
+        ):
+            with self.subTest(series=preliminary["series_id"]):
+                self.assertEqual(
+                    overview([full, preliminary], None)["preliminary"], expected
+                )
+
     def test_package_blocker_selects_the_second_series_and_preserves_pr_order(
         self,
     ) -> None:
@@ -537,6 +557,23 @@ class PricingTests(ResultFixture):
         )
         self.assertIsNone(stale["spent"])
         self.assertIsNone(stale["to_finish"])
+
+    def test_snapshot_requires_each_attempt_to_match_the_quoted_plan_and_series(
+        self,
+    ) -> None:
+        execution = self.result(self.locked, "++", "++")["series"][0]["execution"]
+        doc = estimate(self.quote, completed_runs(self.quote))
+        attempts = execution["attempts"]
+        unlinked = dict(attempts[-1])
+        del unlinked["plan_sha256"]
+        foreign = dict(attempts[-1], series_id="other-series")
+
+        for attempt in (unlinked, foreign):
+            with self.subTest(attempt=attempt["series_id"]):
+                revised = dict(execution, attempts=[*attempts[:-1], attempt])
+                report = price(doc, self.locked, execution=revised)
+                self.assertEqual(report["reason"], "stale_coverage")
+                self.assertIsNone(report["spent"])
 
     def test_estimate_for_known_plan_needs_execution_to_verify_its_amounts(
         self,
@@ -755,6 +792,16 @@ class PricingTests(ResultFixture):
                 self.assertIsNone(report["to_finish"])
                 self.assertIsNone(report["spent"])
 
+    def test_completed_trial_with_an_ambiguous_run_does_not_price_spend(self) -> None:
+        execution = self.result(self.locked, "++", "++")["series"][0]["execution"]
+        runs = completed_runs(self.quote)
+        doc = estimate(self.quote, [*runs, dict(runs[0], state="ambiguous")])
+
+        report = price(doc, self.locked, execution=execution)
+
+        self.assertEqual(report["reason"], "unresolved_coverage")
+        self.assertIsNone(report["spent"])
+
     def test_explicit_malformed_estimates_get_controlled_diagnostics(self) -> None:
         valid = estimate(self.quote, [])
         for doc in (
@@ -952,6 +999,56 @@ class SeriesHistoryTests(ResultFixture):
         rows = history(current, [control])
 
         self.assertEqual([row["series_id"] for row in rows], ["now"])
+
+    def test_history_uses_the_current_plans_first_required_quality_metric(self) -> None:
+        self.profile["metric_profiles"]["quality"]["metrics"].update(
+            false_alarms=dict(
+                category="quality", direction="lower", unit="count", aggregation="sum"
+            ),
+            wait_s=dict(category="time", direction="lower", unit="s"),
+            confirmed_findings=dict(
+                category="quality", direction="higher", unit="count", aggregation="sum"
+            ),
+        )
+        success_rate = self.plan["rules"][0]
+        informational = dict(
+            success_rate,
+            metric="false_alarms",
+            direction="lower",
+            unit="count",
+            scope="informational",
+        )
+        wait = dict(success_rate, metric="wait_s", direction="lower", unit="s")
+        findings = dict(success_rate, metric="confirmed_findings", unit="count")
+        self.plan["rules"] = [informational, wait, success_rate, findings]
+        prior_plan = dict(
+            self.plan,
+            series_id="older",
+            rules=[findings, success_rate, wait, informational],
+        )
+        observations = {
+            "baseline": {"false_alarms": 1, "confirmed_findings": 1},
+            "candidate": {"false_alarms": 0, "confirmed_findings": 2},
+        }
+        prior = self.result(
+            freeze(self.catalog, self.profile, prior_plan, STAMP),
+            "+-",
+            "++",
+            observations=observations,
+        )
+        current = self.result(
+            freeze(self.catalog, self.profile, self.plan, STAMP),
+            "++",
+            "++",
+            observations=observations,
+        )
+
+        rows = history(current["series"][0], [prior])
+
+        self.assertEqual(
+            [((row["metric"] or {}).get("metric"), row["reason"]) for row in rows],
+            [("success_rate", None), ("success_rate", None)],
+        )
 
     def test_prior_row_must_require_the_current_quality_metric(self) -> None:
         self.profile["metric_profiles"]["quality"]["metrics"]["other"] = dict(

@@ -1,6 +1,7 @@
 import re
 import tempfile
 import unittest
+from copy import deepcopy
 from decimal import Decimal
 from html import unescape
 from pathlib import Path
@@ -20,9 +21,11 @@ def _example_result(*series_ids: str) -> dict:
     return dict(result, series=[by_id[sid] for sid in series_ids])
 
 
-def _render(result: dict, scope: dict | None = None) -> tuple[str, str]:
+def _render(
+    result: dict, scope: dict | None = None, *, previous: list[dict] | None = None,
+) -> tuple[str, str]:
     return render_page(
-        result, scope=scope, estimates={}, previous=[], skipped=[],
+        result, scope=scope, estimates={}, previous=previous or [], skipped=[],
         report_id="AVR-example", result_sha="a" * 64, source_html="",
     )
 
@@ -66,6 +69,20 @@ class PageTests(unittest.TestCase):
         for block in blocks:
             self.assertLessEqual(len(block), 5)
             self.assertIn("\n".join(block), summary)
+
+    def test_first_screen_keeps_failure_reason_and_combines_missing_forecasts(self) -> None:
+        summary, page = _render(_example_result("cheaper-regression"))
+        _, status, quality, _, next_step = summary.strip().split("\n\n")
+        self.assertIn("Niespełniona reguła success_rate", status)
+        self.assertIn("dozwolone pogorszenie:", status)
+        self.assertNotIn("Niespełniona reguła", next_step)
+        self.assertNotIn("Pogorszone przypadki:", next_step)
+        self.assertIn("Brak wyceny i prognozy czasu.", next_step.splitlines())
+        self.assertIn("<li>Brak wyceny i prognozy czasu.</li>", page)
+        timestamp = "2026-01-02T00:00:10Z"
+        self.assertIn(" · 2026-01-02 · ", quality)
+        self.assertNotIn(timestamp, quality)
+        self.assertIn(timestamp, page.split('<section id="s-1">', 1)[1])
 
     def test_package_focuses_the_failing_series_not_the_first_series(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -203,6 +220,50 @@ class PageTests(unittest.TestCase):
             f"<p>{stale_row[2]} · {stale_row[3]}: seria sprawdzała inne SHA niż wskazane w zakresie.</p>",
             detail.split("<details>", 1)[0],
         )
+        quality = detail.split("<summary>Jakość i niezawodność</summary>", 1)[1].split("</details>", 1)[0]
+        work = detail.split("<summary>Koszt i czas pracy</summary>", 1)[1].split("</details>", 1)[0]
+        self.assertIn("<td>50% (1/2)</td><td>100% (2/2)</td>", quality)
+        self.assertIn("<td>3,00 USD</td><td>3,00 USD</td>", work)
+        self.assertIn("<td>8,0 s</td><td>8,0 s</td>", work)
+        self.assertNotIn("<th scope=\"col\">Zmiana</th>", quality + work)
+
+    def test_stale_series_history_withholds_only_the_current_changes(self) -> None:
+        result = _example_result("improvement")
+        previous = deepcopy(result)
+        previous["series"][0].update(series_id="earlier")
+        _, page = _render(result, {
+            "package": None, "requirements": [],
+            "pull_requests": [{
+                "number": 1, "title": "A newer revision", "series": ["improvement"],
+                "candidate_sha": "0" * 40,
+            }],
+        }, previous=[previous])
+        detail = page.split("<summary>Historia</summary>", 1)[1].split("</details>", 1)[0]
+        table = Tables()
+        table.feed(detail)
+        earlier, current = [row for row in table.rows if row]
+        self.assertIn("50% (1/2) → 100% (2/2) (+50 pkt proc.)", earlier[4])
+        self.assertIn("50% (1/2) → 100% (2/2)", current[4])
+        self.assertNotIn("pkt proc.", current[4])
+        self.assertIn("3,00 USD → 3,00 USD", current)
+        self.assertIn("8,0 s → 8,0 s", current)
+        self.assertIn("seria sprawdzała inne SHA niż wskazane w zakresie (stale_sha)", current)
+
+    def test_shorter_review_without_successes_explains_why_not_counted_as_faster(self) -> None:
+        result = _example_result("no-successes")
+        for attempt in result["series"][0]["execution"]["attempts"]:
+            if attempt["arm"] == "candidate":
+                end = "04" if attempt["repetition_id"] == "1" else "06"
+                attempt["ended_at"] = attempt["visible_at"] = f"2026-01-02T00:00:{end}Z"
+        summary, page = _render(result)
+        cost_card = "Ile kosztuje i jak długo trwa ta praca?"
+        summary = summary.split(cost_card, 1)[1].split("\n\n", 1)[0]
+        page = page.split(cost_card, 1)[1].split("</article>", 1)[0]
+        for view in (summary, page):
+            self.assertIn("czasu nie liczymy jako przyspieszenia", view)
+            self.assertIn("8,0 s → 4,0 s (−4,0 s, −50%)", view)
+        self.assertIn("brak sukcesów", summary.splitlines())
+        self.assertIn("<li>brak sukcesów</li>", page)
 
     def test_no_model_cost_is_not_shown_as_a_missing_measurement(self) -> None:
         result = _example_result("improvement")
@@ -228,6 +289,19 @@ class PageTests(unittest.TestCase):
         cost_row, = [row for row in table.rows if row and row[0] == label]
         self.assertIn("bez kosztu modelu", cost_row)
         self.assertNotIn("brak pomiaru kosztu", cost_row)
+
+    def test_model_free_history_does_not_report_missing_cost(self) -> None:
+        result = _example_result("improvement")
+        for attempt in result["series"][0]["execution"]["attempts"]:
+            attempt.update(model_status="not_applicable", charges=[])
+        previous = deepcopy(result)
+        previous["series"][0]["series_id"] = "earlier"
+        _, page = _render(result, previous=[previous])
+
+        detail = page.split("<summary>Historia</summary>", 1)[1].split("</details>", 1)[0]
+        table = Tables()
+        table.feed(detail)
+        self.assertEqual([row[5] for row in table.rows if row], ["bez kosztu modelu"] * 2)
 
     def test_unassessed_differences_count_as_measured_comparisons(self) -> None:
         summary, _ = _render(_example_result("cheaper-regression", "zero-baseline"))

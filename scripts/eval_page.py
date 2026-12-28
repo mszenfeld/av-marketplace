@@ -3,6 +3,7 @@
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from html import escape
 
@@ -14,20 +15,29 @@ from eval_views import fmt
 
 STYLE = """
 *{box-sizing:border-box} body{margin:0;background:#f4f6fb;color:#14263c;font:16px/1.5 system-ui,sans-serif}
-main{max-width:90rem;margin:auto;padding:2vw} h1,h2,h3{line-height:1.2;overflow-wrap:anywhere}
-h1{font-size:clamp(1.7rem,4vw,3rem);margin:.5em 0} h2{margin-top:0} h3{font-size:1rem}
+main{max-width:90rem;margin:auto;padding:clamp(8px,1.5vw,24px)} h1,h2,h3{line-height:1.2;overflow-wrap:anywhere}
+h1{font-size:clamp(1.375rem,3vw,2rem);margin:0 0 .25rem} h2{margin-top:0} h3{font-size:1rem}
 section,header,.card{background:white;border:1px solid #d5dfeb;border-radius:12px;padding:clamp(12px,2vw,28px);margin:1rem 0}
-header{border-top:5px solid #126f6b} p,li{overflow-wrap:anywhere} .scroll{overflow:auto;max-height:32rem}
+header{border-top:4px solid #126f6b;margin:0 0 .5rem;padding:8px 12px;font-size:.875rem;line-height:1.35}
+header p{margin:.2rem 0 0} .identity{font:12px/1.35 monospace}
+p,li{overflow-wrap:anywhere} .scroll{overflow:auto;max-height:32rem}
 table{width:100%;border-spacing:0;font:14px/1.5 system-ui;font-variant-numeric:tabular-nums;text-align:left}
 th,td{padding:9px 12px;border-bottom:1px solid #e1e8f0;vertical-align:top} th{background:#e8eef6;position:sticky;top:0;white-space:nowrap}
-tr:nth-child(even){background:#f7f9fd} td{min-width:5rem;overflow-wrap:anywhere} tr:hover{background:#effaf8}
+tr:nth-child(even){background:#f7f9fd} td{min-width:5rem;overflow-wrap:break-word} tr:hover{background:#effaf8}
 a{color:#075b94} strong{color:#105c5b} summary{cursor:pointer;font-weight:600;margin:1rem 0}
 .pass{color:#006750}.fail{color:#a62315}.incomplete{color:#805100}.hash{font:12px/1.4 monospace;min-width:14rem}
-td strong{white-space:nowrap} header td{white-space:nowrap}
-.cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}
-.card{margin:0}.card h2{font-size:1.1rem}.answer{font-size:1.3rem;font-weight:700;color:#105c5b;margin:.5rem 0}
-.card ul{margin:.5rem 0 0;padding-left:1.2rem}.card li+li{margin-top:.25rem}
-@media(width<700px){main{padding:8px}.cards{grid-template-columns:1fr;gap:.5rem}.card{padding:10px}th,td{padding:8px}td{min-width:6rem}}
+td strong,td a[href^="#s-"],header td{white-space:nowrap}
+.cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.75rem}
+.card{margin:0;padding:16px;font-size:.9375rem;line-height:1.4}
+.card h2{font-size:1.0625rem;margin:0}.answer{font-size:1.25rem;line-height:1.25;font-weight:700;color:#105c5b;margin:.375rem 0 0}
+.card ul{margin:.375rem 0 0;padding-left:1rem}.card li+li{margin-top:.25rem}
+@media(width>=700px){header{margin-bottom:.75rem;padding:12px 16px}}
+@media(width<700px){
+  .cards{grid-template-columns:minmax(0,1fr);gap:.375rem}
+  .card{padding:8px;font-size:.8125rem;line-height:1.35}.card h2{font-size:.9375rem}
+  .answer{font-size:1rem}.answer,.card ul{margin-top:.25rem}.card li+li{margin-top:.125rem}
+  th,td{padding:8px}td{min-width:6rem}
+}
 """
 
 _TITLE = "Ewaluacja AV Harness"
@@ -257,7 +267,12 @@ def _decision_reason(item: dict) -> str:
             f"dozwolone pogorszenie: {_delta(rule['threshold'], rule['unit'], signed=False)}"
         )
     if gap := item["gap"]:
-        return f"{_upper_first(_reason(gap['group']))} ({gap['code']})"
+        reason = (
+            "brak pasującego, zatwierdzonego profilu Claude Code"
+            if gap["group"] == "baseline" and item["control"]
+            else _reason(gap["group"])
+        )
+        return f"{_upper_first(reason)} ({gap['code']})"
     return "Reguły wymagane przez plan są spełnione."
 
 
@@ -266,8 +281,15 @@ def _regressions(item: dict) -> str:
 
 
 def _quality_rows(item: dict) -> tuple[str, str, str]:
-    date = f" · {item['date']}" if item["date"] else ""
-    header = f"{fmt(item['baseline_id'])} → {fmt(item['candidate_id'])}{date} · {_sample(item)}"
+    date = item["date"]
+    if date:
+        try:
+            date = datetime.fromisoformat(date).date().isoformat()
+        except (TypeError, ValueError):
+            # An incomplete execution can retain a malformed timestamp.
+            pass
+    when = f" · {date}" if date else ""
+    header = f"{fmt(item['baseline_id'])} → {fmt(item['candidate_id'])}{when} · {_sample(item)}"
     rows = item["quality"]["metrics"]
     if item["blocker"]:
         gap = item["gap"]
@@ -318,14 +340,18 @@ def _efficiency_status(row: dict, kind: str) -> tuple[str, int]:
     }[state], 0)
 
 
+def _cost_values(row: dict, *, compare: bool = True) -> str:
+    if row["status"] == "not_applicable":
+        return _reason("no_model")
+    return _values(row, percent=True, compare=compare)
+
+
 def _work_values(item: dict, *, compare: bool = True) -> tuple[str, str]:
     _, cost, time = _work_labels(item)
-    work = item["cost"]
-    cost_value = (
-        _reason("no_model") if work["status"] == "not_applicable"
-        else _values(work, percent=True, compare=compare)
+    return (
+        f"{cost}: {_cost_values(item['cost'], compare=compare)}",
+        f"{time}: {_values(item['time'], percent=True, compare=compare)}",
     )
-    return f"{cost}: {cost_value}", f"{time}: {_values(item['time'], percent=True, compare=compare)}"
 
 
 def _efficiency(item: dict, *, stale: bool = False) -> tuple[str, list[str]]:
@@ -343,10 +369,8 @@ def _efficiency(item: dict, *, stale: bool = False) -> tuple[str, list[str]]:
     first, cost_direction = _efficiency_status(cost, "cost")
     second, time_direction = _efficiency_status(time, "time")
     connector = {1: " i ", -1: ", ale ", 0: "; "}[cost_direction * time_direction]
-    reasons = dict.fromkeys(
-        row["reason"] for row in (cost, time)
-        if row["reason"] and row["reason"] not in ("no_model", "no_successes")
-    )
+    stated = {"no_model", "no_successes"} if cost["status"] == "no_successes" else {"no_model"}
+    reasons = dict.fromkeys(row["reason"] for row in (cost, time) if row["reason"] and row["reason"] not in stated)
     if reasons:
         lines.append("; ".join(_reason(reason) for reason in reasons))
     return _upper_first(first) + connector + second, lines
@@ -611,7 +635,7 @@ def _focus(page: _Page, blocker: dict | None, requirement: dict | None) -> _Seri
 
 def _next_card(
     page: _Page, focus: _Series | None, blocker: dict | None, requirement: dict | None,
-    *, unit_label: str | None,
+    *, unit_label: str | None, many_units: bool,
 ) -> tuple[str, list[str]]:
     if requirement:
         name = requirement["name"]
@@ -636,16 +660,16 @@ def _next_card(
         subject = _subject(item)
         name = f"{unit_label} · {subject}" if unit_label else subject
         if blocker:
-            problem = _decision_reason(item)
+            problem = [name]
+            if many_units:
+                problem.append(_decision_reason(item))
             if blocker["kind"] == "pull_request" and item["candidate_sha"] != blocker["candidate_sha"]:
-                problem += " · " + _reason("stale_sha")
-            if item["regressions"]:
-                problem += " · " + _regressions(item)
+                problem.append(_reason("stale_sha"))
             if stop := focus.entry["execution"].get("stop_reason"):
-                problem += f" · Powód zatrzymania: {stop}"
+                problem.append(f"Powód zatrzymania: {stop}")
             if item["gap"] and item["gap"]["field"]:
-                problem += f" · Pole: {item['gap']['field']}"
-            lines = [f"{name} · {problem}"]
+                problem.append(f"Pole: {item['gap']['field']}")
+            lines = [" · ".join(problem)]
         elif item["regressions"]:
             lines = [f"{name} · {_regressions(item)}"]
         elif rerun or item["reliability"]["worse"]:
@@ -657,6 +681,10 @@ def _next_card(
     else:
         return "Uruchom serię OMP.", ["Kontrole Claude Code nie zastępują próby OMP."] if page.controls else []
     pricing = page.series_price(blocker["series_id"] if blocker else focus.item["series_id"])
+    if pricing["state"] == "missing":
+        return action, [*lines, "Brak wyceny i prognozy czasu."]
+    if pricing["state"] == "mismatch":
+        return action, [*lines, "Brak wyceny i prognozy czasu: plik dotyczy innego planu."]
     return action, [*lines, f"Wycena: {_estimate(pricing)}", f"Prognoza: {_forecast(pricing)}"]
 
 
@@ -681,7 +709,7 @@ def cards(page: _Page) -> list[_Card]:
         _status_card(page, focus, lead, units),
         _quality_card(page, focus, blocker),
         _efficiency_card(page, focus),
-        _next_card(page, focus, blocker, requirement, unit_label=unit_label),
+        _next_card(page, focus, blocker, requirement, unit_label=unit_label, many_units=len(units) > 1),
     )
     return [(question, fmt(answer), list(map(fmt, lines))) for question, (answer, lines) in zip(_QUESTIONS, answers)]
 
@@ -794,7 +822,8 @@ def _range(row: dict, arm: str) -> str | None:
     return None
 
 
-def _quality_detail(item: dict) -> str:
+def _quality_detail(item: dict, *, compare: bool) -> str:
+    date = f"<p>Data serii: {_escape(item['date'])}</p>" if item["date"] else ""
     rows = []
     for row in item["quality"]["metrics"]:
         threshold = (
@@ -802,7 +831,8 @@ def _quality_detail(item: dict) -> str:
             f"{_delta(row['threshold'], row['unit'], signed=False)} · {fmt(item['baseline_id'])}"
         )
         rows.append((
-            row["metric"], _arm_value(row, "baseline"), _arm_value(row, "candidate"), _change(row),
+            row["metric"], _arm_value(row, "baseline"), _arm_value(row, "candidate"),
+            _change(row) if compare else None,
             threshold, _SCOPE[row["scope"]], _range(row, "baseline"), _range(row, "candidate"),
             _reason(row["reason"]) if row["reason"] else None,
         ))
@@ -815,7 +845,7 @@ def _quality_detail(item: dict) -> str:
     ])
     if reliability:
         reliability += "<p>Niezawodność pokazujemy bez ustalonego progu.</p>"
-    return _details("Jakość i niezawodność", metrics + reliability)
+    return _details("Jakość i niezawodność", date + metrics + reliability)
 
 
 def _p95(row: dict, arm: str) -> str | None:
@@ -827,7 +857,7 @@ def _p95(row: dict, arm: str) -> str | None:
     return None
 
 
-def _work_detail(item: dict) -> str:
+def _work_detail(item: dict, *, compare: bool) -> str:
     _, cost, time = _work_labels(item)
     work, wait = item["cost"], item["time"]
     if work["basis"] and work["status"] != "not_applicable":
@@ -840,7 +870,8 @@ def _work_detail(item: dict) -> str:
             rows.append((label, *((None,) * len(arms)), None, _reason("no_model")))
         elif row["values"]:
             rows.append((
-                label, *(_arm_value(row, arm) for arm in arms), _change(row, percent=True),
+                label, *(_arm_value(row, arm) for arm in arms),
+                _change(row, percent=True) if compare else None,
                 _reason(row["reason"]) if row["reason"] else None,
             ))
     p95 = tuple(_p95(wait, arm) for arm in arms)
@@ -888,26 +919,35 @@ def _cases_detail(item: dict) -> str:
     ), rows))
 
 
-def _history_detail(entry: dict, previous: list[dict]) -> str:
+def _history_detail(entry: dict, previous: list[dict], *, stale: bool) -> str:
     if not previous or entry["plan"] is None:
         return ""
     past = history(entry, previous)
     if len(past) < 2:
         return ""
+    rows = []
+    for row in past:
+        compare = not (stale and row is past[-1])
+        metric = row["metric"]
+        reason = row["reason"] if compare else "stale_sha"
+        baseline = None
+        if compare and row["baseline_changed"]:
+            baseline = "Zmieniona baza"
+            if row["baseline_delta"] is not None:
+                baseline += f": {_delta(row['baseline_delta'], metric['unit'])}"
+        rows.append((
+            row["date"], row["series_id"], row["candidate_id"], row["baseline_id"],
+            f"{metric['metric']}: {_values(metric, compare=compare)}" if metric else None,
+            baseline,
+            _cost_values(row["cost"], compare=compare),
+            _values(row["time"], percent=True, compare=compare),
+            f"{_reason(reason)} ({reason})" if reason else None,
+        ))
+
     return _details("Historia", _table((
         "Data", "Seria", "Badana wersja", "Baza", "Jakość i zmiana względem własnej bazy",
         "Zmiana bazy", "Koszt", "Czas", "Powód braku porównania",
-    ), [
-        (
-            row["date"], row["series_id"], row["candidate_id"], row["baseline_id"],
-            f"{metric['metric']}: {_values(metric)}" if (metric := row["metric"]) else None,
-            f"Zmieniona baza: {_delta(row['baseline_delta'], metric['unit'])}" if row["baseline_delta"] is not None
-            else "Zmieniona baza" if row["baseline_changed"] else None,
-            _values(row["cost"], percent=True), _values(row["time"], percent=True),
-            f"{_reason(row['reason'])} ({row['reason']})" if row["reason"] else None,
-        )
-        for row in past
-    ]))
+    ), rows))
 
 
 def _series_section(series: _Series, pricing: dict, previous: list[dict], *, stale: bool) -> str:
@@ -924,8 +964,9 @@ def _series_section(series: _Series, pricing: dict, previous: list[dict], *, sta
     return (
         f'<section id="{escape(series.anchor)}"><h2>{_escape(title)}</h2>'
         f'<p>{_escape(result)}.</p>'
-        + _quality_detail(item) + _work_detail(item) + _experiment_detail(item, pricing)
-        + _cases_detail(item) + _history_detail(entry, previous) + gaps + "</section>"
+        + _quality_detail(item, compare=not stale) + _work_detail(item, compare=not stale)
+        + _experiment_detail(item, pricing) + _cases_detail(item)
+        + _history_detail(entry, previous, stale=stale) + gaps + "</section>"
     )
 
 
@@ -979,8 +1020,8 @@ def render_page(
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
         '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">',
         f"<title>{_TITLE}</title><style>{STYLE}</style></head><body><main>",
-        f"<header><h1>{_TITLE}</h1>",
-        *(f"<p>{escape(line)}</p>" for line in header[1:]),
+        f'<header><h1>{_TITLE}</h1><p class="identity">{escape(header[1])}</p>',
+        *(f"<p>{escape(line)}</p>" for line in header[2:]),
         '</header><div class="cards">',
     ]
     for question, answer, lines in answers:

@@ -195,6 +195,20 @@ class ConsumerTests(unittest.TestCase):
         self.report(code=2)
         self.assertEqual(self.bundle.read_text(), "{PRIVATE")
 
+    def test_report_with_malformed_series_end_time_has_no_data(self) -> None:
+        self.keep_series("improvement")
+        bundle = loads(self.bundle.read_bytes())
+        for label, ended_at in (("number", 1767571200), ("string", "not-a-date")):
+            with self.subTest(ended_at=ended_at):
+                bundle["series"][0]["ended_at"] = ended_at
+                self.bundle.write_bytes(encode(bundle))
+                self.out = self.root / f"report-bad-date-{label}"
+                self.report("--profile", self.root / "profile.json")
+                summary = (self.out / "summary.txt").read_text()
+                page = (self.out / "report.html").read_text()
+                self.assertIn("Czy jest OK?\nBrak danych", summary)
+                self.assertIn('<h2>Czy jest OK?</h2><p class="answer">Brak danych', page)
+
     def test_archive_import_privacy_escaping_and_diagnostics(self) -> None:
         source = {
             "adapter": "qa",
@@ -292,6 +306,53 @@ class ConsumerTests(unittest.TestCase):
             "requirements": [],
         }))
         return path
+
+    def test_package_next_step_shows_failed_wait_rule_values(self) -> None:
+        catalog, profile, plan = inputs()
+        profile["metric_profiles"]["quality"]["metrics"]["wait_s"] = {
+            "category": "time", "direction": "lower", "unit": "s", "aggregation": "distribution",
+        }
+        plan["rules"].append(dict(
+            plan["rules"][0], metric="wait_s", direction="lower", unit="s", max_regression=60,
+        ))
+        plan["cases"][0]["repetition_ids"] = ["1", "2"]
+        series = []
+        for sid, candidate_visible in (("pr-61", "00:10:01"), ("pr-62", "00:25:01")):
+            lock = freeze(catalog, profile, dict(plan, series_id=sid), STAMP)
+            sources = []
+            for arm, visible in (("baseline", "00:10:01"), ("candidate", candidate_visible)):
+                for rep in ("1", "2"):
+                    name = f"{sid}-{arm}-{rep}"
+                    record = trial(self.root, lock, arm, rep=rep, name=name)
+                    record["visible_at"] = f"2026-01-01T{visible}Z"
+                    sources.append(dict(save(self.root, name, record), adapter="native", consent="public"))
+            series.append({
+                "series_id": sid, "candidate_sha": lock["candidate_sha"],
+                "git_base_sha": lock["git_base_sha"], "frozen_plan": save(self.root, sid, lock),
+                "started_at": STAMP, "ended_at": "2026-01-01T00:26:00Z", "sources": sources,
+            })
+        self.bundle.write_bytes(encode({"kind": "bundle", "schema_version": 1, "series": series}))
+        profile_path = self.root / "package-profile.json"
+        profile_path.write_bytes(encode(profile))
+        scope = self.scope(["pr-62"], plan["candidate_sha"])
+        scope_doc = loads(scope.read_bytes())
+        scope_doc["package"] = {"name": "review", "version": "2"}
+        scope_doc["pull_requests"].insert(0, {
+            "number": 61, "title": "Passing prompt", "candidate_sha": plan["candidate_sha"],
+            "series": ["pr-61"],
+        })
+        scope.write_bytes(encode(scope_doc))
+
+        self.out = self.root / "report-package-time-regression"
+        self.report("--profile", profile_path, "--scope", scope, "--root", f"r={self.root}")
+        summary = (self.out / "summary.txt").read_text()
+        page = (self.out / "report.html").read_text()
+        reason = (
+            "Niespełniona reguła wait_s: 10 min 0 s → 25 min 0 s (+15 min 0 s); "
+            "dozwolone pogorszenie: 1 min 0 s"
+        )
+        self.assertIn(reason, summary.split("Co dalej?\n", 1)[1].split("\n\n", 1)[0])
+        self.assertIn(reason, page.split("<h2>Co dalej?</h2>", 1)[1].split("</article>", 1)[0])
 
     def test_stale_sha_preserves_failure_but_disables_passing_comparison(self) -> None:
         original = self.bundle.read_bytes()
@@ -459,6 +520,37 @@ class ConsumerTests(unittest.TestCase):
                 self.assertIn(f"Pominięte pliki historii:\n{label}/result.json", summary)
                 self.assertIn(f"<h2>Pominięte pliki historii</h2><ul><li>{label}/result.json", page)
 
+    def test_history_skips_values_that_cannot_be_rendered(self) -> None:
+        body = (self.out / "result.json").read_bytes()
+        self.keep_series("improvement")
+        history_dir = self.root / "previous"
+        for label, amount in (
+            ("lone-surrogate", None),
+            ("oversized-amount", Decimal("1E+30")),
+            ("undersized-amount", Decimal("1E-30")),
+        ):
+            with self.subTest(label=label):
+                doc = loads(body)
+                prior, = [entry for entry in doc["series"] if entry["series_id"] == "improvement"]
+                doc["series"] = [prior]
+                if amount is None:
+                    prior["series_id"] = label
+                    content = encode(doc).replace(encode(label), br'"\ud800"')
+                else:
+                    for attempt in prior["execution"]["attempts"]:
+                        if attempt["arm"] == "baseline":
+                            attempt["charges"][0]["amount"] = amount
+                    content = encode(doc)
+                path = history_dir / label / "result.json"
+                path.parent.mkdir(parents=True)
+                path.write_bytes(content)
+
+                self.out = self.root / f"report-{label}"
+                self.report("--profile", self.root / "profile.json", "--history", history_dir)
+                diagnostic = f"{label}/result.json (invalid_value)"
+                self.assertIn(diagnostic, (self.out / "summary.txt").read_text().splitlines())
+                self.assertIn(f"<li>{diagnostic}</li>", (self.out / "report.html").read_text())
+
     def test_history_keeps_one_row_for_identical_results(self) -> None:
         doc = loads((self.out / "result.json").read_bytes())
         earlier, = [entry for entry in doc["series"] if entry["series_id"] == "improvement"]
@@ -539,6 +631,13 @@ class ConsumerTests(unittest.TestCase):
                 if options:
                     self.assertIn("Brak wskazanej serii OMP.", summary)
                 self.assertNotIn(catalog["cases"][0]["expected"], page + summary + cli)
+
+        self.out = self.root / "missing-control-profile"
+        self.report("--root", f"r={self.root}")
+        page = (self.out / "report.html").read_text()
+        controls = page.split("<h2>Zgodność z Claude Code</h2>", 1)[1].split("</section>", 1)[0]
+        self.assertIn("Brak pasującego, zatwierdzonego profilu Claude Code (missing_baseline)", controls)
+        self.assertNotIn("zatwierdzonej bazy OMP", controls)
 
     def test_output_must_not_replace_input(self) -> None:
         self.bundle = self.out / "result.json"

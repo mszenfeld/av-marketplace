@@ -84,6 +84,7 @@ def _report_history(
         try:
             doc = loads(body, "result")
             validate_history(doc)
+            encode(doc)
         except Invalid as error:
             skipped.append((name, error.issue["code"], sha))
         except (ArithmeticError, RecursionError, UnicodeError):
