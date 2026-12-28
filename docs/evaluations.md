@@ -191,14 +191,16 @@ trials. OMP-only source changes do not trigger the Claude Code review eval.
 For Readiness, run the script and rules from a trusted checkout outside the
 candidate repository. For Plan Review controls, run the `bun install` command
 above in the trusted checkout, not in the candidate repository. Pass explicit
-revisions and the control IDs to check:
+revisions:
 
 ```sh
 out=$(mktemp -d)/l0
 python3 /path/to/trusted/av-marketplace/scripts/av_l0.py run \
-  --repo /path/to/candidate --base "$BASE_SHA" --head "$HEAD_SHA" \
-  --control plan-review.blocker-after-edit evaluation.edition --out "$out"
+  --repo /path/to/candidate --base "$BASE_SHA" --head "$HEAD_SHA" --out "$out"
 ```
+
+Do not limit this run with `--control`: `check --l0` needs every control of
+each required module and reports `controls_missing` when one was left out.
 
 Read `outcome` and `controls` in `l0.json` before interpreting the comparative
 verdict. Then follow each arm's attempts and evidence references in

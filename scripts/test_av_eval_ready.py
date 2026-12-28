@@ -607,6 +607,16 @@ class ReadyTests(unittest.TestCase):
         self.assertIn({"name": "Unknown paths", "state": "unknown", "detail": "extra.txt"},
                       scope_document(result, STAMP, STAMP)["requirements"])
 
+    def test_measured_regression_fails_even_when_another_path_has_no_rule(self) -> None:
+        head = self.commit("new unclassified path", {"extra.txt": "new"})
+        regressed = self.entry(candidate_sha=head, verdict="FAIL", blocking_failed=True)
+        for l0 in (self.passing_l0(candidate=head), None):
+            with self.subTest(l0_passed=l0 is not None):
+                result = readiness(unit(self.repo, self.base, head),
+                                   Evidence(roots=self.roots, entries=[regressed], l0=l0), "pr")
+                self.assertEqual(result["units"][0]["unknown"], ["extra.txt"])
+                self.assertEqual(result["outcome"], "FAIL")
+
     def test_scope_accepts_a_waived_comparison_but_reports_a_pr_only_failure(self) -> None:
         good_l0 = self.passing_l0()
         doc = self.package_doc(self.head, self.head)
