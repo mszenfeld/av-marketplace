@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import av_l0
 from eval_contract import Invalid, encode, loads
+from eval_select import Change
 from l0_replay import (
     BUN_INSTALL,
     MODULE_DEADLINE_S,
@@ -167,12 +168,15 @@ class CliTests(unittest.TestCase):
         self.assertEqual(len(artifact_outputs(first)), 6)
         self.assertEqual(artifact_outputs(first), artifact_outputs(second))
 
-    def test_unknown_path_selects_all_controls(self) -> None:
+    def test_unknown_path_is_reported_without_changing_l0_outcome(self) -> None:
         (self.repo / "extra.txt").write_text("unknown path", encoding="utf-8")
-        out, _ = self.run_l0()
+        out, text = self.run_l0()
         summary = read_json(out / "l0.json")
         self.assertEqual({row["id"]: row["candidate"] for row in summary["controls"]},
                          {row["id"]: "PASS" for row in INDEX["controls"]})
+        self.assertEqual(summary["unknown_paths"], ["extra.txt"])
+        self.assertEqual(summary["model_trial"], [])
+        self.assertIn("No rule for these paths; add one to RULES in scripts/eval_select.py:\n  extra.txt\n", text)
 
     def test_known_mutations_are_detected(self) -> None:
         for index, (ids, file, old, new) in enumerate(MUTATIONS):
@@ -241,22 +245,49 @@ class CliTests(unittest.TestCase):
         append(self.repo / path, "\nNew instruction.\n")
         out, text = self.run_l0("--control", FALSE_ALARM)
         report = read_json(out / "l0.json")
-        self.assertEqual(report["model_trial"], [{"path": path, "reason": "code-review-eval-required"}])
+        self.assertEqual(report["model_trial"], [{"path": path, "reason": "code-review-eval"}])
         self.assertIn("Needs a maintainer eval or a model trial (recordings do not show how a changed prompt behaves):",
                       text)
-        self.assertIn(f"{path}: maintainer's code-review eval required", text)
+        self.assertIn(f"  {path}: Code Review eval (required before merge)", text)
         self.assertEqual([(row["control"], row["code"]) for row in report["not_checked"]],
                          [("code-review.challenger-drops-defect", "not_requested"),
                           ("code-review.silent-auditor", "not_requested")])
 
-    def test_plan_review_extension_change_prints_maintainer_eval_reason(self) -> None:
+    def test_plan_review_extension_distinguishes_comment_and_reviewer_timeout(self) -> None:
         path = "omp/native/plan-review/extensions/plan-review.ts"
-        append(self.repo / path, "\n// Extension change.\n")
+        extension = self.repo / path
+        original = extension.read_text(encoding="utf-8")
+        replay = {"path": path, "reason": "plan-review-replay"}
+        comparison = {"path": path, "reason": "plan-review-reviewers"}
+        replay_line = f"  {path}: Plan Review replay (required before merge)"
+        comparison_line = f"  {path}: Plan Review reviewer comparison (required before merge)"
+
+        for name, body, needs_reviewers in (
+            ("comment", original + "\n// Extension change.\n", False),
+            ("timeout", original.replace("const REVIEW_TIMEOUT_MS = 15 *", "const REVIEW_TIMEOUT_MS = 20 *"), True),
+        ):
+            with self.subTest(change=name):
+                extension.write_text(body, encoding="utf-8")
+                out, text = self.run_l0("--control", FALSE_ALARM, name=name)
+                self.assertEqual(read_json(out / "l0.json")["model_trial"],
+                                 [replay, comparison] if needs_reviewers else [replay])
+                self.assertIn(replay_line, text)
+                self.assertEqual(comparison_line in text, needs_reviewers)
+
+    def test_reports_one_entry_per_trial_even_when_multiple_roles_select_it(self) -> None:
+        debug = "plugins-omp/delivery/commands/debug.md"
+        qa = "plugins-omp/qa/commands/create-plan.md"
+        append(self.repo / qa, "\nNew planning instruction.\n")
+        append(self.repo / debug, "\nNew debugging instruction.\n")
 
         out, text = self.run_l0("--control", FALSE_ALARM)
-        self.assertIn({"path": path, "reason": "plan-review-eval-required"}, read_json(out / "l0.json")["model_trial"])
-        self.assertIn(f"{path}: maintainer's Plan Review replay required; check the diff for the reviewer comparison",
-                      text)
+
+        self.assertEqual(read_json(out / "l0.json")["model_trial"], [
+            {"path": debug, "reason": "debug-scenario"},
+            {"path": qa, "reason": "qa-scenario"},
+        ])
+        self.assertIn(f"  {debug}: Debug scenario (required before release)", text)
+        self.assertIn(f"  {qa}: QA scenario (informational)", text)
 
     def test_shared_baseline_failure_is_not_a_pass(self) -> None:
         self.mutate(*MUTATIONS[1])
@@ -364,7 +395,7 @@ class CliTests(unittest.TestCase):
         out, _ = self.run_l0("--head", "HEAD", "--control", FALSE_ALARM)
         report = read_json(out / "l0.json")
         self.assertEqual([row["path"] for row in report["paths"]], [".gitattributes", skill])
-        self.assertEqual(report["model_trial"], [{"path": skill, "reason": "code-review-eval-required"}])
+        self.assertEqual(report["model_trial"], [{"path": skill, "reason": "code-review-eval"}])
 
     def test_changed_path_controls_are_escaped_in_terminal_output(self) -> None:
         path = "plugins/code-review/skills/changed-\x1b/SKILL.md"
@@ -502,6 +533,34 @@ class PlanReviewDriverTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
+    def test_trial_changes_read_probed_blobs_without_following_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            (repo / "docs/plugins").mkdir(parents=True)
+            git(repo, "init", "-q")
+            deleted = "docs/plugins/plan-review.md"
+            added = "docs/oh-my-pi.md"
+            (repo / deleted).write_bytes(b"old model recommendations\n")
+            (repo / "README.md").write_bytes(b"old README\n")
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "Baseline")
+
+            (repo / deleted).unlink()
+            (repo / deleted).mkdir()
+            (repo / deleted / "child.md").write_bytes(b"replaced with a directory\n")
+            (repo / added).symlink_to("../README.md")
+            (repo / "README.md").write_bytes(b"new README\n")
+
+            base, candidate, changed = av_l0._compare(repo, root / "exported", "HEAD", None)
+
+            self.assertEqual(av_l0._changes(base, candidate, changed), [
+                Change("README.md", None, None),
+                Change(added, None, b"../README.md"),
+                Change(deleted, b"old model recommendations\n", None),
+                Change(f"{deleted}/child.md", None, None),
+            ])
+
     def test_revision_exports_raw_blob_bytes_and_modes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
