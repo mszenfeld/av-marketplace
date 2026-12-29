@@ -134,15 +134,17 @@ def audited_record(
     root: Path, frozen: dict, item: dict, grant: dict, *,
     response: dict | None = None, omit_role: bool = False, run_id: str | None = None,
     forged: bool = False, outcome: str = "success", start: int = 1,
+    raw: dict | None = None,
 ) -> dict:
     stage = "judging" if item["stage"] == "judging" else item["arm"]
     policy = frozen["experiments"][stage]
     aid = f"attempt-{grant['run_id']}"
     record = trial(root, frozen, item["arm"], item["repetition_ids"][0], outcome, aid)
     record.update(started_at=stamp(start), ended_at=stamp(start + 2), visible_at=stamp(start + 2))
-    names = policy["uses"][:1] if omit_role else policy["uses"]
-    procs = [proc(str(i), name, "0" if i else None) for i, name in enumerate(names)]
-    raw = telemetry(policy["profile"], *procs)
+    if raw is None:
+        names = policy["uses"][:1] if omit_role else policy["uses"]
+        procs = [proc(str(i), name, "0" if i else None) for i, name in enumerate(names)]
+        raw = telemetry(policy["profile"], *procs)
     if response:
         raw["responses"][0].update(response)
     checked = audit(
@@ -184,6 +186,15 @@ def claim_worker(
         pipe.send(reply)
         if crash and reply["decision"] == "granted":
             os._exit(1)
+
+
+def settle_worker(path: Path, bill: dict, pipe: Connection) -> None:
+    with pipe:
+        try:
+            reply = Ledger(path).settle(bill, stamp(3))
+        except Invalid as error:
+            reply = error.issue
+        pipe.send(reply)
 
 
 def interrupt_period_write(path: Path) -> None:
@@ -367,6 +378,36 @@ class LedgerTests(unittest.TestCase):
         reply = self.ledger.settle(settlement(left, routes, status="completed", result=result), stamp(3))
         self.assertEqual(reply["state"], "completed")
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFO support")
+    def test_settlement_rejects_fifo_audit_without_blocking(self) -> None:
+        self.ledger.set_period(period(), STAMP)
+        catalog, metrics, plan, budget, tariff = single_arm_documents()
+        parts = (freeze(catalog, metrics, plan, STAMP), budget, tariff)
+        item = work(self.approve(parts))
+        grant = self.claim(parts, item)
+        result = file_result(self.root, audited_record(self.root, parts[0], item, grant))
+        fifo = self.root / "audit.fifo"
+        os.mkfifo(fifo)
+        result["audit"]["path"] = str(fifo)
+        bill = settlement(grant, actual_routes(parts, item), status="completed", result=result)
+
+        ctx = multiprocessing.get_context("spawn")
+        reader, sender = ctx.Pipe(duplex=False)
+        child = ctx.Process(target=settle_worker, args=(self.path, bill, sender))
+        with reader:
+            with sender:
+                child.start()
+            try:
+                self.assertTrue(reader.poll(5), "settlement blocked on the audit FIFO")
+                self.assertEqual(
+                    reader.recv(), {"code": "missing_audit", "field": "settlement.result.audit"}
+                )
+            finally:
+                if child.is_alive():
+                    child.terminate()
+                child.join(5)
+                child.close()
+
     def test_fallback_and_missing_used_role_disqualify(self) -> None:
         for response, missing, over_limit in (
             ({"fallback": True}, False, False),
@@ -409,41 +450,137 @@ class LedgerTests(unittest.TestCase):
     def test_ambiguous_deviation_stops_and_keeps_the_reservation_until_replayed(self) -> None:
         catalog, metrics, plan, budget, tariff = single_arm_documents()
         parts = (freeze(catalog, metrics, plan, STAMP), budget, tariff)
-        self.ledger.set_period(period(), STAMP)
-        quote = self.approve(parts)
+        policy = parts[0]["experiments"]["candidate"]
         unrelated = documents(series_id="unrelated")
-        other = work(self.approve(unrelated), "baseline")
-        item = work(quote)
-        grant = self.claim(parts, item)
-        record = audited_record(self.root, parts[0], item, grant, response={"fallback": True})
-        result = file_result(self.root, record)
-        routes = actual_routes(parts, item)
-        pending = settlement(grant, routes, status="completed", cost=None, result=result)
-        reply = self.ledger.settle(pending, stamp(3))
-        self.assertEqual(reply["state"], "ambiguous")
-        self.assert_decision(self.claim(unrelated, other, 3), "refused", "unreconciled_charge")
-        self.assertTrue(reply["unbounded"])
-        state = self.ledger.status("run", stamp(3))
-        self.assertEqual(state["stop_reason"], "experiment_deviation")
-        self.assertEqual(state["coverage"]["costs"]["reserved"], grant["reserved"])
-        with self.assertRaisesRegex(Invalid, "not_retryable"):
-            self.ledger.resume("run", "retry", stamp(4))
-
-        audited = Path(result["audit"]["path"])
-        original = audited.read_bytes()
-        audited.write_bytes(b"tampered")
         proof = self.root / "receipt"
         proof.write_text("confirmed charge")
-        final = settlement(grant, routes, status="completed", result=result)
-        with self.assertRaisesRegex(Invalid, "evidence_mismatch"):
-            self.ledger.reconcile(final, proof, stamp(4))
-        audited.write_bytes(original)
-        self.assertEqual(self.ledger.reconcile(final, proof, stamp(4))["state"], "failed")
-        state = self.ledger.status("run", stamp(4))
-        self.assertEqual(state["coverage"]["costs"]["reserved"], zero())
-        self.assertEqual(state["coverage"]["costs"]["spent"]["plan_usd"], 1)
-        self.assertEqual(state["bundle_stop_reason"], "experiment_deviation")
-        self.assertEqual(self.claim(unrelated, other, 4)["decision"], "granted")
+        for case in ("fallback", "orphan_response", "unknown_process", "missing_response"):
+            with self.subTest(case=case):
+                self.ledger = Ledger(self.root / f"{case}.sqlite3")
+                self.ledger.set_period(period(), STAMP)
+                item = work(self.approve(parts))
+                other = work(self.approve(unrelated), "baseline")
+                grant = self.claim(parts, item)
+                raw = telemetry(policy["profile"], proc("0", policy["uses"][0]))
+                if case == "fallback":
+                    raw["responses"][0]["fallback"] = True
+                elif case == "orphan_response":
+                    raw["responses"].append(
+                        raw["responses"][0] | {"request_id": "extra", "host": "foreign.example"}
+                    )
+                elif case == "unknown_process":
+                    raw["requests"].append({"request_id": "extra", "process_id": "unknown"})
+                    raw["responses"].append(
+                        raw["responses"][0] | {"request_id": "extra", "host": "foreign.example"}
+                    )
+                elif case == "missing_response":
+                    raw["responses"].clear()
+
+                record = audited_record(self.root, parts[0], item, grant, raw=raw)
+                result = file_result(self.root, record)
+                routes = actual_routes(parts, item)
+                pending = settlement(grant, routes, status="completed", cost=None, result=result)
+                reply = self.ledger.settle(pending, stamp(3))
+                self.assertEqual((reply["state"], reply["unbounded"]), ("ambiguous", True))
+                self.assert_decision(
+                    self.claim(unrelated, other, 3), "refused", "unreconciled_charge"
+                )
+                state = self.ledger.status("run", stamp(3))
+                self.assertEqual(state["stop_reason"], "experiment_deviation")
+                self.assertEqual(state["coverage"]["costs"]["reserved"], grant["reserved"])
+                with self.assertRaisesRegex(Invalid, "not_retryable"):
+                    self.ledger.resume("run", "retry", stamp(4))
+
+                audited = Path(result["audit"]["path"])
+                original = audited.read_bytes()
+                audited.write_bytes(b"tampered")
+                final = settlement(grant, routes, status="completed", result=result)
+                with self.assertRaisesRegex(Invalid, "evidence_mismatch"):
+                    self.ledger.reconcile(final, proof, stamp(4))
+                audited.write_bytes(original)
+                self.assertEqual(self.ledger.reconcile(final, proof, stamp(4))["state"], "failed")
+                state = self.ledger.status("run", stamp(4))
+                self.assertEqual(state["coverage"]["costs"]["reserved"], zero())
+                self.assertEqual(state["coverage"]["costs"]["spent"]["plan_usd"], 1)
+                self.assertEqual(state["bundle_stop_reason"], "experiment_deviation")
+                self.assertEqual(self.claim(unrelated, other, 4)["decision"], "granted")
+
+    def test_timeout_audit_route_deviations_stop_series(self) -> None:
+        catalog, metrics, plan, budget, tariff = single_arm_documents()
+        parts = (freeze(catalog, metrics, plan, STAMP), budget, tariff)
+        unrelated = documents(series_id="unrelated")
+        receipt = self.root / "receipt"
+        receipt.write_text("confirmed charge")
+        for field, value in (("host", "foreign.example"), ("fallback", True)):
+            for cost in (1, None):
+                with self.subTest(field=field, cost=cost):
+                    self.ledger = Ledger(self.root / f"{field}-{cost}.sqlite3")
+                    self.ledger.set_period(period(), STAMP)
+                    item = work(self.approve(parts))
+                    other = work(self.approve(unrelated), "baseline")
+                    grant = self.claim(parts, item)
+                    record = audited_record(
+                        self.root, parts[0], item, grant,
+                        response={"error": "timeout", field: value},
+                    )
+                    routes = actual_routes(parts, item)
+                    result = file_result(self.root, record)
+                    bill = settlement(grant, routes, cost=cost, result=result)
+                    reply = self.ledger.settle(bill, stamp(3))
+                    self.assertEqual(
+                        (reply["state"], reply["unbounded"]),
+                        ("ambiguous", True) if cost is None else ("failed", False),
+                    )
+                    self.assertEqual(
+                        self.ledger.status("run", stamp(3))["stop_reason"],
+                        "experiment_deviation",
+                    )
+
+                    if cost is None:
+                        self.assert_decision(
+                            self.claim(unrelated, other, 3), "refused", "unreconciled_charge"
+                        )
+                        Path(result["audit"]["path"]).unlink()
+                        final = settlement(grant, routes, result=result)
+                        reconciled = self.ledger.reconcile(final, receipt, stamp(4))
+                        self.assertEqual(
+                            (reconciled["state"], reconciled["charged"]["plan_usd"]),
+                            ("failed", 1),
+                        )
+
+                    self.assert_decision(self.claim(parts, item, 5), "refused", "stopped")
+                    self.assertEqual(self.claim(unrelated, other, 5)["decision"], "granted")
+
+    def test_interruption_with_no_successful_response_can_retry(self) -> None:
+        catalog, metrics, plan, budget, tariff = single_arm_documents()
+        parts = (freeze(catalog, metrics, plan, STAMP), budget, tariff)
+        receipt = self.root / "receipt"
+        receipt.write_text("confirmed charge")
+        for supply_audit in (True, False):
+            with self.subTest(supply_audit=supply_audit):
+                self.ledger = Ledger(self.root / f"interrupted-{supply_audit}.sqlite3")
+                self.ledger.set_period(period(), STAMP)
+                item = work(self.approve(parts))
+                grant = self.claim(parts, item)
+                record = audited_record(
+                    self.root, parts[0], item, grant, response={"error": "interrupted"}
+                )
+                result = file_result(self.root, record)
+                if not supply_audit:
+                    result.pop("audit")
+                routes = actual_routes(parts, item)
+                bill = settlement(grant, routes, status="interrupted", cost=None, result=result)
+                pending = self.ledger.settle(bill, stamp(3))
+                self.assertEqual((pending["state"], pending["unbounded"]), ("ambiguous", False))
+                self.assertIsNone(self.ledger.status("run", stamp(3))["stop_reason"])
+
+                if supply_audit:
+                    Path(result["audit"]["path"]).unlink()
+                final = settlement(grant, routes, status="interrupted", result=result)
+                self.assertEqual(self.ledger.reconcile(final, receipt, stamp(4))["state"], "failed")
+                retry = self.claim(parts, item, 5)
+                self.assertEqual(retry["decision"], "granted")
+                self.assertEqual(retry["retry_of"], grant["run_id"])
 
     def test_reconciling_verified_result_with_lost_audit_releases_global_block(self) -> None:
         for response, state, stop in (

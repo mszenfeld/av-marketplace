@@ -14,9 +14,9 @@ from av_eval import _history_skip_name
 from eval_contract import digest, encode, freeze, loads
 from test_av_eval_adapters import judge_records, save_jsonl
 from test_av_eval_budget import single_arm_documents
-from test_av_eval_contract import CLI, STAMP, inputs
+from test_av_eval_contract import CLI, STAMP, inputs, single_arm_inputs
 from test_av_eval_evidence import save, trial
-from test_av_eval_experiment import proc, telemetry
+from test_av_eval_experiment import KIMI, proc, telemetry
 from test_av_eval_ledger import settlement
 
 
@@ -829,6 +829,23 @@ class ExperimentCliTests(unittest.TestCase):
         self.assertFalse(out.exists())
         self.cli(*command, "--plan", plan)
         self.assertEqual(self.load(out.name)["purpose"], "single_arm")
+
+    def test_freeze_requires_experiments_for_restricted_claude_single_arm(self) -> None:
+        catalog, profile, plan = single_arm_inputs("claude")
+        catalog["cases"][0]["consent"] = "local_only"
+        plan["candidate"]["roles"][0]["requested_model"] = KIMI
+        catalog_path = self.root / "claude-catalog.json"
+        profile_path = self.root / "claude-profile.json"
+        plan_path = self.root / "claude-plan.json"
+        out = self.root / "claude.lock"
+        for path, doc in ((catalog_path, catalog), (profile_path, profile), (plan_path, plan)):
+            path.write_bytes(encode(doc))
+
+        self.cli(
+            "freeze", "--catalog", catalog_path, "--profile", profile_path,
+            "--plan", plan_path, "--out", out, code=2, error="missing_experiment",
+        )
+        self.assertFalse(out.exists())
 
     def test_calibrate_writes_an_unapproved_candidate_and_never_replaces_files(self) -> None:
         out = self.root / "baseline-candidate.json"

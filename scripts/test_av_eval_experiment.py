@@ -175,6 +175,17 @@ class ExperimentTest(unittest.TestCase):
             check(settings)
         self.assert_invalid(error.exception, "same_producer")
 
+    def test_misspelled_review_role_cannot_bypass_producer_check(self) -> None:
+        settings = profile()
+        roles = settings["roles"]
+        del roles["code_review"]
+        roles["code-review"] = roles["executor"].copy()
+        with self.assertRaises(Invalid) as error:
+            check(settings, unattended=True)
+        self.assertEqual(error.exception.issue, {
+            "code": "unknown_role", "field": "experiment.roles.code-review",
+        })
+
     def test_misspelled_agent_override_is_rejected(self) -> None:
         settings = profile()
         settings["agents"]["code-review:chalenger"] = role(OPUS, "anthropic", "claude")
@@ -398,10 +409,10 @@ class AuditTest(unittest.TestCase):
             ("openai-codex/gpt-6-luna", "gpt-6-luna", "openai", "codex"),
         ):
             with self.subTest(selector=selector):
-                settings["roles"]["scout"] = role(selector, producer, route_id)
-                data = telemetry(settings, proc(no_model=True), proc("child", "scout", "root"))
+                settings["roles"]["smol"] = role(selector, producer, route_id)
+                data = telemetry(settings, proc(no_model=True), proc("child", "smol", "root"))
                 data["responses"][0]["model"] = response
-                self.assertEqual(run(settings, ["scout"], data)["quality"], "accepted")
+                self.assertEqual(run(settings, ["smol"], data)["quality"], "accepted")
 
     def test_explicit_root_can_serve_as_the_only_role_in_a_trial(self) -> None:
         settings = profile()

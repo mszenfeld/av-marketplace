@@ -24,6 +24,8 @@ from test_av_eval_contract import STAMP, configured_arm, inputs, single_arm_inpu
 from test_av_eval_evidence import save, trial
 from test_av_eval_experiment import KIMI, NEON, PROOF, SOL, google, profile, role, route
 
+AUTOMATION_CONSENT = dict(PROOF, date=STAMP[:10])
+
 
 def tariff_entry(model: str, **changes: Any) -> dict:
     return {
@@ -243,13 +245,31 @@ class QuoteTests(unittest.TestCase):
         with self.assertRaisesRegex(Invalid, "experiment_mismatch"):
             build_quote(freeze(catalog, metrics, plan, STAMP), budget, tariff, STAMP)
 
+    def test_restricted_work_models_require_experiments_at_pricing(self) -> None:
+        for baseline, candidate in ((NEON, "b"), ("a", KIMI)):
+            with self.subTest(baseline=baseline, candidate=candidate):
+                frozen, budget, tariff = documents(
+                    baseline_model=baseline, candidate_model=candidate
+                )
+                with self.assertRaisesRegex(Invalid, r"missing_experiment: plan\.experiments"):
+                    build_quote(frozen, budget, tariff, STAMP)
+
+    def test_known_moonshot_judge_requires_an_experiment_even_without_provider_prefix(self) -> None:
+        frozen, budget, tariff = documents()
+        model = "k3.2-flash"
+        budget["judging"]["roles"][0]["requested_model"] = model
+        tariff["entries"].append(tariff_entry(model))
+
+        with self.assertRaisesRegex(Invalid, r"missing_experiment: plan\.experiments"):
+            build_quote(frozen, budget, tariff, STAMP)
+
     def test_public_only_routes_and_automation_are_checked_before_pricing(self) -> None:
         for group in ("candidate", "judging"):
             for model, producer, channel in (
                 (NEON, "google", google()),
                 (KIMI, "moonshot", route(
                     "kimi-code", "api.kimi.com", "moonshot", data_scope="public_only",
-                    automation_consent=PROOF,
+                    automation_consent=AUTOMATION_CONSENT,
                 )),
             ):
                 with self.subTest(group=group, model=model):
@@ -273,6 +293,47 @@ class QuoteTests(unittest.TestCase):
                         del experiment["routes"]["restricted"]["automation_consent"]
                         with self.assertRaisesRegex(Invalid, "automation_not_permitted"):
                             build_quote(freeze(catalog, metrics, plan, STAMP), budget, tariff, STAMP)
+
+    def test_pricing_rejects_automation_consent_dated_after_quote(self) -> None:
+        catalog, metrics, plan, budget, tariff = single_arm_documents()
+        entry = plan["experiments"]["candidate"]
+        experiment = entry["profile"]
+        experiment["routes"]["kimi"] = route(
+            "kimi-code", "api.kimi.com", "moonshot", data_scope="public_only",
+            automation_consent=dict(AUTOMATION_CONSENT, date="2026-01-02"),
+        )
+        experiment["roles"]["default"] = role(KIMI, "moonshot", "kimi")
+        plan["candidate"] = configured_arm(experiment, entry["uses"], plan["candidate"])
+        tariff["entries"] = [tariff_entry(KIMI, operator="moonshot")]
+        consent_day = "2026-01-02T00:00:00Z"
+        frozen = freeze(catalog, metrics, plan, consent_day)
+
+        with self.assertRaisesRegex(
+            Invalid, r"automation_not_permitted: experiment\.routes\.kimi\.automation_consent\.date"
+        ):
+            build_quote(frozen, budget, tariff, STAMP)
+
+        quote = build_quote(frozen, budget, tariff, consent_day)
+        self.assertTrue(quote["startable"], quote["refusals"])
+
+    def test_private_cases_reject_public_only_bindings_outside_uses(self) -> None:
+        for group, name in (("roles", "plan"), ("agents", "qa:test-planner")):
+            with self.subTest(group=group):
+                catalog, metrics, plan, budget, tariff = single_arm_documents()
+                catalog["cases"][0]["consent"] = "local_only"
+                experiment = plan["experiments"]["candidate"]["profile"]
+                experiment["routes"]["restricted"] = route(
+                    "kimi-code", "api.kimi.com", "moonshot", data_scope="public_only",
+                    automation_consent=AUTOMATION_CONSENT,
+                )
+
+                # A route without any binding cannot receive case input.
+                quote = build_quote(freeze(catalog, metrics, plan, STAMP), budget, tariff, STAMP)
+                self.assertTrue(quote["startable"], quote["refusals"])
+
+                experiment[group][name] = role(KIMI, "moonshot", "restricted")
+                with self.assertRaisesRegex(Invalid, "private_input"):
+                    build_quote(freeze(catalog, metrics, plan, STAMP), budget, tariff, STAMP)
 
     def test_existing_synthetic_example_quote_and_trial_identities_are_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

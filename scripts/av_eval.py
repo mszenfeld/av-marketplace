@@ -32,8 +32,7 @@ def _freeze(args: argparse.Namespace) -> None:
         for name in ("catalog", "profile", "plan")
     ]
     frozen = freeze(*docs, _now())
-    if "experiments" in frozen:
-        validate_plan(frozen)
+    validate_plan(frozen)
     _write_new_document(args.out, frozen)
 
 

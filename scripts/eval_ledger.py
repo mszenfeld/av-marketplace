@@ -30,18 +30,13 @@ from eval_contract import (
     text,
     timestamp,
 )
-from eval_experiment import replay_audit
+from eval_experiment import leaves_price_unknown, replay_audit
 
 _MONEY = ("api_usd", "plan_usd")
 _USAGE = tuple(key for key in DIMENSIONS if key != "attempts")
 _MAX_USAGE = 10**15
 _PENDING = ("running", "ambiguous")
 _ROUTE = "role model reasoning operator billing_source"
-_PRICE_DEVIATIONS = frozenset({
-    "model_mismatch", "unknown_model", "provider_mismatch", "host_not_allowed",
-    "reasoning_mismatch", "operator_mismatch", "variant_mismatch", "billing_source_mismatch",
-    "fallback", "unexpected_role",
-})
 _STOP_PRIORITY = {
     "experiment_deviation": 0,
     "billing_switched": 1,
@@ -173,9 +168,15 @@ def _audit_deviations(result: dict, experiment: dict, run_id: str) -> list[dict]
     ref = result.get("audit")
     require(ref is not None, field, "missing_audit")
     try:
-        data = Path(ref["path"]).read_bytes()
+        path = Path(ref["path"])
+        data = path.read_bytes() if path.is_file() else None
+        if data is None:
+            # Preserve FileNotFoundError for reconciliation of already verified results.
+            path.stat()
     except (OSError, ValueError) as error:
         raise Invalid("missing_audit", field) from error
+    if data is None:
+        raise Invalid("missing_audit", field)
     require(
         hashlib.sha256(data).hexdigest() == ref["sha256"],
         field + ".sha256", "evidence_mismatch",
@@ -1192,8 +1193,9 @@ class Ledger:
         policy = series["policy"]
         roles = policy["roles"][role_group]
         experiment = policy.get("experiments", {}).get(role_group)
+        completed = status == "completed"
         deviations = None
-        if status == "completed" and experiment is not None:
+        if experiment is not None and result is not None and (completed or "audit" in result):
             try:
                 deviations = _audit_deviations(result, experiment, run_id)
             except Invalid as error:
@@ -1213,12 +1215,16 @@ class Ledger:
                 if deviations is None:
                     raise
 
+        price_deviated = deviations is not None and leaves_price_unknown(
+            deviations, completed=completed
+        )
+        audit_deviated = price_deviated or (completed and bool(deviations))
         routes_unknown = False
-        if roles and (ambiguous or status == "completed"):
+        if roles and (ambiguous or completed):
             reported_roles = {route["role"] for route in routes}
             routes_unknown = any(role["role"] not in reported_roles for role in roles)
         require(
-            ambiguous or status != "completed" or deviations or not routes_unknown,
+            ambiguous or not completed or audit_deviated or not routes_unknown,
             "settlement.routes",
             "unknown_route",
         )
@@ -1234,17 +1240,14 @@ class Ledger:
         unbounded = False
         if ambiguous:
             state = "ambiguous"
-            unbounded = billing or model or routes_unknown or (
-                deviations is not None
-                and any(issue["code"] in _PRICE_DEVIATIONS for issue in deviations)
-            )
-        elif status == "completed" and not (billing or model or deviations):
+            unbounded = billing or model or routes_unknown or price_deviated
+        elif completed and not (billing or model or audit_deviated):
             state = "completed"
         else:
             state = "failed"
         error = settlement["error"]
         stops = (
-            (deviations, "experiment_deviation"),
+            (audit_deviated, "experiment_deviation"),
             (billing, "billing_switched"),
             (model, "model_substituted"),
             (not _fits(charged, reserve), "over_limit"),

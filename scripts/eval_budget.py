@@ -3,7 +3,7 @@
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from copy import deepcopy
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from heapq import heappop, heappush
 from itertools import product
@@ -426,9 +426,12 @@ def build_quote(frozen: dict, budget: dict, tariff: dict, at: str) -> dict:
     }
     limits = _budget_limits(budget, arm_configs)
     judging = budget["judging"]
-    validate_plan(frozen, judging_roles=judging["roles"] if judging is not None else None)
-    entries = _tariff_entries(tariff)
     now = timestamp(at, "at")
+    validate_plan(
+        frozen, as_of=now.astimezone(UTC).date(),
+        judging_roles=judging["roles"] if judging is not None else None,
+    )
+    entries = _tariff_entries(tariff)
     valid_from = timestamp(tariff["valid_from"], "tariff.valid_from")
     valid_to = timestamp(tariff["valid_to"], "tariff.valid_to")
     require(valid_from < valid_to, "tariff.valid_to")

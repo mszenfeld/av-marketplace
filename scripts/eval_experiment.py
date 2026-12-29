@@ -17,6 +17,7 @@ from eval_contract import (
     require,
     strings,
     text,
+    timestamp,
 )
 
 # Inference endpoints only: never send inference credentials to OAuth, discovery,
@@ -79,6 +80,9 @@ _AGENT_ROLES = {
     "frontend-developer:developer": "executor",
     "php-developer:developer": "executor",
 }
+_KNOWN_ROLES = {
+    "default", "smol", "slow", "commit", "judge", *_AGENT_ROLES, *_AGENT_ROLES.values(),
+}
 _BASE_FIELDS = ("edition", "harness_version", "session", "launch", "tools", "frozen_predecessors")
 _RAW_FIELDS = ("processes", "requests", "responses")
 _RESPONSE_SETTINGS = ("model", "reasoning", "host", "operator", "variant", "billing_source", "fallback")
@@ -123,7 +127,7 @@ def validate_endpoint(provider: str, host: str, model: str) -> None:
     require(_allows_model(provider, producer, prefix), "model", "provider_mismatch")
 
 
-def _evidence(value: dict, path: str, *, policy: bool = False) -> None:
+def _evidence(value: dict, path: str, *, policy: bool = False) -> date:
     names = "date source policy" if policy else "date source"
     fields(value, path, names)
     strings(value, path, names)
@@ -134,9 +138,10 @@ def _evidence(value: dict, path: str, *, policy: bool = False) -> None:
     except ValueError as error:
         raise Invalid("invalid_field", path + ".date") from error
     require(parsed.isoformat() == value["date"], path + ".date")
+    return parsed
 
 
-def _route(route: dict, path: str, unattended: bool) -> None:
+def _route(route: dict, path: str, unattended: bool, as_of: date | None) -> None:
     provider = route.get("provider") if isinstance(route, dict) else None
     # The provider policy applies regardless of any profile-supplied flags.
     if unattended and isinstance(provider, str) and provider in _KIMI:
@@ -168,7 +173,10 @@ def _route(route: dict, path: str, unattended: bool) -> None:
     else:
         text(retention, path + ".retention")
     if "automation_consent" in route:
-        _evidence(route["automation_consent"], path + ".automation_consent")
+        consent_path = path + ".automation_consent"
+        consent_date = _evidence(route["automation_consent"], consent_path)
+        require(as_of is None or consent_date <= as_of,
+                consent_path + ".date", "automation_not_permitted")
 
 
 def _agent_binding(profile: dict, agent: str) -> str:
@@ -198,7 +206,7 @@ def _pairs(profile: dict) -> list[tuple[str, str]]:
     return sorted(pairs)
 
 
-def check(profile: dict, *, unattended: bool = False) -> dict:
+def check(profile: dict, *, unattended: bool = False, as_of: date | None = None) -> dict:
     """Validate the experiment, including restrictions that apply to every configured route."""
     document(profile, "experiment")
     fields(profile, "experiment", "kind schema_version experiment_id edition harness_version "
@@ -217,7 +225,7 @@ def check(profile: dict, *, unattended: bool = False) -> dict:
     routes = profile["routes"]
     for name, route in routes.items():
         text(name, "experiment.routes")
-        _route(route, f"experiment.routes.{name}", unattended)
+        _route(route, f"experiment.routes.{name}", unattended, as_of)
 
     producers = {}
     for group in ("roles", "agents"):
@@ -227,6 +235,8 @@ def check(profile: dict, *, unattended: bool = False) -> dict:
             if group == "agents":
                 require(name in _AGENT_ROLES, path, "unknown_agent")
                 require(name not in profile["roles"], "experiment.agents", "duplicate_id")
+            else:
+                require(name in _KNOWN_ROLES, path, "unknown_role")
             fields(setting, path, "model reasoning producer route")
             strings(setting, path, "model reasoning producer route")
             route = routes.get(setting["route"])
@@ -343,8 +353,22 @@ def to_arm(
     return arm
 
 
-def validate_plan(frozen: dict, *, judging_roles: list[dict] | None = None) -> None:
-    """Validate experiment policies in a structurally validated frozen plan.
+def _require_unrestricted_roles(roles: list[dict]) -> None:
+    # Legacy selectors can be unqualified and need not be in the model catalog.
+    for role in roles:
+        model = role["requested_model"]
+        require(
+            model.partition("/")[0] not in _PUBLIC_ONLY
+            and _MODELS.get(model.rpartition("/")[2]) != "moonshot",
+            "plan.experiments",
+            "missing_experiment",
+        )
+
+
+def validate_plan(
+    frozen: dict, *, as_of: date | None = None, judging_roles: list[dict] | None = None,
+) -> None:
+    """Validate experiment policies, dating consent against the freeze unless overridden.
 
     At pricing, also bind any model-backed judging configuration to its own policy.
     """
@@ -357,6 +381,11 @@ def validate_plan(frozen: dict, *, judging_roles: list[dict] | None = None) -> N
             "missing_experiment",
         )
     if experiments is None:
+        for arm in arms(frozen):
+            config = frozen["profile"]["baseline"] if arm == "baseline" else frozen[arm]
+            _require_unrestricted_roles(config["roles"])
+        if judging_roles is not None:
+            _require_unrestricted_roles(judging_roles)
         return
 
     private_case = next(
@@ -368,15 +397,19 @@ def validate_plan(frozen: dict, *, judging_roles: list[dict] | None = None) -> N
         ),
         None,
     )
+    if as_of is None:
+        as_of = timestamp(frozen["frozen_at"], "frozen_at").date()
     for name, entry in experiments.items():
         path = f"plan.experiments.{name}"
-        profile = check(entry["profile"], unattended=True)
+        profile = check(entry["profile"], unattended=True, as_of=as_of)
         bindings = resolve_uses(profile, entry["uses"])
         if private_case is not None:
+            # Uses declares expected calls but does not disable other bindings.
             require(
                 all(
-                    profile["routes"][role["route"]]["data_scope"] != "public_only"
-                    for role in bindings.values()
+                    profile["routes"][setting["route"]]["data_scope"] != "public_only"
+                    for group in ("roles", "agents")
+                    for setting in profile[group].values()
                 ),
                 private_case,
                 "private_input",
@@ -602,6 +635,17 @@ def _deviations(profile: dict, bindings: dict[str, dict], telemetry: dict) -> li
         if left in producers and right in producers and producers[left] & producers[right]:
             deviations.append({"code": "same_producer", "field": f"experiment.{left}/{right}"})
     return deviations
+
+
+_PRICE_NEUTRAL = frozenset({"same_producer"})
+_INCOMPLETE_PRICE_NEUTRAL = _PRICE_NEUTRAL | {"missing_request", "missing_response"}
+
+
+def leaves_price_unknown(deviations: list[dict], *, completed: bool) -> bool:
+    """Treat new deviations as price-relevant unless explicitly exempted."""
+    # An interrupted run may never make a planned request or receive its response.
+    neutral = _PRICE_NEUTRAL if completed else _INCOMPLETE_PRICE_NEUTRAL
+    return any(issue["code"] not in neutral for issue in deviations)
 
 
 def audit(profile: dict, uses: list[str], telemetry: dict, *, run_id: str, attempt_id: str) -> dict:
