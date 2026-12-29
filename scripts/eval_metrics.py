@@ -70,6 +70,17 @@ def _ratio(total: Decimal, count: int, n: int, expected: int, zero: str) -> dict
     return dict(result, numerator=total, denominator=count)
 
 
+def unit_wait(group: list[dict]) -> Decimal | None:
+    if group and group[-1]["execution_status"] == "completed":
+        return duration(group[0].get("started_at"), group[-1].get("visible_at"))
+
+    return None
+
+
+def unit_unfinished(group: list[dict]) -> bool:
+    return not group or any(row["execution_status"] != "completed" for row in group)
+
+
 def _bucket(charge: dict) -> tuple:
     return charge["basis"], charge["unit"], charge.get("window", "")
 
@@ -169,11 +180,7 @@ def summarize(attempts: list[dict], metric_profile: dict) -> dict:
         "unfinished_units": sum(r["execution_status"] != "completed" for r in final),
     }
     minimum = metric_profile.get("p95_min_n", 20)
-    waits = [
-        duration(group[0].get("started_at"), group[-1].get("visible_at"))
-        for group in groups.values()
-        if group[-1]["execution_status"] == "completed"
-    ]
+    waits = [unit_wait(group) for group in groups.values()]
     elapsed = [duration(row.get("started_at"), row.get("ended_at")) for row in work]
     times = {
         "wait_s": distribution(
@@ -191,6 +198,10 @@ def summarize(attempts: list[dict], metric_profile: dict) -> dict:
     metrics = dict(
         success_rate=_ratio(
             Decimal(successes), assessed, assessed, len(final), "no_assessment"
+        ),
+        unfinished_rate=_ratio(
+            Decimal(sum(unit_unfinished(group) for group in groups.values())),
+            len(groups), len(groups), len(groups), "no_units",
         ),
         **times,
     )

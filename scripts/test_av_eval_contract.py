@@ -6,7 +6,7 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
-from eval_contract import Invalid, arms, digest, freeze, loads, validate_frozen
+from eval_contract import Invalid, arms, case_sha256, digest, freeze, loads, validate_frozen
 from eval_experiment import to_arm, validate_plan
 from test_av_eval_experiment import NEON, google, role
 from test_av_eval_experiment import profile as experiment_profile
@@ -157,6 +157,19 @@ def single_arm_inputs(edition: str = "omp") -> tuple[dict, dict, dict]:
     return catalog, profile, plan
 
 
+def tester_execution_inputs() -> tuple[dict, dict, dict]:
+    catalog, profile, plan = single_arm_inputs()
+    target = "qa-scenario:fe-tester"
+    profile["metric_profiles"][target] = profile["metric_profiles"].pop("quality")
+    plan.update(metric_profile_id=target, execution={"agent": "qa:fe-tester", "mode": "automated"})
+    experiment = plan["experiments"]["candidate"]
+    settings = experiment["profile"]
+    settings["roles"]["tester"] = settings["roles"]["default"]
+    experiment["uses"] = ["tester"]
+    plan["candidate"] = configured_arm(settings, experiment["uses"], plan["candidate"])
+    return catalog, profile, plan
+
+
 def role_comparison_inputs(name: str = "plan") -> tuple[dict, dict, dict]:
     catalog, profile, plan = inputs()
     baseline = experiment_profile()
@@ -249,7 +262,7 @@ class FreezeTests(unittest.TestCase):
             freeze(catalog, profile, plan, STAMP)
 
         catalog, profile, plan = single_arm_inputs()
-        catalog["families"][0]["split"] = plan["split"] = "holdout"
+        catalog["families"][0]["split"] = plan["split"] = "work"
         with self.assertRaisesRegex(Invalid, "split_conflict"):
             freeze(catalog, profile, plan, STAMP)
 
@@ -258,6 +271,80 @@ class FreezeTests(unittest.TestCase):
         catalog["cases"].append(dict(catalog["cases"][0], case_id="extra"))
         with self.assertRaisesRegex(Invalid, "plan.scope"):
             freeze(catalog, profile, plan, STAMP)
+
+    def test_holdout_binds_the_gates_to_a_single_arm_frozen_plan(self) -> None:
+        catalog, profile, plan = single_arm_inputs()
+        catalog["families"][0]["split"] = plan["split"] = "holdout"
+        plan["baseline_gates_sha256"] = digest("gates")
+        frozen = freeze(catalog, profile, plan, STAMP)
+        validate_frozen(frozen)
+        self.assertEqual(frozen["split"], "holdout")
+        frozen["baseline_gates_sha256"] = digest("different gates")
+        with self.assertRaisesRegex(Invalid, "plan_mismatch"):
+            validate_frozen(frozen)
+
+    def test_freeze_rejects_an_execution_agent_that_does_not_match_the_target(self) -> None:
+        catalog, profile, plan = tester_execution_inputs()
+        plan["execution"]["agent"] = "qa:be-tester"
+        with self.assertRaisesRegex(Invalid, r"target_mismatch: plan\.execution\.agent"):
+            freeze(catalog, profile, plan, STAMP)
+
+    def test_freeze_identifies_workflows_without_a_single_target_agent(self) -> None:
+        for target, agent in (
+            ("code-review-omp:code-review", "code-review-omp:code-review"),
+            ("delivery-scenario:delivery", "delivery-scenario:delivery"),
+            ("fix-hidden-tests:fix", "code-review:fix"),
+        ):
+            with self.subTest(target=target):
+                catalog, profile, plan = single_arm_inputs()
+                profile["metric_profiles"][target] = profile["metric_profiles"].pop("quality")
+                plan.update(metric_profile_id=target, execution={"agent": agent, "mode": "manual"})
+                experiment = plan["experiments"]["candidate"]
+                experiment["uses"] = list(experiment["profile"]["roles"])
+                plan["candidate"] = configured_arm(experiment["profile"], experiment["uses"], plan["candidate"])
+
+                with self.assertRaisesRegex(Invalid, r"^unsupported_target: plan\.execution\.agent$"):
+                    freeze(catalog, profile, plan, STAMP)
+
+    def test_execution_requires_an_experiment_that_uses_the_target_role(self) -> None:
+        catalog, profile, plan = tester_execution_inputs()
+        frozen = freeze(catalog, profile, plan, STAMP)
+        del frozen["experiments"]
+        with self.assertRaisesRegex(Invalid, r"missing_experiment: plan\.experiments"):
+            validate_plan(frozen)
+
+        experiment = plan["experiments"]["candidate"]
+        experiment["uses"] = ["default"]
+        plan["candidate"] = configured_arm(experiment["profile"], experiment["uses"], plan["candidate"])
+        frozen = freeze(catalog, profile, plan, STAMP)
+        with self.assertRaisesRegex(Invalid, r"target_mismatch: plan\.experiments\.candidate\.uses"):
+            validate_plan(frozen)
+
+    def test_unfinished_rate_has_a_fixed_blocking_metric_definition(self) -> None:
+        for key, value in (
+            ("category", "time"), ("direction", "higher"),
+            ("unit", "count"), ("aggregation", "sum"),
+        ):
+            with self.subTest(key=key):
+                catalog, profile, plan = single_arm_inputs()
+                spec = dict(category="quality", direction="lower", unit="fraction")
+                profile["metric_profiles"]["quality"]["metrics"]["unfinished_rate"] = spec
+                validate_frozen(freeze(catalog, profile, plan, STAMP))
+                spec[key] = value
+                with self.assertRaisesRegex(Invalid, "unfinished_rate"):
+                    freeze(catalog, profile, plan, STAMP)
+
+    def test_case_identity_ignores_selection_but_binds_input_and_evaluation_conditions(self) -> None:
+        case, = freeze(*single_arm_inputs(), STAMP)["cases"]
+        reference = case_sha256(case)
+        self.assertEqual(case_sha256(dict(case, repetition_ids=["8"], scope="informational")), reference)
+        for key, value in (
+            ("input_sha256", digest("different input")), ("initial_sha", "b" * 40),
+            ("family_id", "other"), ("task_id", "other"), ("tools", []),
+            ("limits", {"seconds": 2}), ("expected", "different result"),
+        ):
+            with self.subTest(key=key):
+                self.assertNotEqual(case_sha256(case | {key: value}), reference)
 
     def test_role_changes_model_and_reasoning_or_agent_override(self) -> None:
         for name in ("plan", "qa:test-planner"):

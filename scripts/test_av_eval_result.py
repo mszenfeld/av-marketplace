@@ -8,7 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from eval_budget import build_quote
-from eval_contract import Invalid, freeze
+from eval_contract import Invalid, case_sha256, digest, freeze
 from eval_ledger import Ledger
 from eval_result import build_candidate, build_result
 from test_av_eval_budget import single_arm_documents, tariff_entry
@@ -18,9 +18,11 @@ from test_av_eval_contract import (
     configured_arm,
     inputs,
     role_comparison_inputs,
+    single_arm_inputs,
+    tester_execution_inputs,
 )
 from test_av_eval_evidence import save, trial
-from test_av_eval_experiment import KIMI, role, route
+from test_av_eval_experiment import KIMI, proc, role, route, telemetry
 from test_av_eval_ledger import (
     actual_routes,
     audit_bundle,
@@ -100,6 +102,138 @@ class BaselineCandidateTests(unittest.TestCase):
         self.assertEqual(result["costs"][0]["total"], 3)
         with self.assertRaisesRegex(Invalid, "single_arm"):
             build_result(bundle, self.roots, None)
+
+    def test_candidate_work_cost_keeps_quota_windows_separate(self) -> None:
+        frozen = freeze(*single_arm_inputs(), STAMP)
+        record = audited_record(
+            self.root, frozen, {"stage": "candidate", "arm": "candidate", "repetition_ids": ["1"]},
+            {"run_id": "quota"},
+        )
+        charge, = record["charges"]
+        record["charges"] = [
+            dict(charge, charge_id=f"quota-{window}", basis="quota", unit="percent", window=window, amount=amount)
+            for window, amount in (("5h", 10), ("week", 2))
+        ]
+
+        result = build_candidate(audit_bundle(self.root, frozen, [record]), self.roots)
+        self.assertEqual(result["units"][0]["work_cost"], [
+            {"basis": "quota", "unit": "percent", "window": "5h", "amount": 10},
+            {"basis": "quota", "unit": "percent", "window": "week", "amount": 2},
+        ])
+
+    def test_candidate_keeps_retry_exhaustion_and_unattempted_repetitions_separate(self) -> None:
+        catalog, profile, plan, _, _ = single_arm_documents()
+        catalog["families"][0]["split"] = plan["split"] = "holdout"
+        plan["baseline_gates_sha256"] = digest("gates")
+        plan["cases"][0]["repetition_ids"] = ["12", "1", "3", "2"]
+        frozen = freeze(catalog, profile, plan, STAMP)
+        records = []
+        for rep, starts, statuses in (
+            ("1", (1, 4), ("timeout", "completed")),
+            ("2", (1, 4), ("timeout", "timeout")),
+            ("3", (1,), ("timeout",)),
+        ):
+            previous = None
+            for index, (start, status) in enumerate(zip(starts, statuses), 1):
+                key = f"{rep}-{index}"
+                record = audited_record(
+                    self.root, frozen, {"stage": "candidate", "arm": "candidate",
+                                        "repetition_ids": [rep]},
+                    {"run_id": key}, start=start,
+                )
+                record.update(execution_status=status, retry_of=previous)
+                if status != "completed":
+                    record["visible_at"] = None
+                    for proof in ("output", "judgment"):
+                        del record["evidence"][proof]
+                records.append(record)
+                previous = record["attempt_id"]
+
+        result = build_candidate(audit_bundle(self.root, frozen, records), self.roots)
+        self.assertEqual(result["metric_profile_id"], frozen["metric_profile_id"])
+        self.assertEqual(result["metric_profile"], frozen["metric_profile"])
+        self.assertEqual(result["stop"], frozen["stop"])
+        self.assertEqual(result["baseline_gates_sha256"], plan["baseline_gates_sha256"])
+        self.assertEqual(result["cases"][0]["case_sha256"], case_sha256(frozen["cases"][0]))
+        self.assertEqual((result["split"], result["started_at"], result["ended_at"]),
+                         ("holdout", STAMP, stamp(10)))
+        self.assertEqual([
+            (u["repetition_id"], u["outcome"], u["unfinished"], u["attempt_count"], u["exhausted"])
+            for u in result["units"]
+        ], [
+            ("1", "success", True, 2, False), ("2", "unknown", True, 2, True),
+            ("3", "unknown", True, 1, False), ("12", "unknown", True, 0, False),
+        ])
+        self.assertEqual(result["units"][0]["wait_s"], 5)
+        self.assertEqual(result["units"][0]["work_cost"], [
+            {"basis": "tariff", "unit": "USD", "amount": 2},
+        ])
+
+    def _execution_candidate(
+        self, frozen: dict, raw: dict, *, run_id: str = "tester", status: str = "completed",
+    ) -> dict:
+        record = audited_record(
+            self.root, frozen, {"stage": "candidate", "arm": "candidate",
+                                "repetition_ids": ["1"]},
+            {"run_id": run_id}, raw=raw,
+        )
+        if status != "completed":
+            record.update(execution_status=status, visible_at=None)
+            for proof in ("output", "judgment"):
+                del record["evidence"][proof]
+
+        result = build_candidate(audit_bundle(self.root, frozen, [record]), self.roots)
+        unit, = result["units"]
+        return unit
+
+    def test_candidate_uses_exact_audited_agent_and_launch_mode(self) -> None:
+        catalog, profile, plan = tester_execution_inputs()
+        settings = plan["experiments"]["candidate"]["profile"]
+        frozen = freeze(catalog, profile, plan, STAMP)
+        for agent, mode, outcome in (
+            ("qa:fe-tester", "automated", "success"),
+            ("qa:be-tester", "automated", "unknown"),
+            ("qa:fe-tester", "manual", "unknown"),
+        ):
+            with self.subTest(agent=agent, mode=mode):
+                raw = telemetry(settings, proc(agent="tester"))
+                raw["processes"][0]["agent"] = agent
+                raw["execution_mode"] = mode
+                del raw["responses"][0]["error"]
+                run_id = f"{agent}-{mode}".replace(":", "-")
+                unit = self._execution_candidate(frozen, raw, run_id=run_id)
+                self.assertEqual(unit["outcome"], outcome)
+                self.assertEqual(unit["disqualified"], outcome == "unknown")
+                if outcome == "success":
+                    self.assertEqual(unit["execution"], plan["execution"])
+
+    def test_completed_attempt_requires_a_response_from_the_exact_agent(self) -> None:
+        catalog, profile, plan = tester_execution_inputs()
+        experiment = plan["experiments"]["candidate"]
+        settings = experiment["profile"]
+        settings["session"] = "tester"
+        plan["candidate"] = configured_arm(settings, experiment["uses"], plan["candidate"])
+        frozen = freeze(catalog, profile, plan, STAMP)
+
+        # The session answers using the tester role; the target agent does not.
+        raw = telemetry(settings, proc(), proc("child", "qa:fe-tester", "root", no_model=True))
+        raw["execution_mode"] = "automated"
+        unit = self._execution_candidate(frozen, raw)
+        self.assertEqual((unit["outcome"], unit["disqualified"]), ("unknown", True))
+
+    def test_exhausted_timeout_without_a_response_is_not_disqualified(self) -> None:
+        catalog, profile, plan = tester_execution_inputs()
+        plan["stop"]["max_attempts_per_repetition"] = 1
+        settings = plan["experiments"]["candidate"]["profile"]
+        frozen = freeze(catalog, profile, plan, STAMP)
+        raw = telemetry(settings, proc(agent="tester"))
+        raw["processes"][0]["agent"] = "qa:fe-tester"
+        raw["execution_mode"] = "automated"
+        raw["responses"].clear()
+
+        unit = self._execution_candidate(frozen, raw, status="timeout")
+        self.assertEqual((unit["outcome"], unit["exhausted"], unit["disqualified"]), ("unknown", True, False))
+        self.assertEqual(unit["execution"], plan["execution"])
 
     def test_single_arm_requires_consent_and_a_limit_before_any_grant(self) -> None:
         catalog, metrics, plan, budget, tariff = single_arm_documents()

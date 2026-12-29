@@ -9,17 +9,27 @@ from eval_contract import (
     ARMS,
     Invalid,
     arms,
+    case_sha256,
     digest,
     document,
     loads,
+    repetition_order,
     require,
     timestamp,
     validate_bundle,
     validate_frozen,
 )
 from eval_evidence import attempt_facts, load_evidence, proof_key, reconcile, unit
-from eval_experiment import experiment_sha256, replay_audit, validate_plan
-from eval_metrics import cost_totals, duration, measure, summarize, unavailable
+from eval_experiment import audited_execution, experiment_sha256, replay_audit, validate_plan
+from eval_metrics import (
+    cost_totals,
+    duration,
+    measure,
+    summarize,
+    unavailable,
+    unit_unfinished,
+    unit_wait,
+)
 
 
 def _matrix(plan: dict) -> dict:
@@ -34,7 +44,9 @@ def _matrix(plan: dict) -> dict:
     }
 
 
-def _check_audit(row: dict, experiment: dict, roots: dict[str, Path]) -> None:
+def _check_audit(
+    row: dict, experiment: dict, roots: dict[str, Path], execution: dict | None,
+) -> None:
     try:
         ref = row["evidence"].get("audit")
         require(ref is not None, "evidence.audit", "missing_audit")
@@ -52,9 +64,22 @@ def _check_audit(row: dict, experiment: dict, roots: dict[str, Path]) -> None:
         row["issues"].append(dict(error.issue, proof="audit"))
         return
 
-    row["audit_status"] = checked["quality"]
-    if checked["deviations"]:
-        row["experiment_deviations"] = checked["deviations"]
+    completed = row["execution_status"] == "completed"
+    deviations = checked["deviations"]
+    if not completed:
+        # A timed-out process is not expected to return every requested response.
+        deviations = [d for d in deviations if d["code"] not in ("missing_request", "missing_response")]
+    if execution is not None:
+        try:
+            row["execution"] = audited_execution(
+                experiment["profile"], checked, execution, completed=completed,
+            )
+        except Invalid as error:
+            deviations = [*deviations, error.issue]
+
+    row["audit_status"] = "disqualified" if deviations else "accepted"
+    if deviations:
+        row["experiment_deviations"] = deviations
         row["attempt_verdict"] = "disqualified"
         row["issues"].append({"code": "experiment_deviation", "field": "evidence.audit"})
 
@@ -78,8 +103,9 @@ def _check_attempt(
         "plan_mismatch",
     )
     experiment = plan.get("experiments", {}).get(row["arm"])
-    if row["execution_status"] == "completed" and experiment is not None:
-        _check_audit(row, experiment, roots)
+    execution = plan.get("execution")
+    if experiment is not None and (row["execution_status"] == "completed" or execution is not None):
+        _check_audit(row, experiment, roots, execution)
         if row["issues"]:
             row["functional_outcome"] = "unknown"
 
@@ -574,8 +600,46 @@ def _decide(entry: dict) -> None:
                 )
 
 
+def _candidate_units(plan: dict, attempts: list[dict]) -> tuple[list[dict], list[dict]]:
+    groups = defaultdict(list)
+    for row in attempts:
+        groups[unit(row)[2:]].append(row)
+    cases, units = [], []
+    maximum = plan["stop"]["max_attempts_per_repetition"]
+    for case in plan["cases"]:
+        ids = sorted(case["repetition_ids"], key=repetition_order)
+        public = {key: case[key] for key in ("case_id", "case_version", "family_id", "input_sha256")}
+        cases.append(dict(public, case_sha256=case_sha256(case), repetition_ids=ids))
+        for rep in ids:
+            group = groups.get((case["case_id"], case["case_version"], rep), [])
+            last = group[-1] if group else None
+            units.append({
+                "case_id": case["case_id"], "case_version": case["case_version"],
+                "repetition_id": rep,
+                "outcome": last["functional_outcome"] if last else "unknown",
+                "unfinished": unit_unfinished(group),
+                "disqualified": any(row.get("audit_status") == "disqualified" for row in group),
+                "attempt_count": len(group),
+                "exhausted": (
+                    last is not None and len(group) == maximum
+                    and last["execution_status"] != "completed" and last["ended_at"] is not None
+                ),
+                "execution": last.get("execution") if last else None,
+                "wait_s": unit_wait(group),
+                "work_cost": [
+                    {
+                        "basis": cost["basis"], "unit": cost["unit"], "amount": cost["scopes"]["work"],
+                        **({"window": cost["window"]} if cost["window"] else {}),
+                    }
+                    for cost in cost_totals(group) if "work" in cost["scopes"]
+                ],
+            })
+
+    return cases, units
+
+
 def build_candidate(bundle: dict, roots: dict[str, Path]) -> dict:
-    """Summarize one calibration series without approving it as a baseline."""
+    """Summarize one single-arm series without approving it as a baseline."""
     validate_bundle(bundle)
     require(len(bundle["series"]) == 1, "bundle.series")
     entry = _collect(bundle["series"][0], roots, None, None, calibration=True)
@@ -585,15 +649,12 @@ def build_candidate(bundle: dict, roots: dict[str, Path]) -> dict:
     planned = [row for row in rows if row["scope"] == "required"]
     summary = summarize(planned, profile)
     reliability = summary["counts"]
-    disqualified = [
-        unit(row) for row in planned if row.get("audit_status") == "disqualified"
-    ]
+    disqualified = {unit(row) for row in planned if row.get("audit_status") == "disqualified"}
     reliability["disqualified"] = len(disqualified)
     quality = summary
     if disqualified:
         # Exclude the whole unit, including any earlier retries, from the quality sample.
-        excluded = set(disqualified)
-        accepted = [row for row in planned if unit(row) not in excluded]
+        accepted = [row for row in planned if unit(row) not in disqualified]
         quality = summarize(accepted, profile)
 
     expected = _required_repetitions(plan)
@@ -605,6 +666,7 @@ def build_candidate(bundle: dict, roots: dict[str, Path]) -> dict:
         metrics[key] = metric
 
     missing = execution["missing_required"]
+    cases, units = _candidate_units(plan, planned)
     candidate = {
         "kind": "baseline_candidate",
         "schema_version": 1,
@@ -615,6 +677,17 @@ def build_candidate(bundle: dict, roots: dict[str, Path]) -> dict:
         "plan_sha256": plan["plan_sha256"],
         "profile": plan["profile"],
         "candidate": plan["candidate"],
+        "metric_profile_id": plan["metric_profile_id"],
+        "metric_profile": profile,
+        "split": plan["split"],
+        "stop": plan["stop"],
+        "execution": plan.get("execution"),
+        "frozen_at": plan["frozen_at"],
+        "started_at": execution["started_at"],
+        "ended_at": execution["ended_at"],
+        "baseline_gates_sha256": plan.get("baseline_gates_sha256"),
+        "cases": cases,
+        "units": units,
         "metrics": metrics,
         "attempts": len(rows),
         "reliability": reliability,
