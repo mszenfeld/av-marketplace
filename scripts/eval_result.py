@@ -205,7 +205,12 @@ def distinct_rows(rows: list[dict]) -> tuple[list[dict], list[dict]]:
     return rows, issues
 
 
-def _collect(series: dict, roots: dict, profile: dict | None) -> dict:
+def _collect(
+    series: dict,
+    roots: dict[str, Path],
+    profile: dict | None,
+    control_profile: dict | None,
+) -> dict:
     sid = series["series_id"]
     issues, rows = [], []
     plan = None
@@ -218,6 +223,8 @@ def _collect(series: dict, roots: dict, profile: dict | None) -> dict:
             issues.append(error.issue)
     else:
         issues.append({"code": "missing_field", "field": "series.frozen_plan"})
+    if plan and plan["purpose"] == "claude_control":
+        profile = control_profile
     if profile is None:
         issues.append({"code": "missing_baseline", "field": "profile"})
     elif plan:
@@ -508,10 +515,17 @@ def _decide(entry: dict) -> None:
                 )
 
 
-def build_result(bundle: dict, roots: dict[str, Path], profile: dict | None) -> dict:
+def build_result(
+    bundle: dict,
+    roots: dict[str, Path],
+    profile: dict | None,
+    control_profile: dict | None = None,
+) -> dict:
+    """Build decisions against the approved profile for each series purpose."""
+
     validate_bundle(bundle)
     series = [
-        _collect(item, roots, profile)
+        _collect(item, roots, profile, control_profile)
         for item in sorted(bundle["series"], key=lambda s: s["series_id"])
     ]
     _cross_checks(series)

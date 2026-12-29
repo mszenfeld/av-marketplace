@@ -4,3 +4,84 @@ version = 1
 fix = "approve"
 mutations = "deny"
 start_services = "ask"
+
+[env.targets]
+# Rendered evaluation reports, docs/evaluations.md:25-60 (Try the contract). No other committed file names a port
+# for them: env.services.up binds this one, so change it in both places.
+reports = "http://127.0.0.1:8127"
+
+[env.services]
+# scripts/av_eval_report_examples.py:406-407 writes <name>/report/, and scripts/av_eval.py:147 puts report.html there.
+health = ["reports:/examples/improvement/report/report.html"]
+# Builds the pages in a temporary directory with the two generators from docs/evaluations.md:31 and 42 and serves
+# them with the evidence files they link to (docs/evaluations.md:57-58). The loopback server follows
+# plugins/code-review/skills/overview-format/scripts/overview.py:1325-1336; it builds the pages again on the
+# first request after a change to scripts/*.py.
+up = '''
+set -eu
+port=8127
+work="${TMPDIR:-/tmp}/avh-127-eval-reports"
+# Replace a server that an interrupted run left behind.
+if pid=$(cat "$work/server.pid" 2>/dev/null); then
+  case "$(ps -ww -p "$pid" -o command= 2>/dev/null)" in *"$work/serve.py"*) kill "$pid" ;; esac
+fi
+rm -rf "$work"
+mkdir -m 700 "$work"
+cat >"$work/serve.py" <<'PY'
+import shutil
+import subprocess
+import sys
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Lock
+
+scripts, work, port = Path.cwd() / "scripts", Path(sys.argv[1]), int(sys.argv[2])
+site, lock, built = work / "site", Lock(), 0
+
+
+def refresh():
+    """Build both example sets again whenever a script has changed."""
+    global built
+    newest = max(path.stat().st_mtime_ns for path in scripts.glob("*.py"))
+    if newest == built:
+        return
+    shutil.rmtree(site, ignore_errors=True)
+    for name, script in (("examples", "av_eval_report_examples.py"), ("demo", "av_eval_examples.py")):
+        subprocess.run([sys.executable, "-B", scripts / script, "--out", site / name], check=True)
+    built = newest
+
+
+class Pages(SimpleHTTPRequestHandler):
+    extensions_map = SimpleHTTPRequestHandler.extensions_map | dict.fromkeys(
+        (".json", ".sha256"), "text/plain; charset=utf-8")
+
+    def do_GET(self):
+        with lock:
+            try:
+                refresh()
+            except subprocess.CalledProcessError:
+                self.send_error(500, "The reports did not build; see server.log")
+            else:
+                super().do_GET()
+
+
+refresh()
+ThreadingHTTPServer(("127.0.0.1", port), partial(Pages, directory=site)).serve_forever()
+PY
+nohup python3 -B "$work/serve.py" "$work" "$port" >"$work/server.log" 2>&1 &
+pid=$!
+echo "$pid" >"$work/server.pid"
+until curl -fs -o /dev/null "http://127.0.0.1:$port/demo/report/report.html"; do
+  kill -0 "$pid" 2>/dev/null || { cat "$work/server.log" >&2; exit 1; }
+  sleep 1
+done
+'''
+# Stops only the server that env.services.up started and deletes its output, a throwaway directory as in
+# docs/evaluations.md:27-30.
+down = '''
+work="${TMPDIR:-/tmp}/avh-127-eval-reports"
+pid=$(cat "$work/server.pid" 2>/dev/null) || exit 0
+case "$(ps -ww -p "$pid" -o command= 2>/dev/null)" in *"$work/serve.py"*) kill "$pid" ;; esac
+rm -rf "$work"
+'''

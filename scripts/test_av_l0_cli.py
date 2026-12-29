@@ -60,8 +60,12 @@ MUTATIONS = (
 def git(repo: Path, *args: str) -> str:
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    # Background repacking races with local clones of the seed repository.
     return subprocess.run(
-        ["git", "-c", "user.name=L0", "-c", "user.email=l0@example.invalid", *args],
+        [
+            "git", "-c", "user.name=L0", "-c", "user.email=l0@example.invalid",
+            "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args,
+        ],
         cwd=repo, env=env, check=True, capture_output=True, text=True,
     ).stdout.strip()
 
@@ -299,6 +303,11 @@ class CliTests(unittest.TestCase):
         series, = read_json(out / "result.json")["series"]
         self.assertEqual(series["verdict"], "PASS")
         self.assertEqual(read_json(out / "l0.json")["outcome"], "FAIL")
+        for name in ("report.html", "summary.txt"):
+            view = (out / name).read_text()
+            self.assertIn("Do poprawy · Tylko test wstępny", view)
+            self.assertIn(f"Nieudane kontrole: {FALSE_ALARM}", view)
+            self.assertNotIn("W tym zakresie nic nie blokuje.", view)
         for arm in ("baseline", "candidate"):
             prefix = f"{FALSE_ALARM} ({arm}): {FALSE_ALARM}.error.json: expected "
             line, = [line.strip() for line in text.splitlines() if line.strip().startswith(prefix)]

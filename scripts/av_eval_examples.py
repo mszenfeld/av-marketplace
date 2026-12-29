@@ -15,7 +15,8 @@ def _time(seconds: int) -> str:
     return f"2026-01-02T00:00:{seconds:02d}Z"
 
 
-def _save(root: Path, name: str, data: object) -> dict:
+def save(root: Path, name: str, data: object) -> dict:
+    """Save canonical JSON once and return its evidence reference."""
     body = encode(data)
     path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -160,7 +161,7 @@ def _trial(
         "ended_at": _time(end),
         "amount": amount,
     }
-    execution = _save(root, aid + ".run.json", run)
+    execution = save(root, aid + ".run.json", run)
     if name == "reused-evidence" and arm == "candidate" and rep == 2:
         original = f"{name}/candidate-1.run.json"
         execution = {
@@ -171,10 +172,10 @@ def _trial(
     proof = {"input": material, "execution": execution}
     completed = status in ("success", "failure")
     if completed:
-        proof["output"] = _save(
+        proof["output"] = save(
             root, aid + ".out.json", {"detected": status == "success"}
         )
-        proof["judgment"] = _save(
+        proof["judgment"] = save(
             root,
             aid + ".grade.json",
             {
@@ -233,11 +234,12 @@ def _trial(
         "execution_status": "completed" if completed else status,
     }
     return dict(
-        adapter="native", consent="public", **_save(root, aid + ".json", attempt)
+        adapter="native", consent="public", **save(root, aid + ".json", attempt)
     )
 
 
-def _budget_examples(root: Path, lock: dict) -> None:
+def budget_examples(root: Path, lock: dict) -> None:
+    """Write synthetic pricing inputs for the models in the frozen plan."""
     baseline, candidate = lock["profile"]["baseline"], lock["candidate"]
     judge = {
         "grader_version": candidate["grader_version"],
@@ -252,7 +254,7 @@ def _budget_examples(root: Path, lock: dict) -> None:
     }
     configs = {"baseline": baseline, "candidate": candidate, "judge": judge}
     for name, config in configs.items():
-        _save(root, name + ".json", config)
+        save(root, name + ".json", config)
 
     start, end = "2000-01-01T00:00:00Z", "2100-01-01T00:00:00Z"
     entries = []
@@ -275,7 +277,7 @@ def _budget_examples(root: Path, lock: dict) -> None:
                     "source": "synthetic example",
                 }
             entries.append(entry)
-    _save(
+    save(
         root,
         "tariff.json",
         {
@@ -302,7 +304,7 @@ def _budget_examples(root: Path, lock: dict) -> None:
         "auto_top_up": False,
     }
     limits = dict.fromkeys(DIMENSIONS, 100_000_000) | {"api_usd": 20, "plan_usd": 60}
-    _save(
+    save(
         root,
         "budget.json",
         {
@@ -319,7 +321,7 @@ def _budget_examples(root: Path, lock: dict) -> None:
             "human_s": {"trial": 10, "judging": 5},
         },
     )
-    _save(
+    save(
         root,
         "period.json",
         {
@@ -342,12 +344,12 @@ def _series(
     plan = _plan(profile, name, count)
     lock = freeze(catalog, profile, plan, "2026-01-01T00:00:00Z")
     if name == "improvement":
-        _save(root, "plan.json", plan)
-        _budget_examples(root, lock)
+        save(root, "plan.json", plan)
+        budget_examples(root, lock)
     sources = []
     series = {
         "series_id": name,
-        "frozen_plan": _save(root, name + "/lock.json", lock),
+        "frozen_plan": save(root, name + "/lock.json", lock),
         "sources": sources,
         "git_base_sha": plan["git_base_sha"],
         "candidate_sha": plan["candidate_sha"],
@@ -402,7 +404,7 @@ def _series(
 
 
 def generate(root: Path) -> None:
-    material = _save(root, "input.json", {"fixture": "synthetic defect"})
+    material = save(root, "input.json", {"fixture": "synthetic defect"})
     catalog = {
         "kind": "catalog",
         "schema_version": 1,
@@ -428,8 +430,8 @@ def generate(root: Path) -> None:
         ],
     }
     profile = _profile()
-    _save(root, "catalog.json", catalog)
-    _save(root, "profile.json", profile)
+    save(root, "catalog.json", catalog)
+    save(root, "profile.json", profile)
     names = [
         "improvement",
         "cheaper-regression",
@@ -455,7 +457,7 @@ def generate(root: Path) -> None:
         "synthetic": True,
         "series": [_series(root, name, catalog, profile, material) for name in names],
     }
-    _save(root, "bundle.json", bundle)
+    save(root, "bundle.json", bundle)
     report(root / "bundle.json", root / "profile.json", {"demo": root}, root / "report")
 
 

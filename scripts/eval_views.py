@@ -11,23 +11,10 @@ from eval_budget import DIMENSIONS
 from eval_contract import Invalid, encode
 from eval_evidence import local_path
 
-STYLE = """
-*{box-sizing:border-box} body{margin:0;background:#f4f6fb;color:#14263c;font:16px/1.5 system-ui,sans-serif}
-main{max-width:90rem;margin:auto;padding:2vw} h1,h2,h3{line-height:1.2;overflow-wrap:anywhere}
-h1{font-size:clamp(1.7rem,4vw,3rem);margin:.5em 0} h2{margin-top:0} h3{font-size:1rem}
-section,header{background:white;border:1px solid #d5dfeb;border-radius:12px;padding:clamp(12px,2vw,28px);margin:1rem 0}
-header{border-top:5px solid #126f6b} p{overflow-wrap:anywhere} .scroll{overflow:auto;max-height:32rem}
-table{width:100%;border-spacing:0;font:14px/1.5 system-ui;font-variant-numeric:tabular-nums;text-align:left}
-th,td{padding:9px 12px;border-bottom:1px solid #e1e8f0;vertical-align:top} th{background:#e8eef6;position:sticky;top:0;white-space:nowrap}
-tr:nth-child(even){background:#f7f9fd} td{min-width:5rem;overflow-wrap:anywhere} tr:hover{background:#effaf8}
-a{color:#075b94} strong{color:#105c5b} summary{cursor:pointer;font-weight:600;margin:1rem 0}
-.pass{color:#006750}.fail{color:#a62315}.incomplete{color:#805100}.hash{font:12px/1.4 monospace;min-width:14rem}
-td strong{white-space:nowrap} header td{white-space:nowrap}
-@media(max-width:600px){main{padding:6px}th,td{padding:8px}td{min-width:6rem}td:first-child{min-width:10rem}}
-"""
+_BIDI = str.maketrans("", "", "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 
 
-def _fmt(value: object) -> str:
+def fmt(value: object) -> str:
     if value is None:
         return "—"
     if isinstance(value, Decimal):
@@ -35,21 +22,21 @@ def _fmt(value: object) -> str:
         return raw.rstrip("0").rstrip(".") if "." in raw else raw
     if isinstance(value, (list, dict)):
         value = encode(value).decode()
-    return re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(value))
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(value)).translate(_BIDI)
 
 
 def _value(metric: dict) -> str:
     if metric["state"] == "measured":
-        return _fmt(metric["value"])
+        return fmt(metric["value"])
     why = metric["reason"]
     if why == "no_successes":
         why = "No successes"
-    known = " " + _fmt(metric["value"]) if metric["value"] is not None else ""
+    known = " " + fmt(metric["value"]) if metric["value"] is not None else ""
     return f"{metric['state']}{known} ({why})"
 
 
 def _rate(metric: dict) -> str:
-    return f"{_fmt(metric['numerator'])} / {metric['denominator']} = {_value(metric)}"
+    return f"{fmt(metric['numerator'])} / {metric['denominator']} = {_value(metric)}"
 
 
 def _href(ref: dict, roots: dict, out: Path) -> str | None:
@@ -65,26 +52,17 @@ def _href(ref: dict, roots: dict, out: Path) -> str | None:
 class _Report:
     def __init__(self, *, text_only: bool = False) -> None:
         self.text_only = text_only
-        self.html = (
-            []
-            if text_only
-            else [
-                '<!doctype html><html lang="en"><meta charset="utf-8">',
-                '<meta name="viewport" content="width=device-width, initial-scale=1">',
-                "<title>AV Harness evaluation</title><style>",
-                STYLE,
-                "</style><body><main>",
-            ]
-        )
-        self.lines = []
+        self.html: list[str] = []
+        self.lines: list[str] = []
 
     def title(self, line: str, tag: str = "h2") -> None:
-        self.lines.append(_fmt(line))
+        line = fmt(line)
+        self.lines.append(line)
         if not self.text_only:
             self.html.append(f"<{tag}>{escape(line)}</{tag}>")
 
     def table(
-        self, title: str, headings: str, rows: list, links: dict | None = None
+        self, title: str, headings: str, rows: list, links: list[str | None] | None = None
     ) -> None:
         if not rows:
             return
@@ -92,19 +70,19 @@ class _Report:
         cols = headings.split("|")
         self.lines.append("\t".join(cols))
         if self.text_only:
-            self.lines.extend("\t".join(map(_fmt, row)) for row in rows)
+            self.lines.extend("\t".join(map(fmt, row)) for row in rows)
             return
         self.html.append('<div class="scroll" tabindex="0"><table><thead><tr>')
         self.html.extend(f'<th scope="col">{escape(h)}</th>' for h in cols)
         self.html.append("</tr></thead><tbody>")
-        for row in rows:
-            cells = list(map(_fmt, row))
+        for index, row in enumerate(rows):
+            cells = list(map(fmt, row))
             self.lines.append("\t".join(cells))
             self.html.append("<tr>")
             for i, cell in enumerate(cells):
                 content = escape(cell)
-                if links and i == 1 and links.get(cells[0]):
-                    content = f'<a href="{escape(links[cells[0]])}">{content}</a>'
+                if links and i == 1 and (href := links[index]):
+                    content = f'<a href="{escape(href)}">{content}</a>'
                 if cell in ("PASS", "FAIL", "INCOMPLETE"):
                     content = f'<strong class="{cell.lower()}">{content}</strong>'
                 css = ' class="hash"' if len(cell) >= 40 else ""
@@ -308,8 +286,10 @@ class _Report:
                 for key, m in v["times"].items()
             ],
         )
-        self.html.append("<details><summary>Attempts and evidence</summary>")
         attempts = execution["attempts"]
+        if not attempts:
+            return
+        self.html.append("<details><summary>Attempts and evidence</summary>")
         self.table(
             "Attempts",
             "Variant|Case|Repetition|Attempt|Execution|Model|Functional|Verdict|Observations|Expenses",
@@ -325,7 +305,7 @@ class _Report:
                     r["attempt_verdict"],
                     r["observations"],
                     ", ".join(
-                        f"{_fmt(c['amount'])} {c['unit']} {c['scope']} {c['basis']}"
+                        f"{fmt(c['amount'])} {c['unit']} {c['scope']} {c['basis']}"
                         for c in r["charges"]
                     ),
                 )
@@ -354,7 +334,7 @@ class _Report:
 def render(result: dict, roots: dict[str, Path], out: Path) -> tuple[str, str]:
     view = _Report()
     view.html.append("<header>")
-    view.title("AV Harness evaluation", "h1")
+    view.title("AV Harness evaluation")
     view.title(
         "Synthetic examples · Not release evidence"
         if result["synthetic"]
@@ -377,12 +357,12 @@ def render(result: dict, roots: dict[str, Path], out: Path) -> tuple[str, str]:
     registry = result["evidence"]
     for entry in result["series"]:
         view.series(entry)
-        links, rows = {}, []
+        links, rows = [], []
         for attempt in entry["execution"]["attempts"]:
             for kind, key in sorted(attempt["evidence"].items()):
                 ref = registry[key]
                 label = f"{attempt['attempt_id']} · {kind}"
-                links[label] = _href(ref, roots, out)
+                links.append(_href(ref, roots, out))
                 rows.append(
                     (
                         label,
@@ -394,12 +374,13 @@ def render(result: dict, roots: dict[str, Path], out: Path) -> tuple[str, str]:
                         else "invalid",
                     )
                 )
-        view.html.append("<details><summary>Local evidence files</summary>")
-        view.table(
-            "Evidence", "Attempt and role|File|Selector|SHA-256|Origin", rows, links
-        )
-        view.html.append("</details></section>")
-    view.html.append("</main></body></html>")
+        if rows:
+            view.html.append("<details><summary>Local evidence files</summary>")
+            view.table(
+                "Evidence", "Attempt and role|File|Selector|SHA-256|Origin", rows, links
+            )
+            view.html.append("</details>")
+        view.html.append("</section>")
     return "\n".join(view.lines) + "\n", "".join(view.html)
 
 

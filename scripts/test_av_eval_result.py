@@ -1,3 +1,6 @@
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from copy import deepcopy
@@ -5,8 +8,16 @@ from pathlib import Path
 
 from eval_contract import freeze
 from eval_result import build_result
-from test_av_eval_contract import STAMP, inputs
+from test_av_eval_contract import CLI, STAMP, inputs
 from test_av_eval_evidence import save, trial
+
+
+def _control_inputs() -> tuple[dict, dict, dict]:
+    catalog, profile, plan = inputs()
+    profile["baseline"]["edition"] = plan["candidate"]["edition"] = "claude"
+    plan["purpose"] = "claude_control"
+    plan["rules"][0]["source"]["edition"] = "claude"
+    return catalog, profile, plan
 
 
 class DecisionTests(unittest.TestCase):
@@ -235,18 +246,113 @@ class DecisionTests(unittest.TestCase):
             self.assertEqual(row["verdict"], verdict)
             self.assertEqual(row["change"], "regressed")
 
-    def test_control_and_informational_scope(self) -> None:
-        self.profile["baseline"]["edition"] = self.plan["candidate"]["edition"] = (
-            "claude"
+    def _control_series(self) -> tuple[dict, dict]:
+        catalog, profile, plan = _control_inputs()
+        plan["series_id"] = "control"
+        lock = freeze(catalog, profile, plan, STAMP)
+        sources = []
+        for arm in ("baseline", "candidate"):
+            name = f"control-{arm}"
+            record = trial(self.root, lock, arm, name=name)
+            ref = save(self.root, name, record)
+            sources.append(dict(adapter="native", consent="public", **ref))
+
+        series = dict(
+            self.series,
+            series_id=plan["series_id"],
+            frozen_plan=save(self.root, "control-lock", lock),
+            sources=sources,
         )
-        self.plan["purpose"] = "claude_control"
-        self.plan["rules"][0]["source"]["edition"] = "claude"
+        return series, profile
+
+    def test_quality_and_control_use_separate_profiles(self) -> None:
+        bundle = self.bundle()
+        control, control_profile = self._control_series()
+        bundle["series"].append(control)
+
+        result = build_result(
+            bundle, {"r": self.root}, self.profile, control_profile=control_profile
+        )
+
+        series = {row["plan"]["purpose"]: row for row in result["series"]}
+        self.assertEqual(series["omp_quality"]["verdict"], "PASS")
+        self.assertEqual(series["claude_control"]["verdict"], "PASS")
+        self.assertEqual(series["claude_control"]["release"], "not_applicable")
+
+    def _control_report_command(
+        self, out: Path, control_profile_path: Path
+    ) -> list[str | Path]:
+        bundle = self.bundle()
+        control, control_profile = self._control_series()
+        bundle["series"].append(control)
+        bundle_path = self.root / "bundle.json"
+        profile_path = self.root / "profile.json"
+        save(bundle_path.parent, bundle_path.name, bundle)
+        save(profile_path.parent, profile_path.name, self.profile)
+        save(control_profile_path.parent, control_profile_path.name, control_profile)
+
+        return [
+            sys.executable,
+            CLI,
+            "report",
+            "--bundle",
+            bundle_path,
+            "--profile",
+            profile_path,
+            "--control-profile",
+            control_profile_path,
+            "--root",
+            f"r={self.root}",
+            "--out",
+            out,
+        ]
+
+    def test_cli_report_uses_separate_control_profile(self) -> None:
+        out = self.root / "report"
+        command = self._control_report_command(out, self.root / "control-profile.json")
+        proc = subprocess.run(command, capture_output=True, text=True, check=False)
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads((out / "result.json").read_bytes())
+        verdicts = {row["series_id"]: row["verdict"] for row in result["series"]}
+        self.assertEqual(verdicts, {"run": "PASS", "control": "PASS"})
+
+    def test_cli_report_protects_control_profile_from_output(self) -> None:
+        out = self.root / "report"
+        out.mkdir()
+        control_profile_path = out / "result.json"
+        command = self._control_report_command(out, control_profile_path)
+        before = control_profile_path.read_bytes()
+        proc = subprocess.run(command, capture_output=True, text=True, check=False)
+
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertEqual(proc.stderr.strip().partition(":")[0], "protected_input")
+        self.assertEqual(control_profile_path.read_bytes(), before)
+
+    def test_control_does_not_use_the_quality_profile(self) -> None:
+        control, control_profile = self._control_series()
+        bundle = {"kind": "bundle", "schema_version": 1, "series": [control]}
+
+        for name, profile in (
+            ("absent", None),
+            ("omp", self.profile),
+            ("claude", control_profile),
+        ):
+            with self.subTest(profile=name):
+                (entry,) = build_result(bundle, {"r": self.root}, profile)["series"]
+                self.assertEqual(entry["verdict"], "INCOMPLETE")
+                self.assertIn("missing_baseline", [r["code"] for r in entry["reasons"]])
+
+    def test_control_and_informational_scope(self) -> None:
+        self.catalog, self.profile, self.plan = _control_inputs()
         self.catalog["cases"].append(dict(self.catalog["cases"][0], case_id="optional"))
         self.plan["cases"].append(
             dict(self.plan["cases"][0], case_id="optional", scope="informational")
         )
         self.setup_series()
-        result = self.result()
+        (result,) = build_result(
+            self.bundle(), {"r": self.root}, None, control_profile=self.profile
+        )["series"]
         self.assertEqual(
             (result["release"], result["verdict"]), ("not_applicable", "PASS")
         )
