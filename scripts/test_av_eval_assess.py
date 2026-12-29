@@ -130,7 +130,7 @@ class AssessmentTests(unittest.TestCase):
         series["sources"].extend(extra_sources)
         control = frozen["purpose"] == "claude_control"
         return build_result(
-            {"kind": "bundle", "schema_version": 1, "series": [series]},
+            {"kind": "bundle", "schema_version": 1, "series": [series], "synthetic": True},
             {"r": self.root},
             None if control else self.profile,
             control_profile=self.profile if control else None,
@@ -1011,6 +1011,20 @@ class AssessmentTests(unittest.TestCase):
                 )
                 if stop:
                     self.assertEqual(answer["gap"]["code"], "stopped")
+
+    def test_baseline_gaps_take_priority_over_missing_measurements(self) -> None:
+        entry = self.result(self.lock(), [])
+        for code in (
+            "missing_baseline", "superseded_baseline", "grader_changed", "metric_profile_changed",
+            "experiment_changed", "missing_experiment", "baseline_mismatch", "cases_changed",
+            "insufficient_data", "threshold_mismatch",
+        ):
+            with self.subTest(code=code):
+                answer = assess(dict(entry, reasons=[
+                    {"code": "missing_repetition", "field": "execution.missing_required"},
+                    {"code": code, "field": "plan"},
+                ]))
+                self.assertEqual((answer["gap"]["group"], answer["gap"]["code"]), ("baseline", code))
 
     def test_level_zero_model_series_still_uses_comparative_verdict(self) -> None:
         self.plan["level"] = "L0"

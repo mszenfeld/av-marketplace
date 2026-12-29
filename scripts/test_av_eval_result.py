@@ -7,10 +7,15 @@ from copy import deepcopy
 from decimal import Decimal
 from pathlib import Path
 
+from eval_baseline import approve, switch
 from eval_budget import build_quote
 from eval_contract import Invalid, case_sha256, digest, freeze
 from eval_ledger import Ledger
 from eval_result import build_candidate, build_result
+from test_av_eval_baseline import (
+    APPROVED, FE_TARGET, WITHDRAWN, comparison_bundle, registered_comparison,
+)
+from test_av_eval_calibration import TARGET
 from test_av_eval_budget import single_arm_documents, tariff_entry
 from test_av_eval_contract import (
     CLI,
@@ -326,6 +331,78 @@ def _control_inputs() -> tuple[dict, dict, dict]:
     return catalog, profile, plan
 
 
+class ApprovedComparisonTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.roots = {"r": self.root}
+
+    def test_real_comparison_requires_current_registry_even_with_an_approved_profile(self) -> None:
+        registry, catalog, profile, plan = registered_comparison()
+        bundle = comparison_bundle(self.root, freeze(catalog, profile, plan, STAMP))
+        entry = registry["baselines"][0]
+        withdrawn = switch(registry, target=TARGET, variant="any", to=None, approval_ref="withdraw",
+                           reason="pause", at=WITHDRAWN)
+        for supplied, expected in ((None, "missing_baseline"), (withdrawn, "superseded_baseline")):
+            with self.subTest(expected=expected):
+                row, = build_result(bundle, self.roots, profile, registry=supplied)["series"]
+                self.assertEqual(row["verdict"], "INCOMPLETE")
+                self.assertIn(expected, [reason["code"] for reason in row["reasons"]])
+                self.assertIsNone(row["baseline"])
+
+        claude = deepcopy(profile)
+        claude["baseline"]["edition"] = "claude"
+        row, = build_result(bundle, self.roots, None, control_profile=claude, registry=registry)["series"]
+        self.assertEqual((row["verdict"], row["baseline"]), ("PASS", {
+            "baseline_id": entry["baseline_id"], "target": TARGET, "variant": "any", "approved_at": APPROVED,
+        }))
+        row, = build_result(bundle, self.roots, None, control_profile=claude)["series"]
+        self.assertIn("missing_baseline", [reason["code"] for reason in row["reasons"]])
+
+    def test_any_baseline_also_covers_automated_execution(self) -> None:
+        registry, catalog, profile, plan = registered_comparison()
+        plan["execution"]["mode"] = "automated"
+        bundle = comparison_bundle(self.root, freeze(catalog, profile, plan, STAMP))
+        row, = build_result(bundle, self.roots, registry=registry)["series"]
+        self.assertEqual((row["verdict"], row["baseline"]["variant"]), ("PASS", "any"))
+
+    def test_a_synthetic_registry_cannot_approve_real_series(self) -> None:
+        registry, catalog, profile, plan = registered_comparison()
+        proposal = dict(registry["baselines"][0]["proposal"], synthetic=True)
+        demo = approve(None, proposal, approval_ref="demo", at=APPROVED)
+        entry = demo["baselines"][0]
+        ident = plan["quality_baseline_id"] = profile["quality_baseline_id"] = entry["baseline_id"]
+        profile["profile_version"] = ident
+        for rule in plan["rules"]:
+            rule["source"]["quality_baseline_id"] = ident
+        frozen = freeze(catalog, profile, plan, STAMP)
+        bundle = comparison_bundle(self.root, frozen)
+        row, = build_result(bundle, self.roots, None, registry=demo)["series"]
+        self.assertEqual((row["verdict"], row["baseline"]), ("INCOMPLETE", None))
+        self.assertIn("missing_baseline", [reason["code"] for reason in row["reasons"]])
+
+    def test_one_baseline_does_not_confirm_other_roles_in_the_same_bundle(self) -> None:
+        registry, catalog, profile, plan = registered_comparison()
+        bundle = comparison_bundle(self.root, freeze(catalog, profile, dict(plan, series_id="be"), STAMP))
+        _, catalog, profile, plan = registered_comparison(target=FE_TARGET)
+        bundle["series"].extend(comparison_bundle(
+            self.root, freeze(catalog, profile, dict(plan, series_id="fe"), STAMP),
+        )["series"])
+        be, fe = build_result(bundle, self.roots, None, registry=registry)["series"]
+        self.assertEqual((be["verdict"], fe["verdict"]), ("PASS", "INCOMPLETE"))
+        self.assertIn("missing_baseline", [reason["code"] for reason in fe["reasons"]])
+
+    def test_runner_evidence_cannot_be_relabelled_as_another_agent_or_mode(self) -> None:
+        for observed in ({"observed_agent": "qa:fe-tester"}, {"observed_mode": "manual"}):
+            with self.subTest(observed=observed):
+                registry, catalog, profile, plan = registered_comparison(variant="automated")
+                bundle = comparison_bundle(self.root, freeze(catalog, profile, plan, STAMP), **observed)
+                row, = build_result(bundle, self.roots, None, registry=registry)["series"]
+                self.assertEqual(row["verdict"], "INCOMPLETE")
+                self.assertIn("experiment_deviation", [reason["code"] for reason in row["reasons"]])
+
+
 class DecisionTests(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -355,7 +432,7 @@ class DecisionTests(unittest.TestCase):
             dict(adapter="native", consent="public", **save(self.root, str(i), r))
             for i, r in enumerate(self.records)
         ]
-        return {"kind": "bundle", "schema_version": 1, "series": [self.series]}
+        return {"kind": "bundle", "schema_version": 1, "series": [self.series], "synthetic": True}
 
     def result(self) -> dict:
         return build_result(self.bundle(), {"r": self.root}, self.profile)["series"][0]

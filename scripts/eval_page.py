@@ -101,6 +101,27 @@ _REASONS = {
     "experiment_deviation": "odpowiedzi modeli odbiegają od profilu eksperymentu",
     "unresolved_coverage": "próby lub opłaty nie zostały rozliczone",
 }
+_BASELINE_GAPS = {
+    "missing_baseline": ("brak zatwierdzonej bazy", "Zatwierdź bazę dla tej roli lub wskaż jej rejestr.", False),
+    "superseded_baseline": ("ta baza już nie obowiązuje", "Porównaj z obowiązującą bazą dla tej roli.", True),
+    "grader_changed": (
+        "zmienił się oceniający lub wersja testów",
+        "Zatwierdź nową bazę dla tego oceniającego i wersji testów.", True,
+    ),
+    "metric_profile_changed": ("zmienił się profil metryk", "Użyj profilu metryk z bazy albo zatwierdź nową bazę.", True),
+    "experiment_changed": (
+        "zmienił się profil eksperymentu bazy", "Przywróć ustawienia eksperymentu z bazy.", True,
+    ),
+    "missing_experiment": ("w planie brakuje profili eksperymentu", "Zamroź plan z profilami obu wariantów.", True),
+    "baseline_mismatch": ("warunki planu nie zgadzają się z bazą", "Zamroź plan na warunkach z bazy.", True),
+    "cases_changed": (
+        "zestaw przypadków lub powtórek nie zgadza się z bazą", "Użyj przypadków i powtórek z bazy.", True,
+    ),
+    "insufficient_data": (
+        "za mało powtórek wobec zatwierdzonej bazy", "Uruchom brakujące powtórki z planu bazy.", True,
+    ),
+    "threshold_mismatch": ("reguły lub progi nie zgadzają się z bazą", "Użyj reguł i progów z zatwierdzonej bazy.", True),
+}
 _ARM = {"baseline": "baza", "candidate": "badana wersja"}
 _SCOPE = {"required": "wymagana", "informational": "informacyjna", "calibration": "kalibracja"}
 _BILLING = {"paid": "Zapłacone", "tariff": "Według cennika", "quota": "Limit", "forecast": "Prognoza"}
@@ -276,13 +297,35 @@ def _decision_reason(item: dict) -> str:
         if group == "baseline" and item["control"]:
             reason = "brak pasującego, zatwierdzonego profilu Claude Code"
         else:
-            reason = _reason(code if code == "experiment_deviation" else group)
+            reason = _gap_reason(gap)
         return f"{_upper_first(reason)} ({code})"
     return "Reguły wymagane przez plan są spełnione."
 
 
 def _regressions(item: dict) -> str:
     return "Pogorszone przypadki: " + ", ".join(item["regressions"])
+
+
+def _gap_reason(gap: dict) -> str:
+    code = gap["code"]
+    if gap["group"] == "baseline" and gap["field"] == "execution.baseline":
+        return "brakuje pomiarów wariantu bazowego"
+    if gap["group"] == "baseline" and code in _BASELINE_GAPS:
+        return _BASELINE_GAPS[code][0]
+    return _reason(code if code == "experiment_deviation" else gap["group"])
+
+
+def _baseline_approval(item: dict) -> str:
+    baseline = item["baseline"]
+    if baseline is None:
+        return ""
+    date = datetime.fromisoformat(baseline["approved_at"]).date().isoformat()
+    return f"baza {baseline['baseline_id']} zatwierdzona {date}"
+
+
+def _has_unfinished_threshold(item: dict) -> bool:
+    return any(row["metric"] == "unfinished_rate" and row["threshold"] is not None
+               for row in item["quality"]["metrics"])
 
 
 def _quality_rows(item: dict) -> tuple[str, str, str]:
@@ -294,12 +337,13 @@ def _quality_rows(item: dict) -> tuple[str, str, str]:
             # An incomplete execution can retain a malformed timestamp.
             pass
     when = f" · {date}" if date else ""
-    header = f"{fmt(item['baseline_id'])} → {fmt(item['candidate_id'])}{when} · {_sample(item)}"
+    baseline = _baseline_approval(item) or fmt(item["baseline_id"])
+    header = f"{baseline} → {fmt(item['candidate_id'])}{when} · {_sample(item)}"
     rows = item["quality"]["metrics"]
     if item["blocker"]:
         gap = item["gap"]
-        why = gap["group"] if gap and item["blocker"] == "not_comparable" else item["blocker"]
-        quality = _upper_first(_reason(why)) + "."
+        reason = _gap_reason(gap) if gap and item["blocker"] == "not_comparable" else _reason(item["blocker"])
+        quality = _upper_first(reason) + "."
     elif rows:
         priority = {"worse": 0, "better": 1, "same": 2, "unassessed": 3}
         rule = item["failed_rule"]
@@ -317,7 +361,10 @@ def _quality_rows(item: dict) -> tuple[str, str, str]:
     reliability = item["reliability"]
     if reliability["worse"]:
         before, after = (reliability["arms"][arm]["unfinished"] for arm in ARMS)
-        notes.append(f"nieukończone próby {_decimal(before, 0)} → {_decimal(after, 0)}, bez ustalonego progu")
+        note = f"nieukończone próby {_decimal(before, 0)} → {_decimal(after, 0)}"
+        if not _has_unfinished_threshold(item):
+            note += ", bez ustalonego progu"
+        notes.append(note)
     return header, quality, " · ".join(notes)
 
 
@@ -602,6 +649,12 @@ def _series_action(series: _Series) -> tuple[str, bool] | None:
         group = gap["group"]
         if group in ("interrupted", "unfinished"):
             return _unfinished_action(series)
+        if group == "baseline":
+            if gap["field"] == "execution.baseline" and item["baseline"] is not None:
+                return "Uruchom brakujące powtórki wariantu bazowego.", True
+            if gap["field"] != "execution.baseline" and gap["code"] in _BASELINE_GAPS:
+                _, action, requires_run = _BASELINE_GAPS[gap["code"]]
+                return action, requires_run
         return {
             "unplanned": ("Zamroź plan i uruchom serię; archiwum bez planu nie daje oceny.", True),
             "baseline": ("Uruchom zatwierdzoną bazę OMP na tych samych przypadkach albo podaj jej profil.", True),
@@ -864,8 +917,13 @@ def _quality_detail(item: dict, *, compare: bool) -> str:
         for arm, counts in item["reliability"]["arms"].items()
     ])
     if reliability:
-        reliability += "<p>Niezawodność pokazujemy bez ustalonego progu.</p>"
-    return _details("Jakość i niezawodność", date + metrics + reliability)
+        if _has_unfinished_threshold(item):
+            reliability += "<p>Próg nieukończonych powtórek jest w tabeli metryk.</p>"
+        else:
+            reliability += "<p>Niezawodność pokazujemy bez ustalonego progu.</p>"
+
+    approval = f"<p>{_escape(_upper_first(label))}</p>" if (label := _baseline_approval(item)) else ""
+    return _details("Jakość i niezawodność", date + approval + metrics + reliability)
 
 
 def _p95(row: dict, arm: str) -> str | None:

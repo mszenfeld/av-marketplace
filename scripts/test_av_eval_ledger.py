@@ -158,7 +158,7 @@ def audited_record(
 
 
 def audit_bundle(root: Path, frozen: dict, records: list[dict], stop: str | None = None) -> dict:
-    return {"kind": "bundle", "schema_version": 1, "series": [{
+    return {"kind": "bundle", "schema_version": 1, "synthetic": True, "series": [{
         "series_id": frozen["series_id"],
         "git_base_sha": frozen["git_base_sha"],
         "candidate_sha": frozen["candidate_sha"],
@@ -346,7 +346,7 @@ class LedgerTests(unittest.TestCase):
                 }
             )
         return build_result(
-            {"kind": "bundle", "schema_version": 1, "series": bundle},
+            {"kind": "bundle", "schema_version": 1, "series": bundle, "synthetic": True},
             {"r": self.root},
             inputs()[1],
         )

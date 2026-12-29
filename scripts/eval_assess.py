@@ -30,7 +30,14 @@ _STATUS = {"PASS": "ok", "FAIL": "fix", "INCOMPLETE": "no_data"}
 _GAP_CODES = {
     "baseline": (
         "missing_baseline",
+        "superseded_baseline",
+        "grader_changed",
+        "metric_profile_changed",
+        "experiment_changed",
+        "missing_experiment",
         "baseline_mismatch",
+        "cases_changed",
+        "insufficient_data",
         "unapproved",
         "threshold_mismatch",
     ),
@@ -595,6 +602,7 @@ def assess(entry: dict) -> dict:
         "work_unit": work_unit,
         "release": entry["release"],
         "baseline_id": plan["quality_baseline_id"] if plan else None,
+        "baseline": entry.get("baseline"),
         "candidate_id": plan["candidate_id"] if plan else None,
         "candidate_sha": plan["candidate_sha"] if plan else None,
         "date": execution["ended_at"] or (plan["frozen_at"] if plan else None),

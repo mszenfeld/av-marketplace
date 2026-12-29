@@ -10,6 +10,8 @@ import unittest
 from pathlib import Path
 
 from eval_contract import digest, encode, freeze
+from test_av_eval_baseline import FE_TARGET, registered_comparison
+from test_av_eval_calibration import TARGET
 from test_av_eval_contract import STAMP, inputs
 from test_av_eval_evidence import save
 from test_av_l0_cli import QA_GENERATED, QA_SOURCE, append, git
@@ -109,7 +111,8 @@ class ReadinessCliTests(unittest.TestCase):
         readiness = json.loads(first)
         rows = {row["id"]: row for row in readiness["units"][0]["requirements"]}
         self.assertEqual(set(rows), {"l0:rules", CODE_REVIEW})
-        rule_files = ("eval_experiment.py", "eval_select.py", "eval_ready.py", "l0_select.py", "l0_recordings/index.json")
+        rule_files = ("eval_baseline.py", "eval_experiment.py", "eval_select.py",
+                      "eval_ready.py", "l0_select.py", "l0_recordings/index.json")
         expected_fingerprint = digest({name: hashlib.sha256((SCRIPTS / name).read_bytes()).hexdigest() for name in rule_files})
         self.assertEqual(selection["rules_sha256"], expected_fingerprint)
         self.assertEqual(readiness["rules_sha256"], expected_fingerprint)
@@ -276,31 +279,95 @@ class ReadinessCliTests(unittest.TestCase):
                 self.assertIn(f"| 460 USD | {label} | approved |", row)
                 self.assertRegex(report, rf"(?m)^(?P<fence>`{{5,}})\n{re.escape(expected)}\n(?P=fence)$")
 
-    def test_bundle_rejection_is_printed_and_profile_changes_omp_quality(self) -> None:
-        head = self.commit("plugins-omp/delivery/commands/debug.md")
+    def test_summary_quotes_each_missing_variant_and_rejects_other_baselines(self) -> None:
+        head = self.commit("plugins-omp/qa/agents/be-tester.md")
+        registry, _, _, _ = registered_comparison(variant="manual", head=head)
+        registry, _, _, _ = registered_comparison(registry, variant="automated", head=head)
+        registry_path = self.write_json("baselines.json", registry)
+        index = self.index(head, (TARGET, "omp", "FAIL", []))
+        doc = json.loads(index.read_bytes())
+        doc["entries"][0]["acceptance"] = {"required": 2, "passed": 0}
+        quotes = (
+            ("manual", 5, {"low": 10, "expected": 20, "high": 30}, None, "20 s (10–30 s)", "required"),
+            ("automated", 70, {"low": 40, "expected": 50, "high": 60}, "ticket #1", "50 s (40–60 s)", "approved"),
+        )
+        doc["runners"] = [{
+            "target": TARGET, "variant": mode, "command": "qa-" + mode + " {head}",
+            "maximum_usd": price, "duration_s": duration, "excludes": [], "approval_ref": approval_ref,
+        } for mode, price, duration, approval_ref, _, _ in quotes]
+        self.write_json(index.name, doc)
+
+        report = self.check_range(head, "--baselines", registry_path, "--index", index, "--root", f"eval={self.root}")
+
+        self.assertIn(f"- OMP quality: {TARGET}: unconfirmed", report)
+        self.assertIn("manual: missing, automated: missing", report)
+        self.assertIn(f"| {TARGET} | evidence-{TARGET} | stale | other_baseline |", report)
+        for mode, price, _, _, duration_label, approval in quotes:
+            with self.subTest(mode=mode):
+                label = f"{TARGET} ({mode})"
+                row = next((line for line in report.splitlines() if line.startswith(f"| {label} |")), "")
+                self.assertIn(f"| {price} USD | {duration_label} | {approval} |", row)
+                self.assertIn(f"{label}:\n\n```\nqa-{mode} {head}\n```", report)
+
+    def test_summary_retains_diagnostics_from_the_other_variant(self) -> None:
+        head = self.commit("plugins-omp/qa/agents/be-tester.md")
+        registry, _, _, manual = registered_comparison(variant="manual", head=head)
+        registry, _, _, automated = registered_comparison(registry, variant="automated", head=head)
+        registry_path = self.write_json("baselines.json", registry)
+        index = self.index(head, (TARGET, "omp", "PASS", []))
+        doc = json.loads(index.read_bytes())
+        passing = dict(doc["entries"][0], id="automated-pass", baseline_id=automated["quality_baseline_id"],
+                       acceptance={"required": 2, "passed": 2})
+        failed = dict(passing, id="manual-fail", baseline_id=manual["quality_baseline_id"],
+                      acceptance={"required": 2, "passed": 1})
+        unverified = dict(passing, id="automated-unverified", files=[dict(passing["files"][0], sha256="0" * 64)])
+        incomplete = dict(passing, id="automated-partial", verdict="INCOMPLETE")
+        args = ("--baselines", registry_path, "--index", index, "--root", f"eval={self.root}")
+
+        doc["entries"] = [failed, unverified]
+        self.write_json(index.name, doc)
+        report = self.check_range(head, *args)
+        row, = json.loads(self.out.read_bytes())["units"][0]["requirements"]
+        self.assertEqual(row["variant_reasons"], {"manual": "acceptance_failed", "automated": "evidence_mismatch"})
+        self.assertIn(f"| {TARGET} (automated) | error | — | evidence_mismatch |", report)
+
+        doc["entries"] = [passing, incomplete]
+        self.write_json(index.name, doc)
+        report = self.check_range(head, *args)
+        row, = json.loads(self.out.read_bytes())["units"][0]["requirements"]
+        self.assertEqual(row["variants"], {"manual": "missing", "automated": "checked"})
+        self.assertEqual(row["rejected"], [{"id": "automated-partial", "state": "incomplete", "reason": "verdict_incomplete"}])
+        self.assertIn(f"| {TARGET} | automated-partial | incomplete | verdict_incomplete |", report)
+
+    def test_bundle_rejection_is_printed_and_registry_distinguishes_roles(self) -> None:
+        head = self.commit("plugins-omp/qa/agents/be-tester.md", "plugins-omp/qa/agents/fe-tester.md")
         catalog, profile, plan = inputs()
         series_id = "run | `holdout` \x1b[31m"
-        plan.update(series_id=series_id, git_base_sha=self.base, candidate_sha=head, metric_profile_id=DEBUG)
+        plan.update(series_id=series_id, git_base_sha=self.base, candidate_sha=head, metric_profile_id=TARGET)
         plan["candidate"]["revision"] = profile["baseline"]["revision"] = head
-        plan["rules"][0]["source"]["metric_profile_id"] = DEBUG
-        profile["metric_profiles"][DEBUG] = profile["metric_profiles"].pop("quality")
+        plan["rules"][0]["source"]["metric_profile_id"] = TARGET
+        profile["metric_profiles"][TARGET] = profile["metric_profiles"].pop("quality")
         frozen = save(self.root, "plan.lock.json", freeze(catalog, profile, plan, STAMP))
         bundle = self.write_json("bundle.json", {
             "kind": "bundle", "schema_version": 1,
             "series": [{"series_id": series_id, "git_base_sha": self.base, "candidate_sha": head, "started_at": STAMP,
                         "frozen_plan": frozen, "sources": []}],
         })
-        profile_path = self.write_json("profile.json", profile)
+        registry, _, _, _ = registered_comparison(target=FE_TARGET, head=head)
+        registry_path = self.write_json("baselines.json", registry)
         self.check_range(head)
         self.assertEqual(json.loads(self.out.read_bytes())["units"][0]["omp_quality"]["state"], "missing")
 
-        report = self.check_range(head, "--bundle", bundle, "--profile", profile_path, "--root", f"r={self.root}")
+        report = self.check_range(head, "--bundle", bundle, "--baselines", registry_path, "--root", f"r={self.root}")
         doc = json.loads(self.out.read_bytes())
-        self.assertEqual(doc["units"][0]["omp_quality"]["state"], "unconfirmed")
-        self.assertEqual(doc["ignored"], [{"id": series_id, "target": DEBUG, "reason": "no_trial_contract"}])
+        self.assertEqual(doc["units"][0]["omp_quality"]["state"], "missing")
+        self.assertEqual(doc["units"][0]["omp_quality"]["targets"], {TARGET: "missing", FE_TARGET: "unconfirmed"})
+        self.assertEqual(doc["ignored"], [{"id": series_id, "target": TARGET, "reason": "no_trial_contract"}])
         self.assertIn("### Ignored evidence", report)
         self.assertNotIn("\x1b", report)
-        self.assertIn(rf"- run &#124; &#96;holdout&#96; \x1b[31m ({DEBUG}): no_trial_contract", report)
+        self.assertIn(rf"- run &#124; &#96;holdout&#96; \x1b[31m ({TARGET}): no_trial_contract", report)
+
+        self.check_range(head, "--baselines", self.write_json("invalid.json", {}), code=2)
 
     def test_invalid_index_is_not_readiness_evidence_and_creates_no_output(self) -> None:
         head = self.commit("docs/guide.md")

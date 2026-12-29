@@ -1,11 +1,15 @@
 import unittest
 from copy import deepcopy
+from pathlib import Path
 
-from eval_baseline import approve, comparison_profile, comparison_rules, current, switch, validate
+from eval_baseline import approve, comparison_profile, comparison_rules, contract, current, problems, switch, validate
 from eval_calibration import gates, propose
-from eval_contract import Invalid, digest, freeze
+from eval_contract import BLOCKING_METRICS, Invalid, case_sha256, digest, freeze
 from test_av_eval_calibration import COMPUTED, TARGET, candidate, policy
-from test_av_eval_contract import inputs
+from test_av_eval_contract import STAMP, configured_arm, inputs
+from test_av_eval_evidence import save
+from test_av_eval_experiment import proc, profile as experiment_profile, telemetry
+from test_av_eval_ledger import audit_bundle, audited_record
 
 APPROVED = "2026-01-07T00:00:00Z"
 REPLACED = "2026-01-08T00:00:00Z"
@@ -40,7 +44,144 @@ def role_evidence(
     return decision, frozen, [calibration], holdout, broken
 
 
+FIX_AUTO = "fix-hidden-tests:fix-auto"
+
+
+def registered_comparison(
+    registry: dict | None = None, *, target: str = TARGET, variant: str = "any",
+    head: str = "b" * 40, repetitions: int = 2, max_attempts: int = 1,
+    unfinished_threshold: float = 0,
+) -> tuple[dict, dict, dict, dict]:
+    catalog, profile, plan = inputs()
+    test = catalog["cases"][0]
+    calibration = dict(test, case_id="calibrate", family_id="training", input_sha256=digest({"file": 2}))
+    catalog["families"].append({"family_id": "training", "split": "calibration"})
+    catalog["cases"].append(calibration)
+    plugin, role = ("code-review", "executor") if target == FIX_AUTO else ("qa", "tester")
+    experiment = experiment_profile()
+    experiment["roles"]["default"].update(model="anthropic/claude-haiku-5-5", reasoning="low")
+    experiment["roles"]["executor"]["reasoning"] = "xhigh"
+    experiment["roles"]["tester"] = dict(experiment["roles"]["executor"], reasoning="low")
+    uses = ["default", role]
+    ref = {"profile": experiment, "uses": uses}
+    arm = configured_arm(experiment, uses, dict(profile["baseline"], revision=head))
+    arm["plugins"][plugin] = {"version": "1", "sha256": "0" * 64}
+    mode = "automated" if variant == "automated" else "manual"
+    execution = {"agent": f"{plugin}:{target.partition(':')[2]}", "mode": mode}
+    stop = dict(plan["stop"], max_attempts_per_repetition=max_attempts)
+    metric_profile = candidate()["metric_profile"]
+
+    def case_description(case: dict) -> dict:
+        return {key: case[key] for key in ("case_id", "case_version", "family_id", "input_sha256")} | {
+            "case_sha256": case_sha256(case),
+        }
+
+    proposal = {
+        "kind": "baseline_proposal", "schema_version": 1, "status": "ready", "synthetic": False,
+        "target": target, "variant": variant, "arm": arm, "stop": stop, "execution": execution,
+        "experiment": dict(ref, experiment_sha256=digest(experiment)), "metric_profile": metric_profile,
+        "calibration_cases": [case_description(calibration)], "holdout_cases": [case_description(test)],
+        "repetitions": repetitions,
+        "rules": [
+            {"metric": name, "scope": "required", "direction": direction, "unit": "fraction",
+             "max_regression": unfinished_threshold if name == "unfinished_rate" else 0}
+            for name, direction in BLOCKING_METRICS.items()
+        ],
+    }
+    registry = approve(registry, proposal, approval_ref="fixture approval", at=APPROVED)
+    entry = registry["baselines"][-1]
+    plan.update(
+        candidate_sha=head, metric_profile_id=target, quality_baseline_id=entry["baseline_id"],
+        candidate=deepcopy(arm), variable={"kind": "plugin", "name": plugin},
+        experiments={"baseline": ref, "candidate": deepcopy(ref)}, execution=execution,
+        stop=deepcopy(stop), rules=comparison_rules(entry),
+    )
+    plan["candidate"]["plugins"][plugin]["sha256"] = "1" * 64
+    plan["cases"][0]["repetition_ids"] = [str(n) for n in range(1, repetitions + 1)]
+    return registry, catalog, comparison_profile(entry), plan
+
+
+def comparison_bundle(
+    root: Path, frozen: dict, *, baseline: str = "success", candidate_outcome: str = "success",
+    observed_agent: str | None = None, observed_mode: str | None = None, retry_candidate: bool = False,
+) -> dict:
+    run = frozen["series_id"]
+    case = frozen["cases"][0]
+    records = []
+    for arm, outcome in (("baseline", baseline), ("candidate", candidate_outcome)):
+        settings = frozen["experiments"][arm]["profile"]
+        role = frozen["experiments"][arm]["uses"][1]
+        raw = telemetry(settings, proc("session"), proc("agent", role, "session"))
+        raw["processes"][1]["agent"] = observed_agent or frozen["execution"]["agent"]
+        raw["execution_mode"] = observed_mode or frozen["execution"]["mode"]
+        for index, rep in enumerate(case["repetition_ids"]):
+            work = {"stage": arm, "arm": arm, "repetition_ids": [rep]}
+            run_id = f"{run}-{arm}-{rep}"
+            attempts = ((run_id, 1, "completed"),)
+            if retry_candidate and arm == "candidate" and index == 0:
+                attempts = ((run_id + "-timeout", 1, "timeout"), (run_id, 4, "completed"))
+
+            retry_of = None
+            for attempt, start, status in attempts:
+                record = audited_record(
+                    root, frozen, work, {"run_id": attempt}, outcome=outcome, raw=deepcopy(raw), start=start,
+                )
+                record.update(case_id=case["case_id"], execution_status=status, retry_of=retry_of)
+                if status == "timeout":
+                    record["visible_at"] = None
+                    for proof in ("output", "judgment"):
+                        del record["evidence"][proof]
+                if case["input_sha256"] != digest({"file": 1}):
+                    record["evidence"]["input"] = save(root, "training.input", {"file": 2})
+                records.append(record)
+                retry_of = record["attempt_id"]
+    return dict(audit_bundle(root, frozen, records), synthetic=False)
+
+
 class BaselineRegistryTests(unittest.TestCase):
+    def test_comparison_checks_each_part_of_the_approved_contract(self) -> None:
+        registry, catalog, profile, plan = registered_comparison(variant="manual")
+        frozen = freeze(catalog, profile, plan, STAMP)
+        trusted = contract(registry["baselines"][0], "holdout")
+        self.assertEqual(problems(registry, frozen), [])
+        self.assertTrue(trusted.matches(frozen))
+        cases = (
+            ("missing_baseline", ("quality_baseline_id",), "invented"),
+            ("grader_changed", ("profile", "baseline", "grader_version"), "2"),
+            ("grader_changed", ("candidate", "test_version"), "2"),
+            ("metric_profile_changed", ("metric_profile", "criterion_id"), "another criterion"),
+            ("experiment_changed", ("experiments", "baseline", "profile", "experiment_id"), "another experiment"),
+            ("missing_experiment", ("experiments",), None),
+            ("baseline_mismatch", ("profile", "baseline", "revision"), "a" * 40),
+            ("baseline_mismatch", ("execution", "agent"), "qa:fe-tester"),
+            ("baseline_mismatch", ("execution", "mode"), "automated"),
+            ("baseline_mismatch", ("stop", "max_attempts_per_repetition"), 3),
+            ("cases_changed", ("cases", 0, "input_sha256"), digest({"file": 99})),
+            ("cases_changed", ("cases", 0, "case_version"), "another version"),
+            ("cases_changed", ("cases", 0, "scope"), "informational"),
+            ("cases_changed", ("cases", 0, "repetition_ids"), ["1", "2", "3"]),
+            ("cases_changed", ("split",), "work"),
+            ("insufficient_data", ("cases", 0, "repetition_ids"), ["1"]),
+            ("threshold_mismatch", ("rules", 0, "max_regression"), 1),
+        )
+        for code, path, value in cases:
+            with self.subTest(path=path):
+                changed = deepcopy(frozen)
+                field = changed
+                for part in path[:-1]:
+                    field = field[part]
+                if value is None:
+                    del field[path[-1]]
+                else:
+                    field[path[-1]] = value
+                self.assertEqual([problem["code"] for problem in problems(registry, changed)], [code])
+                if code in ("cases_changed", "insufficient_data", "threshold_mismatch") or path[0] == "stop":
+                    self.assertFalse(trusted.matches(changed))
+
+        withdrawn = switch(registry, target=TARGET, variant="manual", to=None,
+                           approval_ref="withdraw", reason="replacement pending", at=WITHDRAWN)
+        self.assertEqual([p["code"] for p in problems(withdrawn, frozen)], ["superseded_baseline"])
+
     def test_approval_replacement_restore_and_withdraw_keep_the_history(self) -> None:
         first = propose(*role_evidence())
         second = propose(*role_evidence(grader_version="2"))

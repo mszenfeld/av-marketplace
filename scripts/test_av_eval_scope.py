@@ -247,7 +247,7 @@ class ResultFixture(unittest.TestCase):
         )
         control = locked["purpose"] == "claude_control"
         return build_result(
-            {"kind": "bundle", "schema_version": 1, "series": [series]},
+            {"kind": "bundle", "schema_version": 1, "series": [series], "synthetic": True},
             {"r": self.root},
             None if control else locked["profile"],
             control_profile=locked["profile"] if control else None,

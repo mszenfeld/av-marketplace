@@ -7,10 +7,13 @@ from html import unescape
 from pathlib import Path
 
 from av_eval_examples import generate
-from eval_contract import loads
+from eval_contract import freeze, loads
 from eval_page import amount, elapsed, metric_value, render_page
+from eval_result import build_result
+from test_av_eval_baseline import comparison_bundle, registered_comparison
 from test_av_eval_budget import offer
 from test_av_eval_cli import Tables
+from test_av_eval_contract import STAMP
 from test_av_eval_scope import estimate, host_deviation, pull, scope
 
 
@@ -53,6 +56,73 @@ class NumberTests(unittest.TestCase):
 
 
 class PageTests(unittest.TestCase):
+    def real_result(self) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            registry, catalog, profile, plan = registered_comparison()
+            frozen = freeze(catalog, profile, dict(plan, level="L2", series_id="improvement"), STAMP)
+            return build_result(comparison_bundle(root, frozen), {"r": root}, None, registry=registry)
+
+    def test_baseline_gaps_explain_what_changed_and_how_to_continue(self) -> None:
+        result = _example_result("improvement")
+        entry, = result["series"]
+        for code, reason, action in (
+            ("missing_baseline", "Brak zatwierdzonej bazy", "Zatwierdź bazę dla tej roli"),
+            ("superseded_baseline", "Ta baza już nie obowiązuje", "Porównaj z obowiązującą bazą"),
+            ("grader_changed", "Zmienił się oceniający lub wersja testów", "Zatwierdź nową bazę dla tego oceniającego"),
+            ("metric_profile_changed", "Zmienił się profil metryk", "Użyj profilu metryk z bazy"),
+            ("experiment_changed", "Zmienił się profil eksperymentu bazy", "Przywróć ustawienia eksperymentu z bazy"),
+            ("missing_experiment", "W planie brakuje profili eksperymentu", "Zamroź plan z profilami obu wariantów"),
+            ("baseline_mismatch", "Warunki planu nie zgadzają się z bazą", "Zamroź plan na warunkach z bazy"),
+            ("cases_changed", "Zestaw przypadków lub powtórek nie zgadza się z bazą", "Użyj przypadków i powtórek z bazy"),
+            ("insufficient_data", "Za mało powtórek wobec zatwierdzonej bazy", "Uruchom brakujące powtórki z planu bazy"),
+            ("threshold_mismatch", "Reguły lub progi nie zgadzają się z bazą", "Użyj reguł i progów z zatwierdzonej bazy"),
+        ):
+            with self.subTest(code=code):
+                series = dict(entry, verdict="INCOMPLETE", comparable=False, release="undetermined",
+                              reasons=[{"code": code, "field": "plan"}], rule_results=[])
+                summary, page = _render(dict(result, series=[series]))
+                for text in (summary, page):
+                    self.assertIn(f"{reason} ({code})", text)
+                    self.assertIn(action, text)
+
+    def test_approved_baseline_with_no_attempts_explains_which_runs_are_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            registry, catalog, profile, plan = registered_comparison()
+            bundle = comparison_bundle(root, freeze(catalog, profile, plan, STAMP))
+            series, = bundle["series"]
+            series["sources"] = [
+                ref for ref in series["sources"]
+                if loads((root / ref["path"]).read_bytes())["arm"] == "candidate"
+            ]
+            result = build_result(bundle, {"r": root}, None, registry=registry)
+
+        entry, = result["series"]
+        self.assertEqual(entry["verdict"], "INCOMPLETE")
+        self.assertIsNotNone(entry["baseline"])
+        summary, page = _render(result)
+        for report in (summary, page):
+            self.assertIn("Brakuje pomiarów wariantu bazowego (missing_baseline)", report)
+            self.assertIn("Uruchom brakujące powtórki wariantu bazowego.", report)
+
+    def test_quality_header_and_detail_agree_on_an_approved_unfinished_rate_threshold(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            registry, catalog, profile, plan = registered_comparison(max_attempts=3, unfinished_threshold=0.5)
+            bundle = comparison_bundle(root, freeze(catalog, profile, plan, STAMP), retry_candidate=True)
+            result = build_result(bundle, {"r": root}, None, registry=registry)
+
+        entry, = result["series"]
+        self.assertEqual(entry["verdict"], "PASS")
+        summary, page = _render(result)
+        header = page.split('<section id="s-1">', 1)[0]
+        for report in (summary, header):
+            self.assertIn("nieukończone próby 0 → 1", report)
+            self.assertNotIn("bez ustalonego progu", report)
+        self.assertIn("Próg nieukończonych powtórek jest w tabeli metryk.", page)
+        self.assertNotIn("Niezawodność pokazujemy bez ustalonego progu.", page)
+
     def test_first_screen_and_summary_share_four_complete_answers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -157,9 +227,8 @@ class PageTests(unittest.TestCase):
                 self.assertNotIn("przed wznowieniem serii", step)
 
     def test_package_readiness_requires_non_synthetic_evidence(self) -> None:
-        result = _example_result("improvement")
+        result = self.real_result()
         entry, = result["series"]
-        entry["plan"]["level"] = "L2"
         scope = {
             "package": {"name": "review", "version": "2"},
             "started_at": None, "reported_at": None,
@@ -318,10 +387,8 @@ class PageTests(unittest.TestCase):
         self.assertIn("Seria cheaper-regression", card)
 
     def test_scope_requirements_drive_readiness_and_next_action(self) -> None:
-        result = _example_result("improvement")
-        result["synthetic"] = False
+        result = self.real_result()
         entry, = result["series"]
-        entry["plan"]["level"] = "L2"
         pr = pull(62, "improvement", candidate_sha=entry["plan"]["candidate_sha"])
         for state, label, detail, readiness, action in (
             (

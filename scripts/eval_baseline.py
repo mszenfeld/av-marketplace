@@ -1,16 +1,19 @@
 """Append-only approvals and rollbacks for OMP quality baselines."""
 
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
 
 from eval_contract import (
-    BLOCKING_METRICS, EXECUTION_MODES, digest, document, fields, items, normalize_arm,
+    BLOCKING_METRICS, EXECUTION_MODES, case_sha256, digest, document, fields, items, normalize_arm,
     number, positive, require, sha, strings, text, timestamp, validate_execution,
     validate_metric_profile, validate_stop,
 )
 
 VARIANTS = ("any", *EXECUTION_MODES)
+REVIEWERS = "plan-review-reviewers:reviewer"
+_CASE_GROUPS = {"calibration": "calibration_cases", "holdout": "holdout_cases"}
 _Slot = tuple[str, str]
 
 
@@ -238,15 +241,19 @@ def current(registry: dict, target: str | None) -> list[dict]:
     return deepcopy([entry for (role, _), entry in active.items() if target is None or role == target])
 
 
-def comparison_profile(entry: dict) -> dict:
-    """Export the approved baseline arm and its metric profile for freeze."""
+def _profile(entry: dict) -> dict:
     ident = entry["baseline_id"]
     proposal = entry["proposal"]
-    return deepcopy({
+    return {
         "kind": "profile", "schema_version": 1, "approved": True,
         "profile_version": ident, "quality_baseline_id": ident,
         "baseline": proposal["arm"], "metric_profiles": {entry["target"]: proposal["metric_profile"]},
-    })
+    }
+
+
+def comparison_profile(entry: dict) -> dict:
+    """Export the approved baseline arm and its metric profile for freeze."""
+    return deepcopy(_profile(entry))
 
 
 def comparison_rules(entry: dict) -> list[dict]:
@@ -255,3 +262,144 @@ def comparison_rules(entry: dict) -> list[dict]:
         "edition": entry["proposal"]["arm"]["edition"], "quality_baseline_id": entry["baseline_id"],
         "metric_profile_id": entry["target"],
     }) for rule in entry["proposal"]["rules"]]
+
+
+def _required_cases(plan: dict) -> dict[tuple[str, str], dict]:
+    return {_case_identity(case): case for case in plan["cases"] if case["scope"] == "required"}
+
+
+def _rules_by_metric(rules: list[dict] | tuple[dict, ...]) -> dict[str, dict]:
+    return {rule["metric"]: rule for rule in rules}
+
+
+@dataclass(frozen=True)
+class TrialContract:
+    """The approved cohort and comparison rules, independent of the trial plan."""
+
+    profile_sha256: str
+    split: str
+    cases: Mapping[tuple[str, str], tuple[str, ...]]
+    case_sha256: Mapping[tuple[str, str], str]
+    stop: dict
+    criterion_id: str
+    rules: tuple[dict, ...]
+    blocking_metrics: frozenset[str]
+
+    def matches(self, plan: dict) -> bool:
+        cases = _required_cases(plan)
+        rules = _rules_by_metric(plan["rules"])
+        return (
+            self.profile_sha256 == plan["profile_sha256"]
+            and self.split == plan["split"]
+            and self.stop == plan["stop"]
+            and self.criterion_id == plan["metric_profile"]["criterion_id"]
+            and self.cases.keys() == cases.keys()
+            and all(set(reps) == set(cases[key]["repetition_ids"])
+                    and self.case_sha256[key] == case_sha256(cases[key]) for key, reps in self.cases.items())
+            and self.blocking_metrics <= rules.keys()
+            and _rules_by_metric(self.rules) == rules
+        )
+
+
+def contract(entry: dict, split: str) -> TrialContract:
+    """Build the comparison contract for an approved calibration or holdout cohort."""
+    proposal = entry["proposal"]
+    fingerprints = {_case_identity(case): case["case_sha256"] for case in proposal[_CASE_GROUPS[split]]}
+    reps = tuple(str(i) for i in range(1, proposal["repetitions"] + 1))
+    return TrialContract(
+        digest(_profile(entry)), split, dict.fromkeys(fingerprints, reps), fingerprints,
+        proposal["stop"], proposal["metric_profile"]["criterion_id"], tuple(comparison_rules(entry)),
+        frozenset(BLOCKING_METRICS),
+    )
+
+
+def _case_problems(entry: dict, plan: dict) -> list[dict]:
+    group = _CASE_GROUPS.get(plan["split"])
+    if group is None:
+        return [{"code": "cases_changed", "field": "plan.split"}]
+
+    proposal = entry["proposal"]
+    cases = _required_cases(plan)
+    expected = {_case_identity(case): case["case_sha256"] for case in proposal[group]}
+    if cases.keys() != expected.keys() or any(case_sha256(cases[key]) != sha for key, sha in expected.items()):
+        return [{"code": "cases_changed", "field": "plan.cases"}]
+
+    reps = {str(i) for i in range(1, proposal["repetitions"] + 1)}
+    observed = [set(case["repetition_ids"]) for case in cases.values()]
+    return [
+        {"code": code, "field": "plan.cases.repetition_ids"}
+        for code, found in (("cases_changed", any(ids - reps for ids in observed)),
+                            ("insufficient_data", any(len(ids) < len(reps) for ids in observed)))
+        if found
+    ]
+
+
+def _comparison_problems(entry: dict, plan: dict) -> list[dict]:
+    proposal = entry["proposal"]
+    expected = proposal["arm"]
+    actual = plan["profile"]["baseline"]
+    issues = []
+    for key in ("grader_version", "test_version"):
+        if actual[key] != expected[key]:
+            issues.append({"code": "grader_changed", "field": f"plan.profile.baseline.{key}"})
+        elif plan["candidate"][key] != expected[key]:
+            issues.append({"code": "grader_changed", "field": f"plan.candidate.{key}"})
+
+    if plan["metric_profile"] != proposal["metric_profile"]:
+        issues.append({"code": "metric_profile_changed", "field": "plan.metric_profile"})
+
+    experiment = plan.get("experiments", {}).get("baseline")
+    if experiment is None:
+        issues.append({"code": "missing_experiment", "field": "plan.experiments"})
+    elif digest(experiment["profile"]) != proposal["experiment"]["experiment_sha256"]:
+        issues.append({"code": "experiment_changed", "field": "plan.experiments.baseline.profile"})
+    elif experiment["uses"] != proposal["experiment"]["uses"]:
+        issues.append({"code": "baseline_mismatch", "field": "plan.experiments.baseline.uses"})
+
+    if any(actual.get(key) != expected[key] for key in expected.keys() - {"test_version", "grader_version"}):
+        issues.append({"code": "baseline_mismatch", "field": "plan.profile.baseline"})
+    if plan["stop"] != proposal["stop"]:
+        issues.append({"code": "baseline_mismatch", "field": "plan.stop"})
+
+    execution = plan.get("execution") or {}
+    mode = execution.get("mode")
+    if execution.get("agent") != proposal["execution"]["agent"]:
+        issues.append({"code": "baseline_mismatch", "field": "plan.execution.agent"})
+    if mode not in EXECUTION_MODES or entry["variant"] not in ("any", mode):
+        issues.append({"code": "baseline_mismatch", "field": "plan.execution.mode"})
+
+    issues.extend(_case_problems(entry, plan))
+    if _rules_by_metric(plan["rules"]) != _rules_by_metric(comparison_rules(entry)):
+        issues.append({"code": "threshold_mismatch", "field": "plan.rules"})
+    if not issues and plan["profile_sha256"] != digest(_profile(entry)):
+        issues.append({"code": "baseline_mismatch", "field": "plan.profile_sha256"})
+    return issues
+
+
+class ComparisonBaselines:
+    """Validated registry snapshot used to check a bundle of real comparisons."""
+
+    def __init__(self, registry: dict | None) -> None:
+        history = _replay(registry) if registry is not None else _History()
+        self._history = history if registry is None or not registry["synthetic"] else _History()
+
+    def approved_ids(self) -> dict[str, dict[str, str]]:
+        """Index active IDs by target and mode, retaining withdrawn targets."""
+        targets: dict[str, dict[str, str]] = {entry["target"]: {} for entry in self._history.entries.values()}
+        for (target, variant), entry in self._history.active.items():
+            targets[target][variant] = entry["baseline_id"]
+        return targets
+
+    def check(self, plan: dict) -> tuple[dict | None, list[dict]]:
+        entry = self._history.entries.get(plan["quality_baseline_id"])
+        field = "plan.quality_baseline_id"
+        if entry is None or entry["target"] != plan["metric_profile_id"]:
+            return None, [{"code": "missing_baseline", "field": field}]
+        if self._history.active.get(_slot(entry)) is not entry:
+            return None, [{"code": "superseded_baseline", "field": field}]
+        return entry, _comparison_problems(entry, plan)
+
+
+def problems(registry: dict | None, plan: dict) -> list[dict]:
+    """Explain why a frozen comparison cannot use its requested baseline."""
+    return ComparisonBaselines(registry).check(plan)[1]

@@ -5,6 +5,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from eval_adapters import read_source
+from eval_baseline import ComparisonBaselines
 from eval_contract import (
     ARMS,
     Invalid,
@@ -278,6 +279,7 @@ def _collect(
     control_profile: dict | None,
     *,
     calibration: bool = False,
+    baselines: ComparisonBaselines | None = None,
 ) -> dict:
     sid = series["series_id"]
     issues, rows = [], []
@@ -295,6 +297,8 @@ def _collect(
     else:
         require(not calibration, "series.frozen_plan", "missing_field")
         issues.append({"code": "missing_field", "field": "series.frozen_plan"})
+    baseline = None
+    checked_registry = False
     if calibration:
         require(plan["purpose"] == "single_arm", "plan.purpose", "not_single_arm")
         profile = plan["profile"]
@@ -302,19 +306,26 @@ def _collect(
         require(plan["purpose"] != "single_arm", "plan.purpose", "single_arm")
         if plan["purpose"] == "claude_control":
             profile = control_profile
+        elif baselines is not None and plan["candidate"]["uses_model"]:
+            checked_registry = True
+            approved, problems = baselines.check(plan)
+            issues.extend(problems)
+            if approved is not None:
+                baseline = {key: approved[key] for key in ("baseline_id", "target", "variant", "approved_at")}
 
-    if profile is None:
-        issues.append({"code": "missing_baseline", "field": "profile"})
-    elif plan:
-        try:
-            document(profile, "profile")
-            require(
-                digest(profile) == plan["profile_sha256"],
-                "profile_sha256",
-                "baseline_mismatch",
-            )
-        except Invalid as error:
-            issues.append(error.issue)
+    if not checked_registry:
+        if profile is None:
+            issues.append({"code": "missing_baseline", "field": "profile"})
+        elif plan:
+            try:
+                document(profile, "profile")
+                require(
+                    digest(profile) == plan["profile_sha256"],
+                    "profile_sha256",
+                    "baseline_mismatch",
+                )
+            except Invalid as error:
+                issues.append(error.issue)
     if plan:
         try:
             require(
@@ -399,6 +410,7 @@ def _collect(
     return {
         "series_id": sid,
         "plan": plan,
+        "baseline": baseline,
         "differences": plan["differences"] if plan else [],
         "execution": execution,
         "reasons": issues,
@@ -710,18 +722,23 @@ def build_candidate(bundle: dict, roots: dict[str, Path]) -> dict:
 def build_result(
     bundle: dict,
     roots: dict[str, Path],
-    profile: dict | None,
+    profile: dict | None = None,
     control_profile: dict | None = None,
+    *,
+    registry: dict | None = None,
 ) -> dict:
-    """Build decisions against the approved profile for each series purpose."""
+    """Build decisions against active role baselines or an exempt series' profile."""
 
     validate_bundle(bundle)
+    checked_registry = ComparisonBaselines(registry)
+    baselines = None if bundle.get("synthetic") else checked_registry
+
     series = [
-        _collect(item, roots, profile, control_profile)
+        _collect(item, roots, profile, control_profile, baselines=baselines)
         for item in sorted(bundle["series"], key=lambda s: s["series_id"])
     ]
     _cross_checks(series)
-    registry, rows = {}, []
+    evidence_index, rows = {}, []
     for entry in series:
         _decide(entry)
         for row in entry["execution"]["attempts"]:
@@ -738,7 +755,7 @@ def build_result(
                 }
                 evidence["verified"] = key not in invalid
                 identity = digest(evidence)
-                registry[identity] = evidence
+                evidence_index[identity] = evidence
                 links[key] = identity
             row["evidence"] = links
     return {
@@ -747,5 +764,5 @@ def build_result(
         "synthetic": bundle.get("synthetic", False),
         "series": series,
         "totals": cost_totals(rows),
-        "evidence": registry,
+        "evidence": evidence_index,
     }

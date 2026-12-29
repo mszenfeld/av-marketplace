@@ -408,7 +408,8 @@ class ArchiveTests(unittest.TestCase):
             "git_base_sha": plan["git_base_sha"],
             "candidate_sha": plan["candidate_sha"],
         }
-        bundle = {"kind": "bundle", "schema_version": 1, "series": [series]}
+        bundle = {"kind": "bundle", "schema_version": 1, "series": [series], "synthetic": True}
+
         for accepted in (True, False):
             series["sources"] = linked_qa_sources(self.root, frozen, accepted=accepted)
             (result,) = build_result(bundle, {"r": self.root}, profile)["series"]

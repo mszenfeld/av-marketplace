@@ -220,6 +220,7 @@ def report(
     out: Path,
     *,
     control_profile_path: Path | None = None,
+    baselines_path: Path | None = None,
     scope_path: Path | None = None,
     estimate_paths: Sequence[Path] = (),
     history_dir: Path | None = None,
@@ -230,6 +231,7 @@ def report(
         roots,
         _approved_profile(profile_path),
         control_profile=_approved_profile(control_profile_path),
+        registry=read_object(baselines_path, "baseline_registry") if baselines_path is not None else None,
     )
     scope = read_object(scope_path, "scope") if scope_path is not None else None
     if scope is not None:
@@ -270,7 +272,7 @@ def report(
     protected = {
         path.resolve()
         for path in (
-            bundle_path, profile_path, control_profile_path, scope_path, history_dir,
+            bundle_path, profile_path, control_profile_path, baselines_path, scope_path, history_dir,
             *estimate_paths, *history_paths,
         )
         if path is not None
@@ -332,6 +334,7 @@ def _report(args: argparse.Namespace) -> None:
             parse_roots(args.root),
             args.out,
             control_profile_path=args.control_profile,
+            baselines_path=args.baselines,
             scope_path=args.scope,
             estimate_paths=args.estimate,
             history_dir=args.history,
@@ -608,6 +611,7 @@ def main(argv: list[str] | None = None) -> int:
     view.add_argument("--bundle", type=Path, required=True)
     view.add_argument("--profile", type=Path)
     view.add_argument("--control-profile", type=Path, metavar="FILE")
+    view.add_argument("--baselines", type=Path, metavar="FILE")
     view.add_argument("--scope", type=Path, metavar="FILE")
     view.add_argument("--estimate", action="append", type=Path, default=[], metavar="FILE")
     view.add_argument("--history", type=Path, metavar="DIR")

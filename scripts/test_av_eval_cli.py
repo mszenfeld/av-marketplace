@@ -15,7 +15,9 @@ from eval_baseline import approve, current
 from eval_calibration import propose
 from eval_contract import Invalid, digest, encode, freeze, loads
 from test_av_eval_adapters import judge_records, save_jsonl
-from test_av_eval_baseline import APPROVED, FE_TARGET, REPLACED, role_evidence
+from test_av_eval_baseline import (
+    APPROVED, FE_TARGET, REPLACED, comparison_bundle, registered_comparison, role_evidence,
+)
 from test_av_eval_budget import single_arm_documents
 from test_av_eval_calibration import END, TARGET
 from test_av_eval_contract import CLI, STAMP, inputs, single_arm_inputs
@@ -201,6 +203,43 @@ class ConsumerTests(unittest.TestCase):
                     ref["sha256"],
                 )
 
+    def test_report_uses_and_protects_the_registry_and_displays_approval(self) -> None:
+        self.out = self.root / "registry-report"
+        registry, catalog, profile, plan = registered_comparison()
+        frozen = freeze(catalog, profile, plan, STAMP)
+        self.bundle.write_bytes(encode(comparison_bundle(self.root, frozen)))
+        path = self.root / "baselines.json"
+        path.write_bytes(encode(registry))
+        self.report("--root", f"r={self.root}", "--baselines", path)
+
+        result = loads((self.out / "result.json").read_bytes())
+        row, = result["series"]
+        self.assertEqual(row["verdict"], "PASS")
+        baseline = row["baseline"]
+        self.assertEqual(baseline["approved_at"], APPROVED)
+        label = f"baza {baseline['baseline_id']} zatwierdzona 2026-01-07"
+        summary = (self.out / "summary.txt").read_text()
+        quality = summary.split("Czy jest lepiej niż w bazie OMP?\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn(f"{label} →", quality)
+        page = (self.out / "report.html").read_text()
+        header = page.split("<h2>Czy jest lepiej niż w bazie OMP?</h2>", 1)[1].split("</article>", 1)[0]
+        self.assertIn(f"{label} →", header)
+
+        self.out = self.root / "protected"
+        self.out.mkdir()
+        protected = self.out / "result.json"
+        protected.write_bytes(path.read_bytes())
+        self.report("--root", f"r={self.root}", "--baselines", protected, code=2, error="protected_input")
+        self.assertEqual(protected.read_bytes(), path.read_bytes())
+        self.out = self.root / "invalid"
+        for body in (b"{}", b"{broken"):
+            with self.subTest(body=body):
+                path.write_bytes(body)
+                self.report("--root", f"r={self.root}", "--baselines", path, code=2)
+                self.assertFalse(self.out.exists())
+        self.report("--root", f"r={self.root}", "--baselines", self.root / "absent", code=2)
+        self.assertFalse(self.out.exists())
+
     def test_missing_profile_and_non_destructive_error(self) -> None:
         self.out = self.root / "report-no-profile"
         self.report("--profile", self.root / "absent")
@@ -350,7 +389,7 @@ class ConsumerTests(unittest.TestCase):
                 "git_base_sha": lock["git_base_sha"], "frozen_plan": save(self.root, sid, lock),
                 "started_at": STAMP, "ended_at": "2026-01-01T00:26:00Z", "sources": sources,
             })
-        self.bundle.write_bytes(encode({"kind": "bundle", "schema_version": 1, "series": series}))
+        self.bundle.write_bytes(encode({"kind": "bundle", "schema_version": 1, "series": series, "synthetic": True}))
         profile_path = self.root / "package-profile.json"
         profile_path.write_bytes(encode(profile))
         scope = self.scope(["pr-62"], plan["candidate_sha"])

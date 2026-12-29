@@ -39,6 +39,7 @@ REVIEW = "code-review-omp:code-review"
 CLAUDE_REVIEW = "code-review-eval:code-review"
 FLOW = "full-flow:flow"
 FIX = "fix-hidden-tests:fix"
+FIX_AUTO = "fix-hidden-tests:fix-auto"
 DISCLOSURE = "CLAUDE.md: the pull request body says that it was not evaluated."
 
 
@@ -68,6 +69,7 @@ class RuleSelectionTests(unittest.TestCase):
             ("plan-review-copy", "plugins-omp/plan-review/extensions/plan-review.ts", (L0,)),
             ("review-agents", "plugins-omp/code-review/agents/challenger.md", (REVIEW, "role-decisions:challenger")),
             ("side-agents", "plugins-omp/code-review/agents/overview-reader.md", ("role-decisions:overview-reader",)),
+            ("fix-agent", "plugins-omp/code-review/agents/fix-auto.md", (FIX_AUTO, FIX)),
             ("fixes", "plugins-omp/code-review/commands/fix-report.md", (FIX,)),
             ("review-handoff", "plugins-omp/code-review/skills/verdict-protocol/SKILL.md", (REVIEW, FLOW)),
             ("review-uncovered", "plugins-omp/code-review/commands/overview.md", ()),
@@ -262,7 +264,7 @@ class ProbeTests(unittest.TestCase):
 
     def test_executor_and_other_runner_roles_route_to_their_actual_trials(self) -> None:
         for role, expected in (
-            ("executor", {DELIVERY, DEBUG, FIX}),
+            ("executor", {DELIVERY, DEBUG, FIX, FIX_AUTO}),
             ("plan", {PLANNER, "qa-scenario:test-planner", "qa-scenario:config-author"}),
             ("tester", {"qa-scenario:be-tester", "qa-scenario:fe-tester", "qa-scenario:desktop-tester"}),
             ("judge", {DELIVERY, FIX}),
