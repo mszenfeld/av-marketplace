@@ -5,6 +5,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from av_eval_examples import generate
 from eval_budget import (
     DIMENSIONS,
     add,
@@ -16,10 +17,12 @@ from eval_budget import (
     read_history,
     zero,
 )
-from eval_contract import Invalid, digest, freeze
+from eval_contract import Invalid, digest, freeze, loads
+from eval_experiment import experiment_sha256
 from test_av_eval_adapters import judge_records, linked_qa_sources, save_jsonl
-from test_av_eval_contract import STAMP, inputs
+from test_av_eval_contract import STAMP, configured_arm, inputs, single_arm_inputs
 from test_av_eval_evidence import save, trial
+from test_av_eval_experiment import KIMI, NEON, PROOF, SOL, google, profile, role, route
 
 
 def tariff_entry(model: str, **changes: Any) -> dict:
@@ -144,7 +147,147 @@ def offer(*, at: str = STAMP, **changes: Any) -> dict:
     return build_quote(*documents(**changes), at)
 
 
+def single_arm_documents(judging_per: str | None = None) -> tuple[dict, dict, dict, dict, dict]:
+    catalog, metrics, plan = single_arm_inputs()
+    plan["cases"][0]["repetition_ids"] = ["1", "2"]
+    _, budget, tariff = documents(judging_per=judging_per)
+    del budget["arms"]["baseline"]
+    if judging_per is not None:
+        judge = profile()
+        judge["roles"]["judge"] = role(SOL, "openai", "codex")
+        uses = ["judge"]
+        plan["experiments"]["judging"] = {"profile": judge, "uses": uses}
+        budget["judging"]["roles"] = configured_arm(judge, uses, plan["candidate"])["roles"]
+    roles = plan["candidate"]["roles"] + (budget["judging"]["roles"] if judging_per else [])
+    tariff["entries"] = [
+        tariff_entry(row["requested_model"], operator=row["operator"])
+        for row in roles
+    ]
+    return catalog, metrics, plan, budget, tariff
+
+
 class QuoteTests(unittest.TestCase):
+    def test_prices_a_single_arm_with_or_without_independent_judging(self) -> None:
+        for per, expected_judges, expected_usd in (
+            (None, 0, "11.2"), ("trial", 2, "13.8"), ("case", 1, "12.5")
+        ):
+            with self.subTest(per=per):
+                catalog, metrics, plan, budget, tariff = single_arm_documents(per)
+                frozen = freeze(catalog, metrics, plan, STAMP)
+                quote = build_quote(frozen, budget, tariff, STAMP)
+                self.assertTrue(quote["startable"], quote["refusals"])
+                self.assertEqual(quote["counts"]["arms"], 1)
+                self.assertEqual(quote["counts"]["work"], 2)
+                self.assertEqual(quote["counts"]["judging"], expected_judges)
+                self.assertEqual(quote["totals"]["first_pass"]["plan_usd"], Decimal(expected_usd))
+                work, judges = quote["trials"][:2], quote["trials"][2:]
+                self.assertEqual([(t["stage"], t["arm"]) for t in work], [("candidate", "candidate")] * 2)
+                if per is None:
+                    self.assertEqual(work[0]["assessment_sha256"], digest({
+                        "purpose": "single_arm",
+                        "metric_profile": frozen["metric_profile"],
+                        "grader_version": plan["candidate"]["grader_version"],
+                    }))
+                    continue
+
+                expected_deps = [[t["trial_id"]] for t in work]
+                if per == "case":
+                    expected_deps = [sorted(t["trial_id"] for t in work)]
+                self.assertEqual([judge["depends_on"] for judge in judges], expected_deps)
+                judge_identity = {
+                    "experiment_sha256": experiment_sha256(plan["experiments"]["judging"]["profile"]),
+                    "uses": ["judge"],
+                }
+                self.assertEqual(judges[0]["config_sha256"], digest({
+                    "grader_version": plan["candidate"]["grader_version"],
+                    "roles": budget["judging"]["roles"],
+                    **judge_identity,
+                }))
+                for key, value in judge_identity.items():
+                    self.assertEqual(judges[0][key], value)
+
+    def test_work_identity_binds_experiment_variant_and_uses(self) -> None:
+        catalog, metrics, plan, budget, tariff = single_arm_documents()
+        first = freeze(catalog, metrics, plan, STAMP)
+        first_trial = build_quote(first, budget, tariff, STAMP)["trials"][0]
+        self.assertEqual(first_trial["config_sha256"], digest({
+            **plan["candidate"],
+            "experiment_sha256": first_trial["experiment_sha256"],
+            "uses": ["default"],
+        }))
+
+        plan["series_id"] = "fast"
+        entry = plan["experiments"]["candidate"]
+        entry["profile"]["routes"]["claude"]["variant"] = "fast"
+        second = freeze(catalog, metrics, plan, STAMP)
+        second_trial = build_quote(second, budget, tariff, STAMP)["trials"][0]
+        self.assertEqual(first["arm_sha256"], second["arm_sha256"])
+        self.assertNotEqual(first_trial["trial_id"], second_trial["trial_id"])
+        self.assertNotEqual(first_trial["config_sha256"], second_trial["config_sha256"])
+
+        entry["uses"] = ["default", "plan"]
+        plan["candidate"] = configured_arm(entry["profile"], entry["uses"], plan["candidate"])
+        before = build_quote(freeze(catalog, metrics, plan, STAMP), budget, tariff, STAMP)
+        entry["uses"].reverse()
+        after = build_quote(freeze(catalog, metrics, plan, STAMP), budget, tariff, STAMP)
+        self.assertNotEqual(before["trials"][0]["trial_id"], after["trials"][0]["trial_id"])
+
+    def test_experiment_judging_cannot_use_unfrozen_or_mismatched_policy(self) -> None:
+        catalog, metrics, plan, budget, tariff = single_arm_documents("case")
+        entry = plan["experiments"].pop("judging")
+        with self.assertRaisesRegex(Invalid, "missing_experiment"):
+            build_quote(freeze(catalog, metrics, plan, STAMP), budget, tariff, STAMP)
+
+        plan["experiments"]["judging"] = entry
+        budget["judging"]["roles"][0]["reasoning"] = "max"
+        with self.assertRaisesRegex(Invalid, "experiment_mismatch"):
+            build_quote(freeze(catalog, metrics, plan, STAMP), budget, tariff, STAMP)
+
+    def test_public_only_routes_and_automation_are_checked_before_pricing(self) -> None:
+        for group in ("candidate", "judging"):
+            for model, producer, channel in (
+                (NEON, "google", google()),
+                (KIMI, "moonshot", route(
+                    "kimi-code", "api.kimi.com", "moonshot", data_scope="public_only",
+                    automation_consent=PROOF,
+                )),
+            ):
+                with self.subTest(group=group, model=model):
+                    catalog, metrics, plan, budget, tariff = single_arm_documents(
+                        "trial" if group == "judging" else None
+                    )
+                    catalog["cases"][0]["consent"] = "local_only"
+                    entry = plan["experiments"][group]
+                    experiment = entry["profile"]
+                    experiment["routes"]["restricted"] = channel.copy()
+                    experiment["roles"][entry["uses"][0]] = role(model, producer, "restricted")
+                    arm = configured_arm(experiment, entry["uses"], plan["candidate"])
+                    if group == "judging":
+                        budget["judging"]["roles"] = arm["roles"]
+                    else:
+                        plan["candidate"] = arm
+                    with self.assertRaisesRegex(Invalid, "private_input"):
+                        build_quote(freeze(catalog, metrics, plan, STAMP), budget, tariff, STAMP)
+                    if model == KIMI:
+                        catalog["cases"][0]["consent"] = "public"
+                        del experiment["routes"]["restricted"]["automation_consent"]
+                        with self.assertRaisesRegex(Invalid, "automation_not_permitted"):
+                            build_quote(freeze(catalog, metrics, plan, STAMP), budget, tariff, STAMP)
+
+    def test_existing_synthetic_example_quote_and_trial_identities_are_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            generate(root)
+            series = loads((root / "bundle.json").read_bytes())["series"][0]
+            frozen = loads((root / series["frozen_plan"]["path"]).read_bytes())
+            budget = loads((root / "budget.json").read_bytes())
+            tariff = loads((root / "tariff.json").read_bytes())
+            quote = build_quote(frozen, budget, tariff, frozen["frozen_at"])
+        self.assertEqual(frozen["plan_sha256"], "3186c85741b53bd98d472563c52cfb0539f2c18c1a78b467b6dce6f95a289380")
+        self.assertEqual(quote["quote_sha256"], "81ee2cfe67401977d4cb0e7bd3abda34a9d3db927a96cb815a49bce4ef70b7c8")
+        self.assertEqual(quote["trials"][0]["trial_id"], "7deb59cd6e6b32cb8b14eaf4edd702fc7482679b12e7e73965517e3d95066a72")
+        self.assertEqual(quote["trials"][0]["assessment_sha256"], "12b7c2a63a666047e1697c20013799859ff322d40afd43442e79ab8bcbb9d750")
+
     def test_prices_work_and_judging_in_separate_stages(self) -> None:
         frozen, budget, tariff = documents()
         quote = build_quote(frozen, budget, tariff, STAMP)

@@ -7,8 +7,10 @@ from datetime import date
 
 from eval_contract import (
     Invalid,
+    arms,
     digest,
     document,
+    field_changes,
     fields,
     items,
     normalize_arm,
@@ -16,7 +18,6 @@ from eval_contract import (
     strings,
     text,
 )
-
 
 # Inference endpoints only: never send inference credentials to OAuth, discovery,
 # or user-configured URLs. These names come from the OMP provider catalog.
@@ -255,6 +256,10 @@ def single_change(base: dict, candidate: dict) -> dict:
     """Identify the one role or override whose settings or effective route changed."""
     check(base)
     check(candidate)
+    return _single_change(base, candidate)
+
+
+def _single_change(base: dict, candidate: dict) -> dict:
     require(
         all(base[key] == candidate[key] for key in _BASE_FIELDS),
         "experiment", "second_variable",
@@ -280,10 +285,7 @@ def single_change(base: dict, candidate: dict) -> dict:
     group, name, before, after = target
     require(all(route in (before["route"], after["route"]) for route in changed_routes),
             "experiment.routes", "second_variable")
-    changes = [
-        {"path": f"{group}.{name}.{key}", "before": before[key], "after": after[key]}
-        for key in sorted(before) if before[key] != after[key]
-    ]
+    changes = field_changes(f"{group}.{name}", before, after)
     changes.extend(
         {"path": f"routes.{route}", "before": old_routes.get(route), "after": new_routes.get(route)}
         for route in changed_routes
@@ -303,23 +305,28 @@ def resolve_uses(profile: dict, uses: list[str]) -> dict[str, dict]:
     return bindings
 
 
-def to_arm(
-    profile: dict, uses: list[str], *, revision: str, plugins: dict,
-    instructions_sha256: str, test_version: str, grader_version: str,
-) -> dict:
-    """Build the legacy arm shape while keeping the full experiment identity separate."""
-    check(profile)
-    roles = []
-    for name, setting in resolve_uses(profile, uses).items():
+def _project_roles(profile: dict, bindings: dict[str, dict]) -> dict[str, dict]:
+    roles = {}
+    for name, setting in bindings.items():
         route = profile["routes"][setting["route"]]
-        roles.append({
+        roles[name] = {
             "role": name,
             "requested_model": setting["model"],
             "reasoning": setting["reasoning"],
             "producer": setting["producer"],
             "operator": route["operator"],
             "billing_source": route["billing_source"],
-        })
+        }
+    return roles
+
+
+def to_arm(
+    profile: dict, uses: list[str], *, revision: str, plugins: dict,
+    instructions_sha256: str, test_version: str, grader_version: str,
+) -> dict:
+    """Build the legacy arm shape while keeping the full experiment identity separate."""
+    check(profile)
+    roles = _project_roles(profile, resolve_uses(profile, uses))
     arm = {
         "edition": profile["edition"],
         "harness_version": profile["harness_version"],
@@ -328,12 +335,96 @@ def to_arm(
         "instructions_sha256": instructions_sha256,
         "test_version": test_version,
         "grader_version": grader_version,
-        "roles": roles,
+        "roles": list(roles.values()),
         "uses_model": bool(roles),
         "config_sha256": base_sha256(profile),
     }
     normalize_arm(arm, "arm", profile["edition"])
     return arm
+
+
+def validate_plan(frozen: dict, *, judging_roles: list[dict] | None = None) -> None:
+    """Validate experiment policies in a structurally validated frozen plan.
+
+    At pricing, also bind any model-backed judging configuration to its own policy.
+    """
+    experiments = frozen.get("experiments")
+    single = frozen["purpose"] == "single_arm"
+    if judging_roles is not None and (single or experiments is not None):
+        require(
+            experiments is not None and "judging" in experiments,
+            "plan.experiments.judging",
+            "missing_experiment",
+        )
+    if experiments is None:
+        return
+
+    private_case = next(
+        (
+            f"plan.{group}.{case['case_id']}.consent"
+            for group in ("cases", "calibration")
+            for case in frozen.get(group, ())
+            if case["consent"] != "public"
+        ),
+        None,
+    )
+    for name, entry in experiments.items():
+        path = f"plan.experiments.{name}"
+        profile = check(entry["profile"], unattended=True)
+        bindings = resolve_uses(profile, entry["uses"])
+        if private_case is not None:
+            require(
+                all(
+                    profile["routes"][role["route"]]["data_scope"] != "public_only"
+                    for role in bindings.values()
+                ),
+                private_case,
+                "private_input",
+            )
+        projected = _project_roles(profile, bindings)
+        if name == "judging":
+            require(projected, path + ".uses")
+            if judging_roles is not None:
+                require(
+                    projected == {role["role"]: role for role in judging_roles},
+                    "budget.judging.roles",
+                    "experiment_mismatch",
+                )
+        else:
+            arm = frozen["profile"]["baseline"] if name == "baseline" else frozen[name]
+            require(
+                arm["edition"] == profile["edition"]
+                and arm["harness_version"] == profile["harness_version"]
+                and arm["config_sha256"] == base_sha256(profile)
+                and projected == {role["role"]: role for role in arm["roles"]},
+                path,
+                "experiment_mismatch",
+            )
+
+    if not single:
+        before, after = (experiments[arm] for arm in arms(frozen))
+        variable = frozen["variable"]
+        require(before["uses"] == after["uses"], "plan.experiments.uses", "second_variable")
+        left, right = before["profile"], after["profile"]
+        if variable["kind"] == "plugin":
+            require(left == right, "plan.experiments", "second_variable")
+        else:
+            change = _single_change(left, right)
+            name = variable["name"]
+            require(change["name"] == name, "plan.variable.name", "second_variable")
+            if variable["kind"] == "model":
+                group = change["group"]
+                old_route = left["routes"][left[group][name]["route"]]
+                new_route = right["routes"][right[group][name]["route"]]
+                require(
+                    all(
+                        old_route.get(key) == new_route.get(key)
+                        for key in old_route.keys() | new_route.keys()
+                        if key not in ("operator", "billing_source")
+                    ),
+                    "experiment.routes",
+                    "second_variable",
+                )
 
 
 def _process(row: dict, path: str) -> None:
@@ -407,11 +498,19 @@ def _process_binding(profile: dict, process: dict, processes: dict[str, dict]) -
     if process["parent_id"] is None:
         return launch["continue"] if process["resumed"] else session
 
-    parent = processes.get(process["parent_id"])
-    if process["resumed"] and parent is not None and (
-        (parent["parent_id"] is None and parent["agent"] in (None, session, *launch.values()))
-        or (parent["resumed"] and parent["agent"] is None)
-    ):
+    current = process
+    seen = set()
+    while current["parent_id"] is not None:
+        pid = current["process_id"]
+        if pid in seen or not current["resumed"] or current["agent"] is not None:
+            return None
+        seen.add(pid)
+        parent = processes.get(current["parent_id"])
+        if parent is None:
+            return None
+        current = parent
+
+    if current["agent"] in (None, session, *launch.values()):
         return launch["continue"]
     return None
 

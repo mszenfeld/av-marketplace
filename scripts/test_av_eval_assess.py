@@ -7,8 +7,9 @@ from pathlib import Path
 from eval_assess import assess
 from eval_contract import encode, freeze, loads
 from eval_result import build_result
-from test_av_eval_contract import STAMP, inputs
+from test_av_eval_contract import STAMP, inputs, role_comparison_inputs
 from test_av_eval_evidence import save, trial
+from test_av_eval_experiment import NEON, OPUS
 
 
 class AssessmentTests(unittest.TestCase):
@@ -333,6 +334,17 @@ class AssessmentTests(unittest.TestCase):
             answer["subject"],
             {"type": "plugin", "name": "review", "before": "1", "after": "2"},
         )
+
+    def test_role_comparison_names_both_model_and_reasoning(self) -> None:
+        self.catalog, self.profile, self.plan = role_comparison_inputs()
+        frozen = self.lock()
+        answer = assess(self.result(frozen, []))
+        self.assertEqual(answer["subject"], {
+            "type": "role",
+            "name": "plan",
+            "before": f"{OPUS} max",
+            "after": f"{NEON} xhigh",
+        })
 
     def test_frozen_scope_determines_preliminary_status(self) -> None:
         for level, split, preliminary in (

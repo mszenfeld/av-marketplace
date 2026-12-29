@@ -32,11 +32,15 @@ def _matrix(plan: dict) -> dict:
 
 
 def _check_attempt(row: dict, case: dict, plan: dict, series: dict) -> None:
-    require(
-        row["quality_baseline_id"] == plan["quality_baseline_id"],
-        "quality_baseline_id",
-        "baseline_mismatch",
-    )
+    if plan["purpose"] != "single_arm":
+        require(
+            "quality_baseline_id" in row, "attempt.quality_baseline_id", "missing_field"
+        )
+        require(
+            row["quality_baseline_id"] == plan["quality_baseline_id"],
+            "quality_baseline_id",
+            "baseline_mismatch",
+        )
     require(
         row["series_id"] == plan["series_id"]
         and row["plan_sha256"] == plan["plan_sha256"],

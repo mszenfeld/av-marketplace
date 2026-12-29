@@ -162,15 +162,18 @@ def _grade(row: dict, data: bytes) -> None:
 
 def native(record: dict, roots: dict[str, Path], *, linked: bool = False) -> dict:
     document(record, "attempt")
-    names = "series_id quality_baseline_id arm case_id case_version repetition_id attempt_id"
+    names = "series_id arm case_id case_version repetition_id attempt_id"
     fields(
         record,
         "attempt",
         names
         + " schema_version kind plan_sha256 retry_of started_at ended_at visible_at "
         "queue_s human_wait_s human_active_s observed usage charges observations evidence execution_status",
+        "quality_baseline_id",
     )
     strings(record, "attempt", names)
+    if "quality_baseline_id" in record:
+        text(record["quality_baseline_id"], "attempt.quality_baseline_id")
     require(record["arm"] in ARMS, "attempt.arm")
     sha(record["plan_sha256"], "attempt.plan_sha256")
     if record["retry_of"] is not None:
@@ -230,7 +233,7 @@ def native(record: dict, roots: dict[str, Path], *, linked: bool = False) -> dic
         charges.append(cost)
     row["charges"] = charges
     proof = row["evidence"]
-    fields(proof, "attempt.evidence", "", "input execution output judgment billing")
+    fields(proof, "attempt.evidence", "", "input execution output judgment billing audit")
     required = {"input", "execution"} | {c["evidence"] for c in row["charges"]}
     if row["execution_status"] == "completed":
         required.update(("output", "judgment"))
@@ -245,7 +248,7 @@ def native(record: dict, roots: dict[str, Path], *, linked: bool = False) -> dic
                 "selector" not in proof[key] or linked and key == "execution",
                 "evidence.selector",
             )
-            if key in ("execution", "output", "judgment"):
+            if key in ("execution", "output", "judgment", "audit"):
                 identity = proof_key(proof[key])
                 require(identity not in artifacts, "evidence." + key, "evidence_reused")
                 artifacts.add(identity)

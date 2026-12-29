@@ -15,6 +15,11 @@ BASES = ("paid", "quota", "tariff", "forecast")
 ARMS = ("baseline", "candidate")
 
 
+def arms(plan: dict) -> tuple[str, ...]:
+    """Return the work arms required by this plan."""
+    return ("candidate",) if plan.get("purpose") == "single_arm" else ARMS
+
+
 class Invalid(ValueError):
     def __init__(self, code: str, field: str) -> None:
         super().__init__(f"{code}: {field}")
@@ -222,13 +227,57 @@ def normalize_arm(arm: dict, path: str, edition: str) -> dict:
     return dict(arm, roles=roles)
 
 
+def field_changes(prefix: str, before: dict, after: dict) -> list[dict]:
+    """Record changed, added and removed fields in canonical order."""
+    return [
+        {"path": f"{prefix}.{key}", "before": before.get(key), "after": after.get(key)}
+        for key in sorted(before.keys() | after.keys())
+        if before.get(key) != after.get(key)
+    ]
+
+
+def _experiment_fields(plan: dict, *, required: bool) -> None:
+    if "experiments" not in plan:
+        require(not required, "plan.experiments", "missing_experiment")
+        return
+
+    entries = plan["experiments"]
+    active_arms = arms(plan)
+    require(isinstance(entries, dict), "plan.experiments")
+    for arm in active_arms:
+        require(arm in entries, f"plan.experiments.{arm}", "missing_experiment")
+    fields(entries, "plan.experiments", " ".join(active_arms), "judging")
+    for arm, entry in entries.items():
+        path = f"plan.experiments.{arm}"
+        fields(entry, path, "profile uses")
+        require(isinstance(entry["profile"], dict), path + ".profile")
+        for name in items(entry["uses"], path + ".uses", empty=True):
+            text(name, path + ".uses")
+
+
+def _role_changes(plan: dict, name: str) -> list[dict]:
+    before, after = (plan["experiments"][arm]["profile"] for arm in ARMS)
+    changes = []
+    for group in ("roles", "agents", "routes"):
+        left, right = before.get(group), after.get(group)
+        path = f"plan.experiments.profile.{group}"
+        require(isinstance(left, dict) and isinstance(right, dict), path)
+        if group == "routes":
+            changes.extend(field_changes(group, left, right))
+        else:
+            old, new = left.get(name, {}), right.get(name, {})
+            require(isinstance(old, dict) and isinstance(new, dict), path + "." + name)
+            changes.extend(field_changes(f"{group}.{name}", old, new))
+    return changes
+
+
 def _compare(plan: dict, profile: dict) -> tuple[list, str]:
     variable = plan["variable"]
-    fields(variable, "plan.variable", "kind name")
-    plugin = variable["kind"] == "plugin"
+    kind = variable["kind"]
+    plugin = kind == "plugin"
     name = variable["name"]
     text(name, "plan.variable.name")
-    require(plugin or variable["kind"] == "model", "plan.variable.kind")
+    require(kind in ("plugin", "model", "role"), "plan.variable.kind")
     group = "plugins" if plugin else "roles"
     edition = "omp" if plan["purpose"] == "omp_quality" else "claude"
     left = normalize_arm(profile["baseline"], "profile.baseline", edition)
@@ -237,24 +286,22 @@ def _compare(plan: dict, profile: dict) -> tuple[list, str]:
         right["revision"] == plan["candidate_sha"], "plan.candidate_sha", "stale_sha"
     )
     require(name in left[group] and name in right[group], "plan.variable.name")
-    changes = []
-    for key in sorted(left[group][name].keys() | right[group][name].keys()):
-        before, after = left[group][name].get(key), right[group][name].get(key)
-        if before != after:
-            require(key != "reasoning", "plan.candidate.reasoning", "second_variable")
-            changes.append(
-                {"path": f"{group}.{name}.{key}", "before": before, "after": after}
+    if kind == "role":
+        changes = _role_changes(plan, name)
+    else:
+        changes = field_changes(f"{group}.{name}", left[group][name], right[group][name])
+        if kind == "model":
+            require(
+                left[group][name]["reasoning"] == right[group][name]["reasoning"],
+                "plan.candidate.reasoning",
+                "second_variable",
             )
-    require(
-        changes
-        and (
-            plugin
-            or left[group][name]["requested_model"]
-            != right[group][name]["requested_model"]
-        ),
-        "plan.variable",
-        "no_change",
-    )
+            require(
+                left[group][name]["requested_model"] != right[group][name]["requested_model"],
+                "plan.variable",
+                "no_change",
+            )
+    require(changes, "plan.variable", "no_change")
     if plugin and left["revision"] != right["revision"]:
         changes.append(
             {"path": "revision", "before": left["revision"], "after": right["revision"]}
@@ -263,13 +310,15 @@ def _compare(plan: dict, profile: dict) -> tuple[list, str]:
         if plugin:
             arm[group] = {k: v for k, v in arm[group].items() if k != name}
             del arm["revision"]
-        else:
+        elif kind == "model":
             arm[group][name] = {"reasoning": arm[group][name]["reasoning"]}
+        else:
+            del arm[group][name]
     require(left == right, "plan.candidate", "second_variable")
     return changes, digest(left)
 
 
-def _rules(plan: dict, profile: dict) -> dict:
+def _metric_profile(plan: dict, profile: dict) -> dict:
     mid = plan["metric_profile_id"]
     profiles = profile["metric_profiles"]
     require(isinstance(profiles, dict) and mid in profiles, "plan.metric_profile_id")
@@ -327,6 +376,11 @@ def _rules(plan: dict, profile: dict) -> dict:
             )
         if spec["category"] == "cost":
             require(spec.get("basis") in BASES, path + ".basis")
+    return metrics
+
+
+def _rules(plan: dict, profile: dict, metrics: dict) -> None:
+    definitions = metrics["metrics"]
     seen = set()
     quality = False
     for rule in items(plan["rules"], "plan.rules"):
@@ -355,49 +409,63 @@ def _rules(plan: dict, profile: dict) -> dict:
             source = {
                 "edition": profile["baseline"]["edition"],
                 "quality_baseline_id": profile["quality_baseline_id"],
-                "metric_profile_id": mid,
+                "metric_profile_id": plan["metric_profile_id"],
             }
             require(
                 rule.get("source") == source, "plan.rules.source", "threshold_mismatch"
             )
     require(quality, "plan.rules.quality")
-    return metrics
 
 
 def freeze(catalog: dict, profile: dict, plan: dict, frozen_at: str) -> dict:
     families, inputs, cases = _index(catalog)
+    document(plan, "plan")
+    plan = {"purpose": "omp_quality", **plan}
+    require(plan["purpose"] in ("omp_quality", "claude_control", "single_arm"), "plan.purpose")
+    single = plan["purpose"] == "single_arm"
+    baseline_id = "" if single else " quality_baseline_id"
+    names = "series_id goal candidate_id metric_profile_id" + baseline_id
+    fields(
+        plan,
+        "plan",
+        names + " kind schema_version level git_base_sha candidate_sha candidate split cases stop"
+        + ("" if single else " variable rules"),
+        "purpose experiments" + ("" if single else " calibration"),
+    )
+    strings(plan, "plan", names)
     document(profile, "profile")
     fields(
         profile,
         "profile",
-        "kind schema_version profile_version approved quality_baseline_id baseline metric_profiles",
+        "kind schema_version profile_version approved baseline metric_profiles" + baseline_id,
     )
-    strings(profile, "profile", "profile_version quality_baseline_id")
-    require(profile["approved"] is True, "profile.approved", "unapproved")
-    document(plan, "plan")
-    names = "series_id goal quality_baseline_id candidate_id metric_profile_id"
-    fields(
-        plan,
-        "plan",
-        names
-        + " kind schema_version level variable git_base_sha candidate_sha candidate split "
-        "cases rules stop",
-        "purpose calibration",
-    )
-    strings(plan, "plan", names)
-    plan = {"purpose": "omp_quality", **plan}
-    require(plan["purpose"] in ("omp_quality", "claude_control"), "plan.purpose")
+    strings(profile, "profile", "profile_version" + baseline_id)
     require(plan["level"] in ("L0", "L1", "L2", "L3"), "plan.level")
     require(plan["split"] in SPLITS, "plan.split")
-    require(
-        plan["quality_baseline_id"] == profile["quality_baseline_id"],
-        "plan.quality_baseline_id",
-        "baseline_mismatch",
-    )
     sha(plan["git_base_sha"], "plan.git_base_sha", 40)
     sha(plan["candidate_sha"], "plan.candidate_sha", 40)
-    changes, common = _compare(plan, profile)
-    metrics = _rules(plan, profile)
+    metrics = _metric_profile(plan, profile)
+    if single:
+        require(profile["approved"] is False, "profile.approved")
+        require(profile["baseline"] is None, "profile.baseline")
+        require(plan["split"] == "calibration", "plan.split", "split_conflict")
+        candidate = plan["candidate"]
+        require(isinstance(candidate, dict), "plan.candidate")
+        arm = normalize_arm(candidate, "plan.candidate", candidate.get("edition"))
+        require(arm["revision"] == plan["candidate_sha"], "plan.candidate_sha", "stale_sha")
+        _experiment_fields(plan, required=arm["edition"] == "omp")
+        changes, common = [], digest(arm)
+    else:
+        require(profile["approved"] is True, "profile.approved", "unapproved")
+        require(
+            plan["quality_baseline_id"] == profile["quality_baseline_id"],
+            "plan.quality_baseline_id",
+            "baseline_mismatch",
+        )
+        fields(plan["variable"], "plan.variable", "kind name")
+        _experiment_fields(plan, required=plan["variable"]["kind"] == "role")
+        changes, common = _compare(plan, profile)
+        _rules(plan, profile, metrics)
     stop = plan["stop"]
     fields(stop, "plan.stop", "max_attempts_per_repetition time cost")
     positive(
@@ -414,7 +482,7 @@ def freeze(catalog: dict, profile: dict, plan: dict, frozen_at: str) -> dict:
                 limit["unit"] == "s" if key == "time" else limit["basis"] in BASES, path
             )
     selected = set()
-    for group in ("cases", "calibration"):
+    for group in ("cases",) if single else ("cases", "calibration"):
         expanded = []
         for entry in items(
             plan.get(group, []), "plan." + group, empty=group == "calibration"
@@ -435,6 +503,7 @@ def freeze(catalog: dict, profile: dict, plan: dict, frozen_at: str) -> dict:
             )
             require(
                 entry["scope"] in SCOPES
+                and (not single or entry["scope"] == "required")
                 and (group == "cases" or entry["scope"] == "informational"),
                 "plan.scope",
             )
@@ -459,7 +528,7 @@ def freeze(catalog: dict, profile: dict, plan: dict, frozen_at: str) -> dict:
         differences=changes,
         common_sha256=common,
         arm_sha256={
-            k: digest(profile[k] if k == "baseline" else plan[k]) for k in ARMS
+            k: digest(profile[k] if k == "baseline" else plan[k]) for k in arms(plan)
         },
     )
     return deepcopy(dict(frozen, plan_sha256=digest(frozen)))
@@ -501,7 +570,8 @@ def validate_frozen(frozen: dict) -> None:
                 catalog["families"].append({"family_id": name, "split": split})
             else:
                 sha(name, "frozen_plan.input_splits")
-    for group in ("cases", "calibration"):
+    groups = ("cases",) if plan.get("purpose") == "single_arm" else ("cases", "calibration")
+    for group in groups:
         plan[group] = []
         for entry in items(frozen.get(group), group, empty=True):
             require(isinstance(entry, dict), group)

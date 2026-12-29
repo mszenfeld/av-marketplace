@@ -13,7 +13,6 @@ from eval_experiment import (
     validate_endpoint,
 )
 
-
 OPUS = "anthropic/claude-opus-5-6"
 SOL = "openai-codex/gpt-6.2-sol"
 ASTRA = "openai-codex/gpt-6.3-astra"
@@ -453,6 +452,44 @@ class AuditTest(unittest.TestCase):
             settings, proc(agent="plan"), proc("resumed", parent_id="root", resumed=True),
         )
         self.assertEqual(run(settings, ["plan", "code_review"], data)["quality"], "accepted")
+
+    def test_resumes_cannot_inherit_the_main_session_through_an_agent(self) -> None:
+        settings = profile()
+        data = telemetry(
+            settings,
+            proc(),
+            proc("c", "executor", "root"),
+            proc("r", parent_id="c", resumed=True, no_model=True),
+            proc("r2", parent_id="r", resumed=True),
+        )
+        result = run(settings, ["default", "executor"], data)
+        self.assertEqual(result["quality"], "disqualified")
+        self.assertIn(
+            {"code": "unexpected_role", "field": "processes.r2.agent"},
+            result["deviations"],
+        )
+
+    def test_repeated_main_resumes_keep_the_continue_role(self) -> None:
+        settings = profile()
+        data = telemetry(
+            settings, proc(),
+            proc("r", parent_id="root", resumed=True),
+            proc("r2", parent_id="r", resumed=True),
+        )
+        self.assertEqual(run(settings, ["default"], data)["quality"], "accepted")
+
+    def test_cyclic_resume_chain_does_not_bind_to_the_continue_role(self) -> None:
+        settings = profile()
+        data = telemetry(
+            settings, proc(),
+            proc("r", parent_id="r2", resumed=True, no_model=True),
+            proc("r2", parent_id="r", resumed=True),
+        )
+        result = run(settings, ["default"], data)
+        self.assertIn(
+            {"code": "unexpected_role", "field": "processes.r2.agent"},
+            result["deviations"],
+        )
 
     def test_actual_producers_are_evaluated_when_a_model_drifted(self) -> None:
         settings = profile()

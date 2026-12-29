@@ -6,7 +6,10 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
-from eval_contract import Invalid, digest, freeze, loads
+from eval_contract import Invalid, arms, digest, freeze, loads, validate_frozen
+from eval_experiment import to_arm, validate_plan
+from test_av_eval_experiment import NEON, google, role
+from test_av_eval_experiment import profile as experiment_profile
 
 STAMP = "2026-01-01T00:00:00Z"
 CLI = Path(__file__).with_name("av_eval.py")
@@ -125,6 +128,55 @@ def inputs() -> tuple[dict, dict, dict]:
     return catalog, profile, plan
 
 
+def configured_arm(experiment: dict, uses: list[str], arm: dict) -> dict:
+    return to_arm(
+        experiment,
+        uses,
+        **{
+            key: arm[key]
+            for key in ("revision", "plugins", "instructions_sha256", "test_version", "grader_version")
+        },
+    )
+
+
+def single_arm_inputs(edition: str = "omp") -> tuple[dict, dict, dict]:
+    catalog, profile, plan = inputs()
+    catalog["families"][0]["split"] = "calibration"
+    profile.update(approved=False, baseline=None)
+    del profile["quality_baseline_id"]
+    for key in ("quality_baseline_id", "variable", "rules"):
+        del plan[key]
+    plan.update(purpose="single_arm", split="calibration")
+    if edition == "omp":
+        experiment = experiment_profile()
+        uses = ["default"]
+        plan["candidate"] = configured_arm(experiment, uses, plan["candidate"])
+        plan["experiments"] = {"candidate": {"profile": experiment, "uses": uses}}
+    else:
+        plan["candidate"]["edition"] = edition
+    return catalog, profile, plan
+
+
+def role_comparison_inputs(name: str = "plan") -> tuple[dict, dict, dict]:
+    catalog, profile, plan = inputs()
+    baseline = experiment_profile()
+    candidate = deepcopy(baseline)
+    candidate["routes"]["google"] = google()
+    group = "agents" if ":" in name else "roles"
+    if group == "agents":
+        baseline["agents"][name] = dict(baseline["roles"]["plan"])
+    candidate[group][name] = role(NEON, "google", "google", "xhigh")
+    uses = [name]
+    plan["experiments"] = {
+        "baseline": {"profile": baseline, "uses": uses},
+        "candidate": {"profile": candidate, "uses": uses},
+    }
+    profile["baseline"] = configured_arm(baseline, uses, profile["baseline"])
+    plan["candidate"] = configured_arm(candidate, uses, plan["candidate"])
+    plan["variable"] = {"kind": "role", "name": name}
+    return catalog, profile, plan
+
+
 class FreezeTests(unittest.TestCase):
     def test_digest_and_expanded_plan(self) -> None:
         catalog, profile, plan = inputs()
@@ -140,6 +192,158 @@ class FreezeTests(unittest.TestCase):
         plan["cases"][0]["repetition_ids"].append("2")
         self.assertNotEqual(
             frozen["plan_sha256"], freeze(catalog, profile, plan, STAMP)["plan_sha256"]
+        )
+
+    def test_single_arm_round_trip_without_an_approved_baseline(self) -> None:
+        for edition in ("omp", "claude"):
+            with self.subTest(edition=edition):
+                frozen = freeze(*single_arm_inputs(edition), STAMP)
+                validate_frozen(frozen)
+                validate_plan(frozen)
+                self.assertEqual(arms(frozen), ("candidate",))
+                self.assertEqual(set(frozen["arm_sha256"]), {"candidate"})
+                self.assertEqual(frozen["metric_profile"]["metrics"]["success_rate"]["unit"], "fraction")
+                self.assertEqual(frozen["family_splits"]["bug"], "calibration")
+                for field in ("quality_baseline_id", "rules", "variable", "calibration"):
+                    self.assertNotIn(field, frozen)
+
+    def test_calibration_rejects_comparison_fields_or_missing_experiment(self) -> None:
+        for key in ("quality_baseline_id", "rules", "variable", "calibration", "experiments"):
+            with self.subTest(key=key):
+                catalog, profile, plan = single_arm_inputs()
+                if key == "experiments":
+                    del plan[key]
+                else:
+                    plan[key] = inputs()[2].get(key, [])
+                expected = "missing_experiment" if key == "experiments" else "unexpected_field"
+                with self.assertRaisesRegex(Invalid, expected):
+                    freeze(catalog, profile, plan, STAMP)
+
+    def test_single_arm_still_validates_metric_definitions_and_case_scope(self) -> None:
+        catalog, profile, plan = single_arm_inputs()
+        profile["metric_profiles"]["quality"]["metrics"]["success_rate"]["unit"] = "count"
+        with self.assertRaisesRegex(Invalid, "success_rate"):
+            freeze(catalog, profile, plan, STAMP)
+
+        catalog, profile, plan = single_arm_inputs()
+        catalog["families"][0]["split"] = plan["split"] = "holdout"
+        with self.assertRaisesRegex(Invalid, "split_conflict"):
+            freeze(catalog, profile, plan, STAMP)
+
+        catalog, profile, plan = single_arm_inputs()
+        plan["cases"].append(dict(plan["cases"][0], case_id="extra", scope="informational"))
+        catalog["cases"].append(dict(catalog["cases"][0], case_id="extra"))
+        with self.assertRaisesRegex(Invalid, "plan.scope"):
+            freeze(catalog, profile, plan, STAMP)
+
+    def test_role_changes_model_and_reasoning_or_agent_override(self) -> None:
+        for name in ("plan", "qa:test-planner"):
+            with self.subTest(name=name):
+                catalog, profile, plan = role_comparison_inputs(name)
+                frozen = freeze(catalog, profile, plan, STAMP)
+                validate_frozen(frozen)
+                validate_plan(frozen)
+                changes = {row["path"]: row["after"] for row in frozen["differences"]}
+                group = "agents" if ":" in name else "roles"
+                self.assertEqual(changes[f"{group}.{name}.reasoning"], "xhigh")
+                self.assertEqual(changes[f"{group}.{name}.model"], NEON)
+                self.assertEqual(changes["routes.google"]["hosts"], google()["hosts"])
+                plan["variable"]["kind"] = "model"
+                with self.assertRaisesRegex(Invalid, "second_variable"):
+                    freeze(catalog, profile, plan, STAMP)
+                plan["variable"]["kind"] = "role"
+                del plan["experiments"]
+                with self.assertRaisesRegex(Invalid, "missing_experiment"):
+                    freeze(catalog, profile, plan, STAMP)
+
+    def test_model_comparison_rejects_route_changes_outside_the_arm(self) -> None:
+        catalog, profile, plan = inputs()
+        baseline = experiment_profile()
+        baseline["roles"]["plan"]["route"] = "dedicated"
+        baseline["routes"]["dedicated"] = deepcopy(baseline["routes"]["claude"])
+        candidate = deepcopy(baseline)
+        candidate["roles"]["plan"]["model"] = "anthropic/claude-opus-5-5"
+        candidate_route = candidate["routes"]["dedicated"]
+        candidate_route.update(operator="another-operator", billing_source="payg")
+        uses = ["plan"]
+        plan["experiments"] = {
+            "baseline": {"profile": baseline, "uses": uses},
+            "candidate": {"profile": candidate, "uses": uses},
+        }
+        profile["baseline"] = configured_arm(baseline, uses, profile["baseline"])
+        plan["candidate"] = configured_arm(candidate, uses, plan["candidate"])
+        plan["variable"] = {"kind": "model", "name": "plan"}
+
+        validate_plan(freeze(catalog, profile, plan, STAMP))
+
+        candidate_route["variant"] = "fast"
+        frozen = freeze(catalog, profile, plan, STAMP)
+        with self.assertRaisesRegex(Invalid, "second_variable"):
+            validate_plan(frozen)
+
+        plan["variable"]["kind"] = "role"
+        frozen = freeze(catalog, profile, plan, STAMP)
+        validate_plan(frozen)
+        self.assertIn(
+            {
+                "path": "routes.dedicated",
+                "before": baseline["routes"]["dedicated"],
+                "after": candidate_route,
+            },
+            frozen["differences"],
+        )
+
+    def test_experiment_backed_plugin_comparison_keeps_both_profiles_fixed(self) -> None:
+        catalog, profile, plan = role_comparison_inputs()
+        baseline = plan["experiments"]["baseline"]
+        plan["experiments"]["candidate"] = deepcopy(baseline)
+        plan["candidate"] = deepcopy(profile["baseline"])
+        plan["candidate"]["plugins"]["review"]["version"] = "2"
+        plan["variable"] = {"kind": "plugin", "name": "review"}
+        frozen = freeze(catalog, profile, plan, STAMP)
+        validate_plan(frozen)
+        self.assertEqual(frozen["differences"], [
+            {"path": "plugins.review.version", "before": "1", "after": "2"}
+        ])
+
+        plan["experiments"]["candidate"]["profile"]["routes"]["codex"]["variant"] = "fast"
+        frozen = freeze(catalog, profile, plan, STAMP)
+        with self.assertRaisesRegex(Invalid, "second_variable"):
+            validate_plan(frozen)
+
+    def test_experiment_comparison_rejects_second_role_and_wrong_arm_projection(self) -> None:
+        catalog, profile, plan = role_comparison_inputs()
+        plan["candidate"]["roles"][0]["operator"] = "not-the-approved-operator"
+        with self.assertRaisesRegex(Invalid, "experiment_mismatch"):
+            validate_plan(freeze(catalog, profile, plan, STAMP))
+
+        catalog, profile, plan = role_comparison_inputs()
+        plan["experiments"]["candidate"]["profile"]["roles"]["executor"]["reasoning"] = "low"
+        with self.assertRaisesRegex(Invalid, "second_variable"):
+            validate_plan(freeze(catalog, profile, plan, STAMP))
+
+    def test_role_can_change_only_the_variant_of_its_route(self) -> None:
+        catalog, profile, plan = role_comparison_inputs()
+        baseline = plan["experiments"]["baseline"]
+        plan["experiments"]["candidate"] = deepcopy(baseline)
+        plan["candidate"] = deepcopy(profile["baseline"])
+        for entry in plan["experiments"].values():
+            entry["profile"]["roles"]["plan"]["route"] = "dedicated"
+            entry["profile"]["routes"]["dedicated"] = deepcopy(entry["profile"]["routes"]["claude"])
+        plan["experiments"]["candidate"]["profile"]["routes"]["dedicated"]["variant"] = "fast"
+        frozen = freeze(catalog, profile, plan, STAMP)
+        validate_plan(frozen)
+        self.assertEqual([row["path"] for row in frozen["differences"]], ["routes.dedicated"])
+
+    def test_existing_claude_control_plan_identity_is_unchanged(self) -> None:
+        catalog, profile, plan = inputs()
+        profile["baseline"]["edition"] = "claude"
+        plan["candidate"]["edition"] = "claude"
+        plan["rules"][0]["source"]["edition"] = "claude"
+        plan["purpose"] = "claude_control"
+        self.assertEqual(
+            freeze(catalog, profile, plan, STAMP)["plan_sha256"],
+            "c6eb03a29cf4035af917d6517ceaf6b9401227a56aa119c0cff4eaeb32985ed7",
         )
 
     def test_plugin_without_model(self) -> None:

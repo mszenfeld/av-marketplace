@@ -101,6 +101,21 @@ class DecisionTests(unittest.TestCase):
                     ("INCOMPLETE", "unknown", "undetermined"),
                 )
 
+    def test_two_arm_attempt_requires_quality_baseline_id(self) -> None:
+        attempt = self.records[0]
+        del attempt["quality_baseline_id"]
+
+        result = self.result()
+        self.assertEqual(result["verdict"], "INCOMPLETE")
+        self.assertIn(
+            {
+                "code": "missing_field",
+                "field": "attempt.quality_baseline_id",
+                "attempt_id": attempt["attempt_id"],
+            },
+            result["reasons"],
+        )
+
     def test_no_external_profile_and_conflicting_split(self) -> None:
         bundle = self.bundle()
         result = build_result(bundle, {"r": self.root}, None)
