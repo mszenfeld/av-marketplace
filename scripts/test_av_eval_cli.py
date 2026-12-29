@@ -11,10 +11,12 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
 from av_eval import _history_skip_name
-from eval_contract import encode, freeze, loads
+from eval_contract import digest, encode, freeze, loads
 from test_av_eval_adapters import judge_records, save_jsonl
-from test_av_eval_contract import CLI, STAMP, inputs
+from test_av_eval_budget import single_arm_documents
+from test_av_eval_contract import CLI, STAMP, inputs, single_arm_inputs
 from test_av_eval_evidence import save, trial
+from test_av_eval_experiment import KIMI, proc, telemetry
 from test_av_eval_ledger import settlement
 
 
@@ -664,6 +666,213 @@ class ConsumerTests(unittest.TestCase):
         self.bundle.write_text(body)
         self.report(code=2)
         self.assertEqual(self.bundle.read_text(), body)
+
+
+class ExperimentCliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "offline demo"
+        subprocess.run(
+            [sys.executable, CLI.with_name("av_eval_examples.py"), "--out", self.root],
+            check=True,
+            capture_output=True,
+        )
+
+    def cli(self, *args: str | Path, code: int = 0, error: str | None = None) -> str:
+        proc = subprocess.run(
+            [sys.executable, CLI, *args], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(proc.returncode, code, proc.stderr)
+        if error is not None:
+            self.assertIn(error, proc.stderr)
+        return proc.stdout
+
+    def load(self, name: str) -> dict:
+        return loads((self.root / name).read_bytes())
+
+    def test_check_reports_roles_producers_and_routes(self) -> None:
+        output = self.cli(
+            "experiment", "check", "--profile", self.root / "experiment.json",
+            "--unattended",
+        )
+        checked = loads(output)
+        self.assertEqual(checked["roles"]["default"]["producer"], "anthropic")
+        self.assertEqual(checked["roles"]["executor"]["producer"], "openai")
+        self.assertEqual(checked["routes"]["codex"]["hosts"], ["chatgpt.com"])
+
+    def test_check_rejects_unsafe_experiment_profiles(self) -> None:
+        baseline = self.load("experiment.json")
+        for field, value, error in (
+            ("model", "unknown", "unknown_model"),
+            ("route", "codex", "provider_mismatch"),
+        ):
+            with self.subTest(field=field):
+                path = self.root / f"bad-{field}.json"
+                roles = baseline["roles"] | {"default": baseline["roles"]["default"] | {field: value}}
+                path.write_bytes(encode(baseline | {"roles": roles}))
+                self.cli("experiment", "check", "--profile", path, code=2, error=error)
+
+        baseline["routes"]["claude"]["hosts"] = ["foreign.example"]
+        path = self.root / "bad-host.json"
+        path.write_bytes(encode(baseline))
+        for filename, flags, error in (
+            (path.name, (), "host_not_allowed"),
+            ("experiment-sol-astra.json", (), "same_producer"),
+            ("experiment-kimi-no-consent.json", ("--unattended",), "automation_not_permitted"),
+        ):
+            with self.subTest(filename=filename):
+                self.cli(
+                    "experiment", "check", "--profile", self.root / filename, *flags,
+                    code=2, error=error,
+                )
+
+        self.cli("experiment", "check", "--profile", self.root / "experiment-kimi-no-consent.json")
+
+    def test_compare_identifies_the_changed_role(self) -> None:
+        base = self.root / "experiment.json"
+        command = ("experiment", "compare", "--base", base, "--candidate")
+        changed = loads(self.cli(*command, self.root / "experiment-candidate.json"))
+        self.assertEqual((changed["group"], changed["name"]), ("roles", "plan"))
+        self.assertIn("roles.plan.model", {change["path"] for change in changed["changes"]})
+        self.cli(*command, base, code=2, error="no_change")
+
+    def test_audit_writes_replayable_evidence_and_distinguishes_invalid_input(self) -> None:
+        plan = self.root / "calibration/lock.json"
+        uses = self.load("calibration/lock.json")["experiments"]["candidate"]["uses"]
+        telemetry_path = self.root / "experiment-telemetry.json"
+        raw = self.load(telemetry_path.name)
+        command = (
+            "experiment", "audit", "--plan", plan, "--run-id", "granted-run",
+            "--attempt-id", "attempt-7",
+        )
+        original, child = raw["responses"]
+        substituted = child | {"model": "openai-codex/gpt-6.3-astra"}
+        for name, responses, code, error in (
+            ("clean", [original, child], 0, None),
+            ("substituted", [original, substituted], 3, "model_mismatch"),
+            ("missing", [original], 3, "missing_response"),
+            ("malformed", [original, {"request_id": 17}], 2, "invalid_field"),
+        ):
+            with self.subTest(name=name):
+                input_path = self.root / f"{name}.telemetry"
+                evidence = raw | {"responses": responses}
+                input_path.write_bytes(encode(evidence))
+                out = self.root / f"{name}.audit"
+                self.cli(
+                    *command, "--arm", "candidate", "--telemetry", input_path, "--out", out,
+                    code=code, error=error if code == 2 else None,
+                )
+                if code == 2:
+                    self.assertFalse(out.exists())
+                    continue
+                recorded = self.load(out.name)
+                self.assertEqual((recorded["kind"], recorded["run_id"], recorded["attempt_id"]),
+                                 ("experiment_audit", "granted-run", "attempt-7"))
+                self.assertEqual(recorded["uses"], uses)
+                self.assertEqual(recorded["experiment_sha256"], digest(self.load("experiment.json")))
+                self.assertEqual({key: recorded[key] for key in evidence}, evidence)
+                self.assertEqual(recorded["quality"], "accepted" if code == 0 else "disqualified")
+                if error is not None:
+                    self.assertIn(error, {entry["code"] for entry in recorded["deviations"]})
+
+        out = self.root / "wrong-arm.audit"
+        self.cli(
+            *command, "--arm", "baseline", "--telemetry", telemetry_path, "--out", out,
+            code=2, error="missing_experiment",
+        )
+        self.assertFalse(out.exists())
+
+    def test_audit_refuses_to_replace_another_runs_evidence(self) -> None:
+        out = self.root / "run.audit"
+        command = (
+            "experiment", "audit", "--plan", self.root / "calibration/lock.json",
+            "--arm", "candidate", "--telemetry", self.root / "experiment-telemetry.json",
+            "--out", out,
+        )
+        self.cli(*command, "--run-id", "r1", "--attempt-id", "a1")
+        original = out.read_bytes()
+
+        self.cli(*command, "--run-id", "r2", "--attempt-id", "a2", code=2)
+        self.assertEqual(out.read_bytes(), original)
+
+    def test_audit_uses_the_independent_judging_policy(self) -> None:
+        catalog, metrics, plan, _, _ = single_arm_documents("trial")
+        judging = plan["experiments"]["judging"]
+        frozen = self.root / "judging.lock"
+        frozen.write_bytes(encode(freeze(catalog, metrics, plan, STAMP)))
+        raw = self.root / "judge.telemetry"
+        raw.write_bytes(encode(telemetry(judging["profile"], proc(agent="judge"))))
+        out = self.root / "judge.audit"
+        self.cli(
+            "experiment", "audit", "--plan", frozen, "--arm", "judging",
+            "--run-id", "judge-run", "--attempt-id", "judgment-7",
+            "--telemetry", raw, "--out", out,
+        )
+        recorded = self.load(out.name)
+        self.assertEqual(recorded["uses"], ["judge"])
+        self.assertEqual(recorded["experiment_sha256"], digest(judging["profile"]))
+        self.assertEqual(recorded["quality"], "accepted")
+
+    def test_freeze_validates_experiment_before_writing(self) -> None:
+        plan = self.root / "calibration-plan.json"
+        out = self.root / "lock.json"
+        command = (
+            "freeze", "--catalog", self.root / "calibration-catalog.json",
+            "--profile", self.root / "calibration-profile.json", "--out", out,
+        )
+        invalid = self.load(plan.name)
+        invalid["experiments"]["candidate"]["profile"] = self.load("experiment-kimi-no-consent.json")
+        invalid_path = self.root / "no-consent-plan.json"
+        invalid_path.write_bytes(encode(invalid))
+        self.cli(*command, "--plan", invalid_path, code=2, error="automation_not_permitted")
+        self.assertFalse(out.exists())
+        self.cli(*command, "--plan", plan)
+        self.assertEqual(self.load(out.name)["purpose"], "single_arm")
+
+    def test_freeze_requires_experiments_for_restricted_claude_single_arm(self) -> None:
+        catalog, profile, plan = single_arm_inputs("claude")
+        catalog["cases"][0]["consent"] = "local_only"
+        plan["candidate"]["roles"][0]["requested_model"] = KIMI
+        catalog_path = self.root / "claude-catalog.json"
+        profile_path = self.root / "claude-profile.json"
+        plan_path = self.root / "claude-plan.json"
+        out = self.root / "claude.lock"
+        for path, doc in ((catalog_path, catalog), (profile_path, profile), (plan_path, plan)):
+            path.write_bytes(encode(doc))
+
+        self.cli(
+            "freeze", "--catalog", catalog_path, "--profile", profile_path,
+            "--plan", plan_path, "--out", out, code=2, error="missing_experiment",
+        )
+        self.assertFalse(out.exists())
+
+    def test_calibrate_writes_an_unapproved_candidate_and_never_replaces_files(self) -> None:
+        out = self.root / "baseline-candidate.json"
+        command = (
+            "calibrate", "--bundle", self.root / "calibration-bundle.json",
+            "--root", f"demo={self.root}", "--out",
+        )
+        self.cli(*command, out)
+        candidate = self.load(out.name)
+        self.assertEqual((candidate["kind"], candidate["approved"], candidate["release"]),
+                         ("baseline_candidate", False, "not_applicable"))
+        self.assertEqual(candidate["coverage"], {"expected": 2, "completed": 2, "missing_required": []})
+        self.assertEqual(candidate["metrics"]["success_rate"]["value"], Decimal("0.5"))
+        self.assertEqual(candidate["experiment"]["profile"], self.load("experiment.json"))
+        original = out.read_bytes()
+        occupied = self.root / "occupied.json"
+        occupied.write_bytes(b"keep this")
+        link = self.root / "dangling.json"
+        target = self.root / "absent.json"
+        link.symlink_to(target)
+        for path in (out, occupied, link):
+            with self.subTest(path=path):
+                self.cli(*command, path, code=2)
+        self.assertEqual(out.read_bytes(), original)
+        self.assertEqual(occupied.read_bytes(), b"keep this")
+        self.assertEqual(link.readlink(), target)
+        self.assertFalse(target.exists())
 
 
 class BudgetCliTests(unittest.TestCase):

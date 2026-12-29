@@ -16,6 +16,7 @@ from uuid import uuid4
 from eval_budget import DIMENSIONS, add, build_quote, coverage, zero
 from eval_contract import (
     Invalid,
+    arms,
     digest,
     document,
     encode,
@@ -29,6 +30,7 @@ from eval_contract import (
     text,
     timestamp,
 )
+from eval_experiment import leaves_price_unknown, replay_audit
 
 _MONEY = ("api_usd", "plan_usd")
 _USAGE = tuple(key for key in DIMENSIONS if key != "attempts")
@@ -36,12 +38,13 @@ _MAX_USAGE = 10**15
 _PENDING = ("running", "ambiguous")
 _ROUTE = "role model reasoning operator billing_source"
 _STOP_PRIORITY = {
-    "billing_switched": 0,
-    "model_substituted": 1,
-    "over_limit": 2,
-    "payment_required": 3,
-    "rate_limited": 4,
-    "run_error": 5,
+    "experiment_deviation": 0,
+    "billing_switched": 1,
+    "model_substituted": 2,
+    "over_limit": 3,
+    "payment_required": 4,
+    "rate_limited": 5,
+    "run_error": 6,
 }
 _SCHEMA = (
     """CREATE TABLE periods (
@@ -156,6 +159,35 @@ def _evidence_ok(run: dict) -> bool:
     )
 
 
+def _role_group(run: dict) -> str:
+    return "judging" if run["stage"] == "judging" else run["arm"]
+
+
+def _audit_deviations(result: dict, experiment: dict, run_id: str) -> list[dict]:
+    field = "settlement.result.audit"
+    ref = result.get("audit")
+    require(ref is not None, field, "missing_audit")
+    try:
+        path = Path(ref["path"])
+        data = path.read_bytes() if path.is_file() else None
+        if data is None:
+            # Preserve FileNotFoundError for reconciliation of already verified results.
+            path.stat()
+    except (OSError, ValueError) as error:
+        raise Invalid("missing_audit", field) from error
+    if data is None:
+        raise Invalid("missing_audit", field)
+    require(
+        hashlib.sha256(data).hexdigest() == ref["sha256"],
+        field + ".sha256", "evidence_mismatch",
+    )
+
+    return replay_audit(
+        experiment["profile"], experiment["uses"], loads(data, field),
+        run_id=run_id, attempt_id=result["attempt_id"],
+    )["deviations"]
+
+
 def _live(run: dict, at: str) -> bool:
     return run["state"] == "running" and at < run["deadline"]
 
@@ -220,15 +252,18 @@ def _stop(
 
 
 def _policy(frozen: dict, budget: dict) -> dict:
+    roles = {
+        arm: (frozen["profile"]["baseline"] if arm == "baseline" else frozen[arm])["roles"]
+        for arm in arms(frozen)
+    }
+    if budget["judging"] is not None:
+        roles["judging"] = budget["judging"]["roles"]
+
     return {
+        "purpose": frozen["purpose"],
         "stop_cost": frozen["stop"]["cost"],
-        "roles": {
-            "baseline": frozen["profile"]["baseline"]["roles"],
-            "candidate": frozen["candidate"]["roles"],
-            "judging": budget["judging"]["roles"]
-            if budget["judging"] is not None
-            else [],
-        },
+        "roles": roles,
+        "experiments": frozen.get("experiments", {}),
     }
 
 
@@ -249,6 +284,7 @@ class _Book:
         self._trials: dict[str, dict[str, dict]] = {}
         self._baseline_groups: dict[str, dict[str, list[str]]] = {}
         self._resolved: dict[tuple[str, str], dict | None] = {}
+        self._verified_audits: dict[str, bool] = {}
 
         for row in db.execute("SELECT * FROM runs ORDER BY started_at, run_id"):
             sid, tid, state = row["series_id"], row["trial_id"], row["state"]
@@ -274,6 +310,23 @@ class _Book:
             self._resolved[key] = self._find_result(quote, trial)
         return self._resolved[key]
 
+    def _audit_ok(self, run: dict, policy: dict) -> bool:
+        experiment = policy.get("experiments", {}).get(_role_group(run))
+        if experiment is None:
+            return True
+
+        rid = run["run_id"]
+        if rid not in self._verified_audits:
+            try:
+                self._verified_audits[rid] = not _audit_deviations(run["result"], experiment, rid)
+            except Invalid:
+                self._verified_audits[rid] = False
+
+        return self._verified_audits[rid]
+
+    def evidence_ok(self, run: dict) -> bool:
+        return _evidence_ok(run) and self._audit_ok(run, self.series[run["series_id"]]["policy"])
+
     def _matches_assessment(self, run: dict, trial: dict, frozen_at: str) -> bool:
         if (
             run["arm"] != "baseline"
@@ -281,8 +334,16 @@ class _Book:
             or run["started_at"] < frozen_at
         ):
             return False
-        origin = self.trials(self.series[run["series_id"]]["quote"])[trial["trial_id"]]
-        return origin["assessment_sha256"] == trial["assessment_sha256"]
+        owner = self.series[run["series_id"]]
+        policy = owner["policy"]
+        origin = self.trials(owner["quote"])[trial["trial_id"]]
+        return (
+            policy.get("purpose") != "single_arm"
+            and origin["assessment_sha256"] == trial["assessment_sha256"]
+            and origin.get("experiment_sha256") == trial.get("experiment_sha256")
+            and origin.get("uses") == trial.get("uses")
+            and self._audit_ok(run, policy)
+        )
 
     @cached_property
     def _completion_sequences(self) -> dict[str, int]:
@@ -566,9 +627,11 @@ def _validate_settlement(settlement: dict) -> None:
         settlement["status"] != "completed" or result is not None, "settlement.result"
     )
     if result is not None:
-        fields(result, "settlement.result", "attempt_id execution output")
+        fields(result, "settlement.result", "attempt_id execution output", "audit")
         text(result["attempt_id"], "settlement.result.attempt_id")
-        for key in ("execution", "output"):
+        for key in ("execution", "output", "audit"):
+            if key not in result:
+                continue
             name = f"settlement.result.{key}"
             ref = result[key]
             fields(ref, name, "path sha256")
@@ -643,19 +706,19 @@ def _judging_inputs(
             tid in book.pending and _live(book.pending[tid], at) for tid in missing
         )
         return [], _decision("wait" if waiting else "refused", "not_ready")
-    if not all(map(_evidence_ok, resolved)):
+    if not all(map(book.evidence_ok, resolved)):
         return [], _refuse("result_missing")
     return [
         {"run_id": r["run_id"], "output": r["result"]["output"]} for r in resolved
     ], None
 
 
-def _present_run(run: dict) -> dict:
+def _present_run(run: dict, book: _Book) -> dict:
     return run | {
         "started_at": _display(run["started_at"]),
         "ended_at": _display(run["ended_at"]),
         "deadline": _display(run["deadline"]),
-        "evidence_ok": _evidence_ok(run),
+        "evidence_ok": book.evidence_ok(run),
     }
 
 
@@ -906,9 +969,12 @@ class Ledger:
         at: str,
     ) -> dict:
         sid, tid, quote = series["series_id"], trial["trial_id"], series["quote"]
+        audited = "experiment_sha256" in trial
+        if audited and digest(config) != trial["config_sha256"]:
+            return _refuse("config_mismatch")
         result = book.resolve(quote, trial)
         if result is not None:
-            if not _evidence_ok(result):
+            if not book.evidence_ok(result):
                 return _refuse("result_missing")
             return {
                 "decision": "reuse",
@@ -936,7 +1002,7 @@ class Ledger:
             return dict(_refuse("stopped"), stop_reason=series["stop_reason"])
         if book.unbounded:
             return _refuse("unreconciled_charge")
-        if digest(config) != trial["config_sha256"]:
+        if not audited and digest(config) != trial["config_sha256"]:
             return _refuse("config_mismatch")
         require(type(input_tokens) is int and input_tokens >= 0, "input_tokens")
         if input_tokens > trial["run"]["context_tokens"]:
@@ -1123,14 +1189,42 @@ class Ledger:
             ).fetchone()
             require(duplicate is None, "settlement.result.execution", "evidence_reused")
 
-        role_group = "judging" if run["stage"] == "judging" else run["arm"]
-        roles = series["policy"]["roles"][role_group]
+        role_group = _role_group(run)
+        policy = series["policy"]
+        roles = policy["roles"][role_group]
+        experiment = policy.get("experiments", {}).get(role_group)
+        completed = status == "completed"
+        deviations = None
+        if experiment is not None and result is not None and (completed or "audit" in result):
+            try:
+                deviations = _audit_deviations(result, experiment, run_id)
+            except Invalid as error:
+                if (
+                    evidence is None
+                    or result != run["result"]
+                    or not isinstance(error.__cause__, FileNotFoundError)
+                ):
+                    raise
+                # A lost audit can still support billing reconciliation, but not reuse.
+                prior = db.execute(
+                    "SELECT detail FROM events WHERE run_id=? AND kind='settle'", (run_id,)
+                ).fetchone()
+                if prior is None:
+                    raise
+                deviations = loads(prior["detail"]).get("experiment_deviations")
+                if deviations is None:
+                    raise
+
+        price_deviated = deviations is not None and leaves_price_unknown(
+            deviations, completed=completed
+        )
+        audit_deviated = price_deviated or (completed and bool(deviations))
         routes_unknown = False
-        if roles and (ambiguous or status == "completed"):
+        if roles and (ambiguous or completed):
             reported_roles = {route["role"] for route in routes}
             routes_unknown = any(role["role"] not in reported_roles for role in roles)
         require(
-            ambiguous or status != "completed" or not routes_unknown,
+            ambiguous or not completed or audit_deviated or not routes_unknown,
             "settlement.routes",
             "unknown_route",
         )
@@ -1146,13 +1240,14 @@ class Ledger:
         unbounded = False
         if ambiguous:
             state = "ambiguous"
-            unbounded = billing or model or routes_unknown
-        elif status == "completed" and not (billing or model):
+            unbounded = billing or model or routes_unknown or price_deviated
+        elif completed and not (billing or model or audit_deviated):
             state = "completed"
         else:
             state = "failed"
         error = settlement["error"]
         stops = (
+            (audit_deviated, "experiment_deviation"),
             (billing, "billing_switched"),
             (model, "model_substituted"),
             (not _fits(charged, reserve), "over_limit"),
@@ -1181,25 +1276,18 @@ class Ledger:
             ),
         )
         if evidence is not None:
-            detail = evidence
+            kind, detail = "reconcile", dict(evidence)
             if run["settlement"] is not None:
                 # A late duplicate of the original submission still gets its own receipt.
-                detail = evidence | {
-                    "original": {
-                        "settlement": run["settlement"],
-                        "reply": _settled(run),
-                    }
+                detail["original"] = {
+                    "settlement": run["settlement"],
+                    "reply": _settled(run),
                 }
-            _event(db, at, "reconcile", detail, series_id=sid, run_id=run_id)
         else:
-            _event(
-                db,
-                at,
-                "settle",
-                {"state": state, "charged": charged},
-                series_id=sid,
-                run_id=run_id,
-            )
+            kind, detail = "settle", {"state": state, "charged": charged}
+        if deviations is not None:
+            detail["experiment_deviations"] = deviations
+        _event(db, at, kind, detail, series_id=sid, run_id=run_id)
         if reason is not None:
             _stop(db, series, "all", reason, at)
         return _settled(
@@ -1228,7 +1316,7 @@ class Ledger:
             if db is None:
                 raise Invalid("no_approval", "series")
             row = db.execute(
-                "SELECT state FROM series WHERE series_id=?", (sid,)
+                "SELECT state,stop_reason FROM series WHERE series_id=?", (sid,)
             ).fetchone()
             if row is None:
                 raise Invalid("no_approval", "series")
@@ -1245,6 +1333,7 @@ class Ledger:
                 require(row["state"] != "closed", "series", "closed")
                 if row["state"] != "stopped":
                     return
+                require(row["stop_reason"] != "experiment_deviation", "series", "not_retryable")
                 db.execute(
                     "UPDATE series SET state='approved',stop_scope=NULL,stop_reason=NULL WHERE series_id=?",
                     (sid,),
@@ -1262,7 +1351,8 @@ class Ledger:
         with self._transaction() as db:
             if db is None:
                 return []
-            return [_present_run(run) for run in _Book(db).relevant(quote)]
+            book = _Book(db)
+            return [_present_run(run, book) for run in book.relevant(quote)]
 
     def status(self, series_id: str, at: str) -> dict:
         """Report coverage, remaining capacity and the report bundle's stop reason."""
@@ -1277,7 +1367,7 @@ class Ledger:
             quote = series["quote"]
             rows = book.relevant(quote)
             for run in rows:
-                run["evidence_ok"] = _evidence_ok(run)
+                run["evidence_ok"] = book.evidence_ok(run)
             summary = coverage(quote, rows)
             visible = [
                 r

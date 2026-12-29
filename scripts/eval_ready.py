@@ -39,7 +39,7 @@ _ENTRY_RANK = {state: rank for rank, state in enumerate((
     "regression", "unverified_failure", "waived_regression", "checked", "reused", "error", "incomplete", "stale",
 ))}
 _FILE_KEYS = ("root", "path", "sha256", "selector")
-_RULE_FILES = ("eval_select.py", "eval_ready.py", "l0_select.py", "l0_recordings/index.json")
+_RULE_FILES = ("eval_experiment.py", "eval_select.py", "eval_ready.py", "l0_select.py", "l0_recordings/index.json")
 
 
 @dataclass(frozen=True)

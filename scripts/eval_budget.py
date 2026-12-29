@@ -3,7 +3,7 @@
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from copy import deepcopy
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from heapq import heappop, heappush
 from itertools import product
@@ -12,8 +12,8 @@ from statistics import median
 
 from eval_adapters import read_source
 from eval_contract import (
-    ARMS,
     Invalid,
+    arms,
     digest,
     document,
     fields,
@@ -29,6 +29,7 @@ from eval_contract import (
     validate_frozen,
 )
 from eval_evidence import reconcile
+from eval_experiment import experiment_sha256, validate_plan
 from eval_metrics import cost_totals, duration
 from eval_result import distinct_rows
 
@@ -109,11 +110,11 @@ def _budget_limits(budget: dict, arm_configs: dict) -> dict:
     document(budget, "budget")
     fields(budget, "budget", "kind schema_version parallel arms judging limits human_s")
     positive(budget["parallel"], "budget.parallel")
-    arms = budget["arms"]
-    fields(arms, "budget.arms", " ".join(ARMS))
-    for arm in ARMS:
+    arm_limits = budget["arms"]
+    fields(arm_limits, "budget.arms", " ".join(arm_configs))
+    for arm, config in arm_configs.items():
         _validate_run(
-            arms[arm], f"budget.arms.{arm}", uses_model=arm_configs[arm]["uses_model"]
+            arm_limits[arm], f"budget.arms.{arm}", uses_model=config["uses_model"]
         )
     judging = budget["judging"]
     if judging is not None:
@@ -216,33 +217,32 @@ def _trials(
     frozen: dict, executions: dict, judging: dict | None
 ) -> tuple[list[dict], int]:
     work, judges = [], []
-    grader_version = frozen["candidate"]["grader_version"]
-    judge_config = (
-        None
-        if judging is None
-        else digest({"grader_version": grader_version, "roles": judging["roles"]})
+    active_arms = arms(frozen)
+    grading_scope = (
+        {"purpose": "single_arm"}
+        if frozen["purpose"] == "single_arm"
+        else {"quality_baseline_id": frozen["quality_baseline_id"]}
     )
     grading = digest(
         {
-            "quality_baseline_id": frozen["quality_baseline_id"],
+            **grading_scope,
             "metric_profile": frozen["metric_profile"],
-            "grader_version": grader_version,
+            "grader_version": frozen["candidate"]["grader_version"],
         }
     )
     for group in ("calibration", "cases"):
-        for case in frozen[group]:
+        for case in frozen.get(group, ()):
             case_input = {
                 k: v for k, v in case.items() if k not in ("scope", "repetition_ids")
             }
             case_work = []
             for rep in case["repetition_ids"]:
-                for arm in ARMS:
+                for arm in active_arms:
                     execution = executions[arm]
-                    config = frozen["arm_sha256"][arm]
                     trial_id = digest(
                         {
                             "stage": "work",
-                            "config_sha256": config,
+                            "config_sha256": execution["config_sha256"],
                             "case": case_input,
                             "repetition_id": rep,
                             "run": execution["run"],
@@ -257,7 +257,6 @@ def _trials(
                             "case_version": case["case_version"],
                             "repetition_ids": [rep],
                             "depends_on": [],
-                            "config_sha256": config,
                             "assessment_sha256": grading,
                             **execution,
                         }
@@ -269,14 +268,14 @@ def _trials(
             if judging["per"] == "trial":
                 groups = ((trial,) for trial in case_work)
             else:
-                groups = (case_work[i :: len(ARMS)] for i in range(len(ARMS)))
+                groups = (case_work[i :: len(active_arms)] for i in range(len(active_arms)))
             execution = executions["judging"]
             for group_work in groups:
                 deps = sorted(trial["trial_id"] for trial in group_work)
                 trial_id = digest(
                     {
                         "stage": "judging",
-                        "config_sha256": judge_config,
+                        "config_sha256": execution["config_sha256"],
                         "depends_on": deps,
                         "run": execution["run"],
                     }
@@ -296,7 +295,6 @@ def _trials(
                             trial["repetition_ids"][0] for trial in group_work
                         ],
                         "depends_on": deps,
-                        "config_sha256": judge_config,
                         "assessment_sha256": assessment,
                         **execution,
                     }
@@ -423,12 +421,17 @@ def build_quote(frozen: dict, budget: dict, tariff: dict, at: str) -> dict:
     """Validate documents and quote all planned trials without external state."""
     validate_frozen(frozen)
     arm_configs = {
-        "baseline": frozen["profile"]["baseline"],
-        "candidate": frozen["candidate"],
+        arm: frozen["profile"]["baseline"] if arm == "baseline" else frozen[arm]
+        for arm in arms(frozen)
     }
     limits = _budget_limits(budget, arm_configs)
-    entries = _tariff_entries(tariff)
+    judging = budget["judging"]
     now = timestamp(at, "at")
+    validate_plan(
+        frozen, as_of=now.astimezone(UTC).date(),
+        judging_roles=judging["roles"] if judging is not None else None,
+    )
+    entries = _tariff_entries(tariff)
     valid_from = timestamp(tariff["valid_from"], "tariff.valid_from")
     valid_to = timestamp(tariff["valid_to"], "tariff.valid_to")
     require(valid_from < valid_to, "tariff.valid_to")
@@ -436,21 +439,36 @@ def build_quote(frozen: dict, budget: dict, tariff: dict, at: str) -> dict:
     if not valid_from <= now <= valid_to:
         refuse.append({"code": "stale_tariff", "field": "tariff"})
 
-    roles = {arm: arm_configs[arm]["roles"] for arm in ARMS}
-    runs = {arm: budget["arms"][arm] for arm in ARMS}
-    judging = budget["judging"]
+    configs = {
+        arm: (config, budget["arms"][arm]) for arm, config in arm_configs.items()
+    }
     if judging is not None:
-        roles["judging"] = judging["roles"]
-        runs["judging"] = judging["run"]
+        configs["judging"] = (
+            {"grader_version": frozen["candidate"]["grader_version"], "roles": judging["roles"]},
+            judging["run"],
+        )
+    experiments = frozen.get("experiments", {})
     executions, routes = {}, {}
-    for name, run in runs.items():
-        bound, issues = ceiling(roles[name], run, entries)
-        run_routes = dict.fromkeys(map(_route, roles[name]))
+    for name, (config, run) in configs.items():
+        experiment = experiments.get(name)
+        if experiment is not None:
+            identity = {
+                "experiment_sha256": experiment_sha256(experiment["profile"]),
+                "uses": list(experiment["uses"]),
+            }
+            config_hash = digest(config | identity)
+        else:
+            identity = {}
+            config_hash = frozen["arm_sha256"].get(name) or digest(config)
+        bound, issues = ceiling(config["roles"], run, entries)
+        run_routes = dict.fromkeys(map(_route, config["roles"]))
         routes.update(run_routes)
         executions[name] = {
+            "config_sha256": config_hash,
             "run": deepcopy(run),
             "routes": [dict(zip(_ROUTE_FIELDS, route)) for route in run_routes],
             "ceiling": bound,
+            **identity,
         }
         refuse.extend(issues)
 
@@ -471,7 +489,7 @@ def build_quote(frozen: dict, budget: dict, tariff: dict, at: str) -> dict:
     repetitions = {
         rep
         for group in ("calibration", "cases")
-        for case in frozen[group]
+        for case in frozen.get(group, ())
         for rep in case["repetition_ids"]
     }
     quote = {
@@ -497,8 +515,8 @@ def build_quote(frozen: dict, budget: dict, tariff: dict, at: str) -> dict:
         "refusals": refusals,
         "startable": not refusals,
         "counts": {
-            "cases": len(frozen["calibration"]) + len(frozen["cases"]),
-            "arms": len(ARMS),
+            "cases": len(frozen.get("calibration", ())) + len(frozen["cases"]),
+            "arms": len(arm_configs),
             "models": sorted({model for model, _, _ in routes}),
             "repetitions": len(repetitions),
             "work": work_count,

@@ -4,12 +4,184 @@ import sys
 import tempfile
 import unittest
 from copy import deepcopy
+from decimal import Decimal
 from pathlib import Path
 
-from eval_contract import freeze
-from eval_result import build_result
-from test_av_eval_contract import CLI, STAMP, inputs
+from eval_budget import build_quote
+from eval_contract import Invalid, freeze
+from eval_ledger import Ledger
+from eval_result import build_candidate, build_result
+from test_av_eval_budget import single_arm_documents, tariff_entry
+from test_av_eval_contract import (
+    CLI,
+    STAMP,
+    configured_arm,
+    inputs,
+    role_comparison_inputs,
+)
 from test_av_eval_evidence import save, trial
+from test_av_eval_experiment import KIMI, role, route
+from test_av_eval_ledger import (
+    actual_routes,
+    audit_bundle,
+    audited_record,
+    file_result,
+    period,
+    settings,
+    settlement,
+    stamp,
+    work,
+)
+
+
+class BaselineCandidateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.roots = {"r": self.root}
+
+    def test_calibration_replays_audits_and_preserves_a_failed_attempts_cost(self) -> None:
+        catalog, metrics, plan, budget, tariff = single_arm_documents()
+        plan["cases"][0]["repetition_ids"] = ["1", "2", "3"]
+        frozen = freeze(catalog, metrics, plan, STAMP)
+        parts = (frozen, budget, tariff)
+        quote = build_quote(*parts, STAMP)
+        ledger = Ledger(self.root / "ledger.sqlite3")
+        ledger.set_period(period(), STAMP)
+        cap = quote["totals"]["maximum"]
+        ledger.approve(*parts, cap["api_usd"], cap["plan_usd"], "approved", STAMP)
+
+        def settle_rep(rep: str, outcome: str, response: dict | None = None) -> dict:
+            item = work(quote, rep=rep)
+            start = 1 + (int(rep) - 1) * 3
+            grant = ledger.claim(
+                "run", item["trial_id"], settings(parts, item), 100, "test", stamp(start)
+            )
+            record = audited_record(
+                self.root, frozen, item, grant, outcome=outcome,
+                response=response, forged=True, start=start,
+            )
+            self.assertNotIn("quality_baseline_id", record)
+            reply = ledger.settle(
+                settlement(grant, actual_routes(parts, item), status="completed",
+                           result=file_result(self.root, record)),
+                stamp(start + 2),
+            )
+            self.assertEqual(reply["state"], "failed" if response else "completed")
+            return record
+
+        records = [settle_rep("1", "success"), settle_rep("2", "failure")]
+        without_third = build_candidate(audit_bundle(self.root, frozen, records), self.roots)
+        records.append(settle_rep("3", "success", {"fallback": True}))
+        stop = ledger.status("run", stamp(10))["bundle_stop_reason"]
+        bundle = audit_bundle(self.root, frozen, records, stop)
+        result = build_candidate(bundle, self.roots)
+        self.assertEqual((result["kind"], result["approved"], result["release"]),
+                         ("baseline_candidate", False, "not_applicable"))
+        self.assertEqual(result["profile"], metrics)
+        self.assertEqual(result["attempts"], 3)
+        self.assertEqual(result["reliability"]["disqualified"], 1)
+        for calibration in (result, without_third):
+            with self.subTest(disqualified=calibration["reliability"]["disqualified"]):
+                metric = calibration["metrics"]["success_rate"]
+                self.assertEqual((metric["state"], metric["expected"]), ("partial", 3))
+                self.assertEqual(metric["reason"], "missing_repetition")
+                self.assertEqual((metric["value"], metric["denominator"]), (Decimal("0.5"), 2))
+                self.assertEqual(calibration["coverage"], {
+                    "expected": 3, "completed": 2,
+                    "missing_required": [("candidate", "test", "1", "3")],
+                })
+        self.assertEqual(result["candidate"], frozen["candidate"])
+        self.assertEqual(result["experiment"], {
+            **frozen["experiments"]["candidate"],
+            "experiment_sha256": work(quote)["experiment_sha256"],
+        })
+        self.assertEqual(result["costs"][0]["total"], 3)
+        with self.assertRaisesRegex(Invalid, "single_arm"):
+            build_result(bundle, self.roots, None)
+
+    def test_single_arm_requires_consent_and_a_limit_before_any_grant(self) -> None:
+        catalog, metrics, plan, budget, tariff = single_arm_documents()
+        frozen = freeze(catalog, metrics, plan, STAMP)
+        ledger = Ledger(self.root / "ledger.sqlite3")
+        ledger.set_period(period(), STAMP)
+        quote = build_quote(frozen, budget, tariff, STAMP)
+        item = work(quote)
+        claim = (
+            "run", item["trial_id"], settings((frozen, budget, tariff), item),
+            100, "test", stamp(1),
+        )
+        self.assertEqual(ledger.claim(*claim)["reason"], "no_approval")
+        budget["limits"]["series"]["calls"] = None
+        with self.assertRaisesRegex(Invalid, "missing_limit"):
+            ledger.approve(
+                frozen, budget, tariff, 0, quote["totals"]["maximum"]["plan_usd"],
+                "approved", STAMP,
+            )
+        self.assertEqual(ledger.claim(*claim)["reason"], "no_approval")
+        self.assertEqual(ledger.runs(quote), [])
+
+    def test_paid_calibration_cannot_be_approved_without_provider_consent(self) -> None:
+        catalog, metrics, plan, budget, tariff = single_arm_documents()
+        policy = plan["experiments"]["candidate"]
+        profile = policy["profile"]
+        profile["routes"]["kimi"] = route(
+            "kimi-code", "api.kimi.com", "kimi", data_scope="public_only"
+        )
+        profile["roles"]["default"] = role(KIMI, "moonshot", "kimi")
+        plan["candidate"] = configured_arm(profile, policy["uses"], plan["candidate"])
+        frozen = freeze(catalog, metrics, plan, STAMP)
+        tariff["entries"] = [tariff_entry(KIMI, operator="kimi")]
+        ledger = Ledger(self.root / "ledger.sqlite3")
+        ledger.set_period(period(), STAMP)
+        with self.assertRaisesRegex(Invalid, "automation_not_permitted"):
+            ledger.approve(frozen, budget, tariff, 0, 30, "approved", STAMP)
+
+    def test_results_semantically_validate_directly_supplied_frozen_experiments(self) -> None:
+        catalog, profile, plan = role_comparison_inputs()
+        plan["experiments"]["baseline"]["profile"]["routes"]["claude"]["hosts"] = ["other.example"]
+        frozen = freeze(catalog, profile, plan, STAMP)
+        entry, = build_result(audit_bundle(self.root, frozen, []), self.roots, profile)["series"]
+        self.assertEqual(entry["verdict"], "INCOMPLETE")
+        self.assertIn("host_not_allowed", {reason["code"] for reason in entry["reasons"]})
+
+        catalog, profile, plan, _, _ = single_arm_documents()
+        plan["experiments"]["candidate"]["profile"]["routes"]["claude"]["hosts"] = ["other.example"]
+        frozen = freeze(catalog, profile, plan, STAMP)
+        with self.assertRaisesRegex(Invalid, "host_not_allowed"):
+            build_candidate(audit_bundle(self.root, frozen, []), self.roots)
+
+    def test_results_exclude_attempts_with_missing_or_swapped_audits(self) -> None:
+        catalog, profile, plan = role_comparison_inputs()
+        plan["cases"][0]["repetition_ids"] = ["1", "2"]
+        frozen = freeze(catalog, profile, plan, STAMP)
+        records = [
+            audited_record(
+                self.root, frozen, {"stage": arm, "arm": arm, "repetition_ids": [rep]},
+                {"run_id": f"{arm}-{rep}"},
+            )
+            for arm in ("baseline", "candidate") for rep in ("1", "2")
+        ]
+        other, target = records[-2:]
+        for ref, code in ((None, "missing_audit"), (other["evidence"]["audit"], "identity_conflict")):
+            with self.subTest(code=code):
+                invalid = deepcopy(target)
+                if ref is None:
+                    del invalid["evidence"]["audit"]
+                else:
+                    invalid["evidence"]["audit"] = ref
+
+                bundle = audit_bundle(self.root, frozen, [*records[:-1], invalid])
+                entry, = build_result(bundle, self.roots, profile)["series"]
+                execution = entry["execution"]
+                row = next(r for r in execution["attempts"] if r["attempt_id"] == target["attempt_id"])
+                self.assertIn(code, {issue["code"] for issue in row["issues"]})
+                self.assertEqual(row["functional_outcome"], "unknown")
+                self.assertEqual(execution["missing_required"], [("candidate", "test", "1", "2")])
+                metric = next(m for m in entry["metrics"] if m["metric"] == "success_rate")["candidate"]
+                self.assertEqual((metric["state"], metric["n"], metric["expected"]), ("partial", 1, 2))
+                self.assertEqual((metric["numerator"], metric["denominator"]), (1, 1))
 
 
 def _control_inputs() -> tuple[dict, dict, dict]:
@@ -100,6 +272,21 @@ class DecisionTests(unittest.TestCase):
                     (result["verdict"], result["change"], result["release"]),
                     ("INCOMPLETE", "unknown", "undetermined"),
                 )
+
+    def test_two_arm_attempt_requires_quality_baseline_id(self) -> None:
+        attempt = self.records[0]
+        del attempt["quality_baseline_id"]
+
+        result = self.result()
+        self.assertEqual(result["verdict"], "INCOMPLETE")
+        self.assertIn(
+            {
+                "code": "missing_field",
+                "field": "attempt.quality_baseline_id",
+                "attempt_id": attempt["attempt_id"],
+            },
+            result["reasons"],
+        )
 
     def test_no_external_profile_and_conflicting_split(self) -> None:
         bundle = self.bundle()

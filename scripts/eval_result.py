@@ -8,6 +8,7 @@ from eval_adapters import read_source
 from eval_contract import (
     ARMS,
     Invalid,
+    arms,
     digest,
     document,
     loads,
@@ -17,32 +18,71 @@ from eval_contract import (
     validate_frozen,
 )
 from eval_evidence import attempt_facts, load_evidence, proof_key, reconcile, unit
+from eval_experiment import experiment_sha256, replay_audit, validate_plan
 from eval_metrics import cost_totals, duration, measure, summarize, unavailable
 
 
 def _matrix(plan: dict) -> dict:
+    active_arms = arms(plan)
     return {
         (arm, case["case_id"], case["case_version"], rep): (case, scope)
         for group in ("cases", "calibration")
-        for case in plan[group]
+        for case in plan.get(group, ())
         for scope in [case["scope"] if group == "cases" else "calibration"]
-        for arm in ARMS
+        for arm in active_arms
         for rep in case["repetition_ids"]
     }
 
 
-def _check_attempt(row: dict, case: dict, plan: dict, series: dict) -> None:
-    require(
-        row["quality_baseline_id"] == plan["quality_baseline_id"],
-        "quality_baseline_id",
-        "baseline_mismatch",
-    )
+def _check_audit(row: dict, experiment: dict, roots: dict[str, Path]) -> None:
+    try:
+        ref = row["evidence"].get("audit")
+        require(ref is not None, "evidence.audit", "missing_audit")
+        if any(issue.get("proof") == "audit" for issue in row["issues"]):
+            return
+
+        recorded = loads(load_evidence(ref, roots), "experiment_audit")
+        document(recorded, "experiment_audit")
+        # A bundle binds the audit to its attempt. Only the ledger knows the granted run ID.
+        checked = replay_audit(
+            experiment["profile"], experiment["uses"], recorded,
+            run_id=recorded.get("run_id"), attempt_id=row["attempt_id"],
+        )
+    except Invalid as error:
+        row["issues"].append(dict(error.issue, proof="audit"))
+        return
+
+    row["audit_status"] = checked["quality"]
+    if checked["deviations"]:
+        row["experiment_deviations"] = checked["deviations"]
+        row["attempt_verdict"] = "disqualified"
+        row["issues"].append({"code": "experiment_deviation", "field": "evidence.audit"})
+
+
+def _check_attempt(
+    row: dict, case: dict, plan: dict, series: dict, roots: dict[str, Path],
+) -> None:
+    if plan["purpose"] != "single_arm":
+        require(
+            "quality_baseline_id" in row, "attempt.quality_baseline_id", "missing_field"
+        )
+        require(
+            row["quality_baseline_id"] == plan["quality_baseline_id"],
+            "quality_baseline_id",
+            "baseline_mismatch",
+        )
     require(
         row["series_id"] == plan["series_id"]
         and row["plan_sha256"] == plan["plan_sha256"],
         "plan_sha256",
         "plan_mismatch",
     )
+    experiment = plan.get("experiments", {}).get(row["arm"])
+    if row["execution_status"] == "completed" and experiment is not None:
+        _check_audit(row, experiment, roots)
+        if row["issues"]:
+            row["functional_outcome"] = "unknown"
+
     start = timestamp(row["started_at"], "started_at")
     require(
         start >= timestamp(plan["frozen_at"], "frozen_at")
@@ -210,6 +250,8 @@ def _collect(
     roots: dict[str, Path],
     profile: dict | None,
     control_profile: dict | None,
+    *,
+    calibration: bool = False,
 ) -> dict:
     sid = series["series_id"]
     issues, rows = [], []
@@ -218,13 +260,23 @@ def _collect(
         try:
             lock = loads(load_evidence(series["frozen_plan"], roots), "frozen_plan")
             validate_frozen(lock)
+            validate_plan(lock)
             plan = lock
         except Invalid as error:
+            if calibration:
+                raise
             issues.append(error.issue)
     else:
+        require(not calibration, "series.frozen_plan", "missing_field")
         issues.append({"code": "missing_field", "field": "series.frozen_plan"})
-    if plan and plan["purpose"] == "claude_control":
-        profile = control_profile
+    if calibration:
+        require(plan["purpose"] == "single_arm", "plan.purpose", "not_single_arm")
+        profile = plan["profile"]
+    elif plan:
+        require(plan["purpose"] != "single_arm", "plan.purpose", "single_arm")
+        if plan["purpose"] == "claude_control":
+            profile = control_profile
+
     if profile is None:
         issues.append({"code": "missing_baseline", "field": "profile"})
     elif plan:
@@ -276,7 +328,7 @@ def _collect(
         elif case and "adapter" not in row:
             try:
                 require(series.get("started_at"), "series.started_at", "missing_field")
-                _check_attempt(row, case, plan, series)
+                _check_attempt(row, case, plan, series, roots)
             except Invalid as error:
                 row["issues"].append(error.issue)
                 row["functional_outcome"] = "unknown"
@@ -293,7 +345,7 @@ def _collect(
         if row["functional_outcome"] != "unknown" and not row["issues"]:
             remaining.discard(unit(row)[1:])
     missing = sorted(key for key in remaining if matrix[key][1] == "required")
-    if plan and not any(r["arm"] == "baseline" for r in rows):
+    if plan and "baseline" in arms(plan) and not any(r["arm"] == "baseline" for r in rows):
         issues.append({"code": "missing_baseline", "field": "execution.baseline"})
     if missing:
         issues.append(
@@ -376,23 +428,30 @@ def _cross_checks(series: list[dict]) -> None:
             flag(owners, "evidence_reused", "execution_or_judgment")
 
 
-def _compare(entry: dict, summaries: dict) -> None:
-    plan = entry["plan"]
-    rules = {rule["metric"]: rule for rule in plan["rules"]}
-    specs = plan["metric_profile"]["metrics"]
-    expected = sum(
+def _required_repetitions(plan: dict) -> int:
+    return sum(
         len(case["repetition_ids"])
         for case in plan["cases"]
         if case["scope"] == "required"
     )
+
+
+def _account_for_missing_repetitions(metric: dict, missing: int) -> None:
+    if missing > 0:
+        metric["expected"] += missing
+        if metric["state"] == "measured":
+            metric.update(state="partial", reason="missing_repetition")
+
+
+def _compare(entry: dict, summaries: dict) -> None:
+    plan = entry["plan"]
+    rules = {rule["metric"]: rule for rule in plan["rules"]}
+    specs = plan["metric_profile"]["metrics"]
+    expected = _required_repetitions(plan)
     for summary in summaries.values():
         missing = expected - summary["counts"]["units"]
-        if missing > 0:
-            for key in specs:
-                metric = summary["metrics"][key]
-                metric["expected"] += missing
-                if metric["state"] == "measured":
-                    metric.update(state="partial", reason="missing_repetition")
+        for key in specs:
+            _account_for_missing_repetitions(summary["metrics"][key], missing)
     for key in sorted(specs):
         if rules.get(key, {}).get("scope") == "required" and any(
             summaries[arm]["metrics"][key]["state"] != "measured" for arm in ARMS
@@ -513,6 +572,66 @@ def _decide(entry: dict) -> None:
                 row["attempt_verdict"] = (
                     "PASS" if row["functional_outcome"] == "success" else "FAIL"
                 )
+
+
+def build_candidate(bundle: dict, roots: dict[str, Path]) -> dict:
+    """Summarize one calibration series without approving it as a baseline."""
+    validate_bundle(bundle)
+    require(len(bundle["series"]) == 1, "bundle.series")
+    entry = _collect(bundle["series"][0], roots, None, None, calibration=True)
+    plan, execution = entry["plan"], entry["execution"]
+    profile = plan["metric_profile"]
+    rows = execution["attempts"]
+    planned = [row for row in rows if row["scope"] == "required"]
+    summary = summarize(planned, profile)
+    reliability = summary["counts"]
+    disqualified = [
+        unit(row) for row in planned if row.get("audit_status") == "disqualified"
+    ]
+    reliability["disqualified"] = len(disqualified)
+    quality = summary
+    if disqualified:
+        # Exclude the whole unit, including any earlier retries, from the quality sample.
+        excluded = set(disqualified)
+        accepted = [row for row in planned if unit(row) not in excluded]
+        quality = summarize(accepted, profile)
+
+    expected = _required_repetitions(plan)
+    metrics = {}
+    for key, spec in sorted(profile["metrics"].items()):
+        sample = quality if spec["category"] == "quality" else summary
+        metric = sample["metrics"][key]
+        _account_for_missing_repetitions(metric, expected - sample["counts"]["units"])
+        metrics[key] = metric
+
+    missing = execution["missing_required"]
+    candidate = {
+        "kind": "baseline_candidate",
+        "schema_version": 1,
+        "approved": False,
+        "release": "not_applicable",
+        "synthetic": bundle.get("synthetic", False),
+        "series_id": entry["series_id"],
+        "plan_sha256": plan["plan_sha256"],
+        "profile": plan["profile"],
+        "candidate": plan["candidate"],
+        "metrics": metrics,
+        "attempts": len(rows),
+        "reliability": reliability,
+        "coverage": {
+            "expected": execution["expected"],
+            "completed": execution["expected"] - len(missing),
+            "missing_required": missing,
+        },
+        "costs": entry["totals"],
+        "gaps": entry["reasons"],
+    }
+    if experiment := plan.get("experiments", {}).get("candidate"):
+        candidate["experiment"] = dict(
+            experiment, experiment_sha256=experiment_sha256(experiment["profile"])
+        )
+
+    return candidate
 
 
 def build_result(

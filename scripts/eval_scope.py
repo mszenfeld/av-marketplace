@@ -10,6 +10,7 @@ from eval_budget import DIMENSIONS
 from eval_contract import (
     ARMS,
     Invalid,
+    arms,
     digest,
     document,
     fields,
@@ -196,17 +197,17 @@ def _matches_execution(
             role["role"]: (role["operator"], role["billing_source"])
             for role in config["roles"]
         }
-        for arm, config in (
-            ("baseline", plan["profile"]["baseline"]),
-            ("candidate", plan["candidate"]),
-        )
+        for arm in arms(plan)
+        for config in [plan["profile"]["baseline"] if arm == "baseline" else plan[arm]]
     }
     attempts: Counter[tuple] = Counter()
     completed, assessed, charged_for_judging = set(), set(), set()
+    experiments = plan.get("experiments", {})
     for row in execution["attempts"]:
         if (
             row.get("plan_sha256") != quote["plan_sha256"]
             or row["series_id"] != quote["series_id"]
+            or row["arm"] not in planned_routes
         ):
             return False
         cell = _cell(row, row["repetition_id"])
@@ -214,6 +215,7 @@ def _matches_execution(
         if (
             row["execution_status"] == "completed"
             and row["model_status"] != "substituted"
+            and (row["arm"] not in experiments or row.get("audit_status") == "accepted")
             and all(
                 (role["operator"], role["billing_source"])
                 == planned_routes[row["arm"]].get(role["role"])

@@ -11,7 +11,7 @@ from eval_contract import loads
 from eval_page import amount, elapsed, metric_value, render_page
 from test_av_eval_budget import offer
 from test_av_eval_cli import Tables
-from test_av_eval_scope import estimate, pull, scope
+from test_av_eval_scope import estimate, host_deviation, pull, scope
 
 
 def _example_result(*series_ids: str) -> dict:
@@ -88,29 +88,48 @@ class PageTests(unittest.TestCase):
         self.assertIn(timestamp, page.split('<section id="s-1">', 1)[1])
 
     def test_terminal_stops_require_a_new_series(self) -> None:
-        result = _example_result("interrupted")
-        entry, = result["series"]
-        reasons = [reason for reason in entry["reasons"] if reason["code"] != "stopped"]
-        for stop, detail in (
-            ("model_substituted", "tej próby nie można ponowić w tej serii"),
-            ("billing_switched", "tej próby nie można ponowić w tej serii"),
-            ("time_limit", "w tej serii nie da się przedłużyć limitu czasu"),
-            (None, "w tej serii nie da się przedłużyć limitu czasu"),
+        result = _example_result("interrupted", "stale-sha")
+        interrupted, completed = result["series"]
+        reasons = [reason for reason in interrupted["reasons"] if reason["code"] != "stopped"]
+        stopped = [{"code": "stopped", "field": "stop_reason"}, *reasons]
+        timed_out = [{"code": "time_limit", "field": "stop.time"}, *reasons]
+        substituted = [{"code": "model_substituted", "field": "actual_models"}]
+        terminal_detail = "tej próby nie można ponowić w tej serii"
+        time_detail = "w tej serii nie da się przedłużyć limitu czasu"
+
+        # The stale-SHA example already has a completed execution that cannot be compared.
+        for entry, stop, issues, detail in (
+            (interrupted, "model_substituted", stopped, terminal_detail),
+            (interrupted, "billing_switched", stopped, terminal_detail),
+            (interrupted, "time_limit", stopped, time_detail),
+            (interrupted, None, timed_out, time_detail),
+            (completed, None, substituted, terminal_detail),
         ):
-            with self.subTest(stop=stop):
-                entry["execution"]["stop_reason"] = stop
-                reason = (
-                    {"code": "stopped", "field": "stop_reason"} if stop
-                    else {"code": "time_limit", "field": "stop.time"}
-                )
-                entry["reasons"] = [*reasons, reason]
-                summary, page = _render(result)
+            with self.subTest(stop=stop, reason=issues[0]["code"]):
+                series = dict(entry, execution=dict(entry["execution"], stop_reason=stop), reasons=issues)
+                summary, page = _render(dict(result, series=[series]))
                 summary_card = summary.split("Co dalej?\n", 1)[1].split("\n\n", 1)[0]
                 html_card = page.split("<h2>Co dalej?</h2>", 1)[1].split("</article>", 1)[0]
                 for card in (summary_card, html_card):
                     self.assertIn("Zacznij nową serię", card)
                     self.assertIn(detail, card)
                     self.assertNotIn("wznowieniem serii", card)
+
+    def test_host_deviation_requires_a_new_series_in_the_rendered_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result, snapshot = host_deviation(Path(tmp))
+        entry, = result["series"]
+        for stop in ("experiment_deviation", None):
+            with self.subTest(stop=stop):
+                entry["execution"]["stop_reason"] = stop
+                summary, page = _render(result, estimates={"run": snapshot})
+                step = summary.split("Co dalej?\n", 1)[1]
+                reason = "Odpowiedzi modeli odbiegają od profilu eksperymentu (experiment_deviation)"
+                self.assertIn(reason, summary.splitlines())
+                self.assertIn(reason, page)
+                self.assertIn("Zacznij nową serię", step)
+                self.assertIn("tej próby nie można ponowić w tej serii", page)
+                self.assertNotIn("przed wznowieniem serii", step)
 
     def test_package_readiness_requires_non_synthetic_evidence(self) -> None:
         result = _example_result("improvement")

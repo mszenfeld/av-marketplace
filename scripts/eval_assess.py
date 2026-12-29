@@ -37,6 +37,7 @@ _GAP_CODES = {
     "conditions": (
         "stale_sha",
         "model_substituted",
+        "experiment_deviation",
         "plan_mismatch",
         "edition_mismatch",
         "split_conflict",
@@ -49,6 +50,7 @@ _GAP_CODES = {
     ),
     "evidence": (
         "evidence_missing",
+        "missing_audit",
         "evidence_mismatch",
         "evidence_reused",
         "identity_conflict",
@@ -97,14 +99,13 @@ def _subject(series_id: str, plan: dict | None) -> dict:
     variable = plan["variable"]
     name = variable["name"]
     arms = (plan["profile"]["baseline"], plan["candidate"])
-    if variable["kind"] == "model":
+    if variable["kind"] in ("model", "role"):
         subject = "role"
-        before, after = (
-            next(
-                role["requested_model"] for role in arm["roles"] if role["role"] == name
-            )
-            for arm in arms
-        )
+        settings = (next(role for role in arm["roles"] if role["role"] == name) for arm in arms)
+        if variable["kind"] == "role":
+            before, after = (f"{role['requested_model']} {role['reasoning']}" for role in settings)
+        else:
+            before, after = (role["requested_model"] for role in settings)
     else:
         subject = "plugin"
         before, after = (arm["plugins"][name]["version"] for arm in arms)

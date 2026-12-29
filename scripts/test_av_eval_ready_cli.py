@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from eval_contract import encode, freeze
+from eval_contract import digest, encode, freeze
 from test_av_eval_contract import STAMP, inputs
 from test_av_eval_evidence import save
 from test_av_l0_cli import QA_GENERATED, QA_SOURCE, append, git
@@ -109,7 +109,10 @@ class ReadinessCliTests(unittest.TestCase):
         readiness = json.loads(first)
         rows = {row["id"]: row for row in readiness["units"][0]["requirements"]}
         self.assertEqual(set(rows), {"l0:rules", CODE_REVIEW})
-        self.assertEqual(selection["rules_sha256"], readiness["rules_sha256"])
+        rule_files = ("eval_experiment.py", "eval_select.py", "eval_ready.py", "l0_select.py", "l0_recordings/index.json")
+        expected_fingerprint = digest({name: hashlib.sha256((SCRIPTS / name).read_bytes()).hexdigest() for name in rule_files})
+        self.assertEqual(selection["rules_sha256"], expected_fingerprint)
+        self.assertEqual(readiness["rules_sha256"], expected_fingerprint)
         self.assertEqual(readiness["outcome"], "INCOMPLETE")
         for requirement in selection["requirements"]:
             self.assertEqual({key: rows[requirement["id"]][key] for key in requirement}, requirement)

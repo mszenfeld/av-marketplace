@@ -7,8 +7,9 @@ from pathlib import Path
 from eval_assess import assess
 from eval_contract import encode, freeze, loads
 from eval_result import build_result
-from test_av_eval_contract import STAMP, inputs
+from test_av_eval_contract import STAMP, inputs, role_comparison_inputs
 from test_av_eval_evidence import save, trial
+from test_av_eval_experiment import NEON, OPUS
 
 
 class AssessmentTests(unittest.TestCase):
@@ -333,6 +334,17 @@ class AssessmentTests(unittest.TestCase):
             answer["subject"],
             {"type": "plugin", "name": "review", "before": "1", "after": "2"},
         )
+
+    def test_role_comparison_names_both_model_and_reasoning(self) -> None:
+        self.catalog, self.profile, self.plan = role_comparison_inputs()
+        frozen = self.lock()
+        answer = assess(self.result(frozen, []))
+        self.assertEqual(answer["subject"], {
+            "type": "role",
+            "name": "plan",
+            "before": f"{OPUS} max",
+            "after": f"{NEON} xhigh",
+        })
 
     def test_frozen_scope_determines_preliminary_status(self) -> None:
         for level, split, preliminary in (
@@ -760,6 +772,15 @@ class AssessmentTests(unittest.TestCase):
                     for reason in pending
                     if reason["field"] not in (group, "a later baseline issue")
                 ]
+
+    def test_audit_gaps_distinguish_execution_conditions_from_missing_evidence(self) -> None:
+        frozen = self.lock()
+        entry = self.result(frozen, self.pairings(frozen)[:-1])
+        for code, group in (("experiment_deviation", "conditions"), ("missing_audit", "evidence")):
+            with self.subTest(code=code):
+                issue = {"code": code, "field": "evidence.audit"}
+                answer = assess(dict(entry, reasons=[*entry["reasons"], issue]))
+                self.assertEqual(answer["gap"], {"group": group, **issue})
 
     def test_failed_rule_prefers_quality_and_largest_relative_regression(self) -> None:
         self.metric(

@@ -6,7 +6,8 @@ from pathlib import Path
 
 from eval_contract import Invalid, encode, freeze
 from eval_evidence import load_evidence, native, reconcile
-from test_av_eval_contract import STAMP, inputs
+from test_av_eval_contract import STAMP, inputs, single_arm_inputs
+from test_av_eval_experiment import proc, run, telemetry
 
 
 def save(root: Path, name: str, data: object) -> dict:
@@ -54,7 +55,7 @@ def trial(
         "attempt_id": aid,
         "series_id": plan["series_id"],
         "plan_sha256": plan["plan_sha256"],
-        "quality_baseline_id": "approved",
+        **({"quality_baseline_id": plan["quality_baseline_id"]} if "quality_baseline_id" in plan else {}),
         "arm": arm,
         "case_id": "test",
         "case_version": "1",
@@ -93,6 +94,26 @@ class EvidenceTests(unittest.TestCase):
         self.roots = {"r": self.root}
         self.plan = freeze(*inputs(), STAMP)
         self.record = trial(self.root, self.plan)
+
+    def test_single_arm_attempt_checks_hash_of_optional_audit_evidence(self) -> None:
+        frozen = freeze(*single_arm_inputs(), STAMP)
+        record = trial(self.root, frozen, name="attempt-1")
+        settings = frozen["experiments"]["candidate"]["profile"]
+        audit = run(settings, ["default"], telemetry(settings, proc()))
+        ref = save(self.root, "audit.json", audit)
+        record["evidence"]["audit"] = ref
+
+        row = native(record, self.roots)
+        self.assertNotIn("quality_baseline_id", row)
+        self.assertEqual(row["functional_outcome"], "success")
+
+        ref["sha256"] = "0" * 64
+        row = native(record, self.roots)
+        self.assertEqual(row["functional_outcome"], "unknown")
+        self.assertIn(
+            {"code": "evidence_mismatch", "field": "evidence.sha256", "proof": "audit"},
+            row["issues"],
+        )
 
     def test_bad_path_file_and_hash(self) -> None:
         (self.root / "link").symlink_to(self.root.parent)
