@@ -437,15 +437,38 @@ def validate_plan(
     if not single:
         before, after = (experiments[arm] for arm in arms(frozen))
         variable = frozen["variable"]
+        kind = variable["kind"]
         require(before["uses"] == after["uses"], "plan.experiments.uses", "second_variable")
         left, right = before["profile"], after["profile"]
-        if variable["kind"] == "plugin":
+        if kind == "plugin":
             require(left == right, "plan.experiments", "second_variable")
+        elif kind == "harness":
+            require(
+                all(
+                    left[key] == right[key]
+                    for key in left
+                    if key not in ("harness_version", "experiment_id")
+                ),
+                "plan.experiments",
+                "second_variable",
+            )
+        elif kind == "configuration":
+            require(
+                all(left[key] == right[key] for key in _BASE_FIELDS),
+                "plan.experiments",
+                "second_variable",
+            )
+            for group in ("roles", "agents"):
+                require(
+                    left[group].keys() == right[group].keys(),
+                    f"plan.experiments.{group}",
+                    "second_variable",
+                )
         else:
             change = _single_change(left, right)
             name = variable["name"]
             require(change["name"] == name, "plan.variable.name", "second_variable")
-            if variable["kind"] == "model":
+            if kind == "model":
                 group = change["group"]
                 old_route = left["routes"][left[group][name]["route"]]
                 new_route = right["routes"][right[group][name]["route"]]

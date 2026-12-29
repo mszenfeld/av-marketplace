@@ -7,7 +7,12 @@ from pathlib import Path
 from eval_assess import assess
 from eval_contract import encode, freeze, loads
 from eval_result import build_result
-from test_av_eval_contract import STAMP, inputs, role_comparison_inputs
+from test_av_eval_contract import (
+    STAMP,
+    experiment_comparison_inputs,
+    inputs,
+    role_comparison_inputs,
+)
 from test_av_eval_evidence import save, trial
 from test_av_eval_experiment import NEON, OPUS
 
@@ -344,6 +349,23 @@ class AssessmentTests(unittest.TestCase):
             "name": "plan",
             "before": f"{OPUS} max",
             "after": f"{NEON} xhigh",
+        })
+
+    def test_harness_assessment_names_both_versions(self) -> None:
+        self.catalog, self.profile, self.plan = experiment_comparison_inputs("harness")
+        answer = assess(self.result(self.lock(), []))
+        self.assertEqual(answer["subject"], {
+            "type": "harness",
+            "name": "omp",
+            "before": "19.4.0",
+            "after": "19.5.0",
+        })
+
+    def test_configuration_assessment_does_not_attribute_result_to_one_role(self) -> None:
+        self.catalog, self.profile, self.plan = experiment_comparison_inputs("configuration")
+        answer = assess(self.result(self.lock(), []))
+        self.assertEqual(answer["subject"], {
+            "type": "configuration", "name": "roles", "before": None, "after": None,
         })
 
     def test_frozen_scope_determines_preliminary_status(self) -> None:

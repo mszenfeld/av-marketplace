@@ -97,17 +97,21 @@ def _subject(series_id: str, plan: dict | None) -> dict:
         return {"type": "series", "name": series_id, "before": None, "after": None}
 
     variable = plan["variable"]
-    name = variable["name"]
+    kind, name = variable["kind"], variable["name"]
     arms = (plan["profile"]["baseline"], plan["candidate"])
-    if variable["kind"] in ("model", "role"):
+    subject = kind
+    if kind in ("model", "role"):
         subject = "role"
         settings = (next(role for role in arm["roles"] if role["role"] == name) for arm in arms)
-        if variable["kind"] == "role":
+        if kind == "role":
             before, after = (f"{role['requested_model']} {role['reasoning']}" for role in settings)
         else:
             before, after = (role["requested_model"] for role in settings)
+    elif kind == "harness":
+        before, after = (arm["harness_version"] for arm in arms)
+    elif kind == "configuration":
+        before = after = None
     else:
-        subject = "plugin"
         before, after = (arm["plugins"][name]["version"] for arm in arms)
     return {"type": subject, "name": name, "before": before, "after": after}
 

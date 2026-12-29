@@ -255,7 +255,7 @@ def _experiment_fields(plan: dict, *, required: bool) -> None:
             text(name, path + ".uses")
 
 
-def _role_changes(plan: dict, name: str) -> list[dict]:
+def _experiment_changes(plan: dict, name: str | None = None) -> list[dict]:
     before, after = (plan["experiments"][arm]["profile"] for arm in ARMS)
     changes = []
     for group in ("roles", "agents", "routes"):
@@ -265,29 +265,58 @@ def _role_changes(plan: dict, name: str) -> list[dict]:
         if group == "routes":
             changes.extend(field_changes(group, left, right))
         else:
-            old, new = left.get(name, {}), right.get(name, {})
-            require(isinstance(old, dict) and isinstance(new, dict), path + "." + name)
-            changes.extend(field_changes(f"{group}.{name}", old, new))
+            names = sorted(left.keys() | right.keys()) if name is None else (name,)
+            for key in names:
+                old, new = left.get(key, {}), right.get(key, {})
+                require(isinstance(old, dict) and isinstance(new, dict), f"{path}.{key}")
+                changes.extend(field_changes(f"{group}.{key}", old, new))
     return changes
 
 
 def _compare(plan: dict, profile: dict) -> tuple[list, str]:
     variable = plan["variable"]
     kind = variable["kind"]
-    plugin = kind == "plugin"
+    edition = "omp" if plan["purpose"] == "omp_quality" else "claude"
+    profile_comparison = kind in ("harness", "configuration")
+    require(
+        kind in ("plugin", "model", "role") or (profile_comparison and edition == "omp"),
+        "plan.variable.kind",
+    )
     name = variable["name"]
     text(name, "plan.variable.name")
-    require(kind in ("plugin", "model", "role"), "plan.variable.kind")
-    group = "plugins" if plugin else "roles"
-    edition = "omp" if plan["purpose"] == "omp_quality" else "claude"
+    if profile_comparison:
+        require(name == ("omp" if kind == "harness" else "roles"), "plan.variable.name")
+    _experiment_fields(plan, required=kind == "role" or profile_comparison)
     left = normalize_arm(profile["baseline"], "profile.baseline", edition)
     right = normalize_arm(plan["candidate"], "plan.candidate", edition)
     require(
         right["revision"] == plan["candidate_sha"], "plan.candidate_sha", "stale_sha"
     )
+    if profile_comparison:
+        if kind == "harness":
+            before, after = left.pop("harness_version"), right.pop("harness_version")
+            # The shared experiment fingerprint includes the harness version.
+            del left["config_sha256"], right["config_sha256"]
+            changes = (
+                [{"path": "harness_version", "before": before, "after": after}]
+                if before != after else []
+            )
+        else:
+            require(
+                left.pop("roles").keys() == right.pop("roles").keys(),
+                "plan.candidate.roles",
+                "second_variable",
+            )
+            changes = _experiment_changes(plan)
+        require(left == right, "plan.candidate", "second_variable")
+        require(changes, "plan.variable", "no_change")
+        return changes, digest(left)
+
+    plugin = kind == "plugin"
+    group = "plugins" if plugin else "roles"
     require(name in left[group] and name in right[group], "plan.variable.name")
     if kind == "role":
-        changes = _role_changes(plan, name)
+        changes = _experiment_changes(plan, name)
     else:
         changes = field_changes(f"{group}.{name}", left[group][name], right[group][name])
         if kind == "model":
@@ -463,7 +492,6 @@ def freeze(catalog: dict, profile: dict, plan: dict, frozen_at: str) -> dict:
             "baseline_mismatch",
         )
         fields(plan["variable"], "plan.variable", "kind name")
-        _experiment_fields(plan, required=plan["variable"]["kind"] == "role")
         changes, common = _compare(plan, profile)
         _rules(plan, profile, metrics)
     stop = plan["stop"]

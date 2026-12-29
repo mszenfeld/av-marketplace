@@ -232,7 +232,10 @@ def _work_labels(item: dict) -> tuple[str, str, str]:
 
 def _subject(item: dict, *, versions: bool = False) -> str:
     subject = item["subject"]
-    label = {"role": "Rola", "plugin": "Wtyczka", "series": "Seria"}[subject["type"]]
+    kind = subject["type"]
+    if kind == "configuration":
+        return "Cała konfiguracja ról"
+    label = {"role": "Rola", "plugin": "Wtyczka", "series": "Seria", "harness": "Wersja"}[kind]
     label += f" {subject['name']}"
     if versions and subject["before"] is not None:
         label += f": {subject['before']} → {subject['after']}"
@@ -545,7 +548,12 @@ def _efficiency_card(page: _Page, focus: _Series | None) -> tuple[str, list[str]
                 groups.append((label, counts[state]))
         groups.append(("bez porównania", len(page.omp) - sum(count for _, count in groups)))
         lines.append(" · ".join(f"{label} {_decimal(count, 0)}" for label, count in groups))
-    return "Osobno dla każdej roli", lines
+    label = (
+        "Osobno dla każdej roli"
+        if all(series.item["subject"]["type"] == "role" for series in page.omp.values())
+        else "Osobno dla każdej serii"
+    )
+    return label, lines
 
 
 def _unfinished_action(series: _Series) -> tuple[str, bool]:
@@ -583,7 +591,10 @@ def _series_action(series: _Series) -> tuple[str, bool] | None:
     if item["status"] == "fix":
         if item["control_failures"]:
             return "Usuń przyczynę nieudanych kontroli i powtórz je na tych samych wejściach.", True
-        action = "Popraw wskazaną rolę lub wtyczkę"
+        action = {
+            "harness": "Sprawdź zgodność z nową wersją OMP",
+            "configuration": "Popraw konfigurację ról jako całość",
+        }.get(item["subject"]["type"], "Popraw wskazaną rolę lub wtyczkę")
         if item["regressions"]:
             action += f", sprawdź pogorszone przypadki ({', '.join(item['regressions'])})"
         return action + " i powtórz serię na tych samych wejściach.", True
@@ -967,13 +978,19 @@ def _series_section(series: _Series, pricing: dict, previous: list[dict], *, sta
     if stale:
         result += f": {_reason('stale_sha')}"
     title = f"{item['series_id']} · {_work_labels(item)[0]}"
+    comparison = ""
+    subject_type = item["subject"]["type"]
+    if subject_type in ("harness", "configuration"):
+        comparison = f"<p>{_escape(_subject(item, versions=True))}</p>"
+    if subject_type == "configuration":
+        comparison += "<p>Wynik dotyczy całej konfiguracji, a nie pojedynczej roli.</p>"
     gaps = _details("Braki", _table(("Kod", "Pole", "Próba"), [
         (issue["code"], issue.get("field"), issue.get("attempt_id")) for issue in entry["reasons"]
     ]))
     return (
         f'<section id="{escape(series.anchor)}"><h2>{_escape(title)}</h2>'
         f'<p>{_escape(result)}.</p>'
-        + _quality_detail(item, compare=not stale) + _work_detail(item, compare=not stale)
+        + comparison + _quality_detail(item, compare=not stale) + _work_detail(item, compare=not stale)
         + _experiment_detail(item, pricing) + _cases_detail(item)
         + _history_detail(entry, previous, stale=stale) + gaps + "</section>"
     )

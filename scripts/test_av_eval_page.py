@@ -87,6 +87,31 @@ class PageTests(unittest.TestCase):
         self.assertNotIn(timestamp, quality)
         self.assertIn(timestamp, page.split('<section id="s-1">', 1)[1])
 
+    def test_harness_regression_names_versions_and_checks_compatibility(self) -> None:
+        result = _example_result("cheaper-regression")
+        plan = result["series"][0]["plan"]
+        plan["variable"] = {"kind": "harness", "name": "omp"}
+        plan["profile"]["baseline"]["harness_version"] = "19.4.0"
+        plan["candidate"]["harness_version"] = "19.5.0"
+
+        summary, page = _render(result)
+        for report in (summary, page):
+            self.assertIn("Wersja omp: 19.4.0 → 19.5.0", report)
+            self.assertIn("Sprawdź zgodność z nową wersją OMP", report)
+
+    def test_configuration_regression_does_not_blame_any_single_role(self) -> None:
+        result = _example_result("cheaper-regression")
+        result["series"][0]["plan"]["variable"] = {"kind": "configuration", "name": "roles"}
+
+        summary, page = _render(result)
+        for report in (summary, page):
+            self.assertIn("Cała konfiguracja ról", report)
+            self.assertIn("Popraw konfigurację ról jako całość", report)
+            self.assertNotIn("Rola reviewer", report)
+            self.assertNotIn("Popraw wskazaną rolę lub wtyczkę", report)
+        detail = page.split('<section id="s-1">', 1)[1]
+        self.assertIn("Wynik dotyczy całej konfiguracji, a nie pojedynczej roli.", detail)
+
     def test_terminal_stops_require_a_new_series(self) -> None:
         result = _example_result("interrupted", "stale-sha")
         interrupted, completed = result["series"]
@@ -452,6 +477,14 @@ class PageTests(unittest.TestCase):
             "szybciej 0 · wolniej 0 · bez istotnej zmiany 0 · bez progu 2 · bez porównania 0",
             summary,
         )
+
+    def test_efficiency_summary_groups_by_series_for_configuration_comparison(self) -> None:
+        result = _example_result("cheaper-regression", "zero-baseline")
+        result["series"][0]["plan"]["variable"] = {"kind": "configuration", "name": "roles"}
+
+        summary, _ = _render(result)
+        self.assertIn("Osobno dla każdej serii", summary)
+        self.assertNotIn("Osobno dla każdej roli", summary)
 
     def test_partial_time_measurement_displays_sample_coverage(self) -> None:
         result = _example_result("improvement")

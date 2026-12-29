@@ -177,6 +177,29 @@ def role_comparison_inputs(name: str = "plan") -> tuple[dict, dict, dict]:
     return catalog, profile, plan
 
 
+def experiment_comparison_inputs(
+    kind: str, *, changed: bool = True,
+) -> tuple[dict, dict, dict]:
+    catalog, profile, plan = inputs()
+    baseline = experiment_profile()
+    candidate = deepcopy(baseline)
+    if changed:
+        if kind == "harness":
+            candidate["harness_version"] = "19.5.0"
+        else:
+            candidate["roles"]["default"]["reasoning"] = "low"
+            candidate["roles"]["plan"]["reasoning"] = "xhigh"
+    uses = ["default", "plan"]
+    profile["baseline"] = configured_arm(baseline, uses, profile["baseline"])
+    plan["candidate"] = configured_arm(candidate, uses, plan["candidate"])
+    plan["experiments"] = {
+        "baseline": {"profile": baseline, "uses": uses},
+        "candidate": {"profile": candidate, "uses": uses},
+    }
+    plan["variable"] = {"kind": kind, "name": "omp" if kind == "harness" else "roles"}
+    return catalog, profile, plan
+
+
 class FreezeTests(unittest.TestCase):
     def test_digest_and_expanded_plan(self) -> None:
         catalog, profile, plan = inputs()
@@ -254,6 +277,127 @@ class FreezeTests(unittest.TestCase):
                 plan["variable"]["kind"] = "role"
                 del plan["experiments"]
                 with self.assertRaisesRegex(Invalid, "missing_experiment"):
+                    freeze(catalog, profile, plan, STAMP)
+
+    def test_harness_changes_only_the_version(self) -> None:
+        catalog, profile, plan = experiment_comparison_inputs("harness")
+        frozen = freeze(catalog, profile, plan, STAMP)
+        validate_frozen(frozen)
+        validate_plan(frozen)
+        self.assertEqual(frozen["differences"], [
+            {"path": "harness_version", "before": "19.4.0", "after": "19.5.0"},
+        ])
+
+        plan["experiments"]["candidate"]["profile"]["experiment_id"] = "new-version"
+        validate_plan(freeze(catalog, profile, plan, STAMP))
+
+    def test_harness_rejects_additional_changes(self) -> None:
+        for field in ("observed_role", "unused_role", "tools", "plugin"):
+            with self.subTest(field=field):
+                catalog, profile, plan = experiment_comparison_inputs("harness")
+                candidate = plan["experiments"]["candidate"]
+                experiment = candidate["profile"]
+                if field in ("observed_role", "unused_role"):
+                    name = "plan" if field == "observed_role" else "executor"
+                    experiment["roles"][name]["reasoning"] = "low"
+                elif field == "tools":
+                    experiment["tools"]["read"] = False
+                else:
+                    plan["candidate"]["plugins"]["review"]["version"] = "2"
+                plan["candidate"] = configured_arm(
+                    experiment, candidate["uses"], plan["candidate"],
+                )
+
+                with self.assertRaisesRegex(Invalid, "second_variable"):
+                    if field in ("unused_role", "tools"):
+                        validate_plan(freeze(catalog, profile, plan, STAMP))
+                    else:
+                        freeze(catalog, profile, plan, STAMP)
+
+    def test_configuration_changes_two_roles_together(self) -> None:
+        frozen = freeze(*experiment_comparison_inputs("configuration"), STAMP)
+        validate_frozen(frozen)
+        validate_plan(frozen)
+        self.assertEqual(frozen["differences"], [
+            {"path": "roles.default.reasoning", "before": "high", "after": "low"},
+            {"path": "roles.plan.reasoning", "before": "max", "after": "xhigh"},
+        ])
+
+    def test_configuration_includes_unprojected_agent_overrides_and_routes(self) -> None:
+        catalog, profile, plan = experiment_comparison_inputs("configuration", changed=False)
+        before, after = (
+            plan["experiments"][arm]["profile"] for arm in ("baseline", "candidate")
+        )
+        agent = "qa:test-planner"
+        before["agents"][agent] = dict(before["roles"]["plan"])
+        after["agents"][agent] = dict(after["roles"]["plan"], reasoning="low")
+        after["routes"]["codex"]["variant"] = "fast"
+        after["routes"]["google"] = google()
+
+        frozen = freeze(catalog, profile, plan, STAMP)
+        validate_frozen(frozen)
+        validate_plan(frozen)
+        self.assertEqual(frozen["differences"], [
+            {"path": "agents.qa:test-planner.reasoning", "before": "max", "after": "low"},
+            {
+                "path": "routes.codex",
+                "before": before["routes"]["codex"],
+                "after": after["routes"]["codex"],
+            },
+            {"path": "routes.google", "before": None, "after": google()},
+        ])
+
+    def test_configuration_rejects_changes_to_shared_environment(self) -> None:
+        for field, value in (("harness_version", "19.5.0"), ("tools", {"read": False})):
+            with self.subTest(field=field):
+                catalog, profile, plan = experiment_comparison_inputs("configuration", changed=False)
+                candidate = plan["experiments"]["candidate"]
+                candidate["profile"][field] = value
+                plan["candidate"] = configured_arm(
+                    candidate["profile"], candidate["uses"], plan["candidate"],
+                )
+                with self.assertRaisesRegex(Invalid, "second_variable"):
+                    freeze(catalog, profile, plan, STAMP)
+
+    def test_configuration_cannot_add_role_or_override_names(self) -> None:
+        for group, name in (("roles", "tester"), ("agents", "qa:test-planner")):
+            with self.subTest(group=group):
+                catalog, profile, plan = experiment_comparison_inputs("configuration")
+                candidate = plan["experiments"]["candidate"]["profile"]
+                candidate[group][name] = dict(candidate["roles"]["plan"])
+                frozen = freeze(catalog, profile, plan, STAMP)
+                with self.assertRaisesRegex(Invalid, "second_variable"):
+                    validate_plan(frozen)
+
+    def test_harness_and_configuration_require_a_change(self) -> None:
+        for kind in ("harness", "configuration"):
+            with self.subTest(kind=kind):
+                with self.assertRaisesRegex(Invalid, "no_change"):
+                    freeze(*experiment_comparison_inputs(kind, changed=False), STAMP)
+
+    def test_harness_and_configuration_require_both_experiments(self) -> None:
+        for kind in ("harness", "configuration"):
+            for arm in (None, "baseline", "candidate"):
+                with self.subTest(kind=kind, missing=arm):
+                    catalog, profile, plan = experiment_comparison_inputs(kind)
+                    if arm is None:
+                        del plan["experiments"]
+                    else:
+                        del plan["experiments"][arm]
+                    with self.assertRaisesRegex(Invalid, "missing_experiment"):
+                        freeze(catalog, profile, plan, STAMP)
+
+    def test_harness_and_configuration_are_omp_only_and_have_fixed_names(self) -> None:
+        for kind in ("harness", "configuration"):
+            with self.subTest(kind=kind):
+                catalog, profile, plan = experiment_comparison_inputs(kind)
+                plan["purpose"] = "claude_control"
+                with self.assertRaisesRegex(Invalid, r"invalid_field: plan\.variable\.kind"):
+                    freeze(catalog, profile, plan, STAMP)
+
+                del plan["purpose"]
+                plan["variable"]["name"] = "wrong"
+                with self.assertRaisesRegex(Invalid, r"invalid_field: plan\.variable\.name"):
                     freeze(catalog, profile, plan, STAMP)
 
     def test_model_comparison_rejects_route_changes_outside_the_arm(self) -> None:
