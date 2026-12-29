@@ -1,0 +1,195 @@
+import unittest
+from copy import deepcopy
+
+from eval_baseline import approve, comparison_profile, comparison_rules, current, switch, validate
+from eval_calibration import gates, propose
+from eval_contract import Invalid, digest, freeze
+from test_av_eval_calibration import COMPUTED, TARGET, candidate, policy
+from test_av_eval_contract import inputs
+
+APPROVED = "2026-01-07T00:00:00Z"
+REPLACED = "2026-01-08T00:00:00Z"
+RESTORED = "2026-01-09T00:00:00Z"
+WITHDRAWN = "2026-01-10T00:00:00Z"
+FE_TARGET = "qa-scenario:fe-tester"
+
+
+def role_evidence(
+    *, target: str = TARGET, variant: str = "manual", synthetic: bool = True,
+    repetitions: int = 18, grader_version: str = "1", broken_fails: bool = True,
+) -> tuple[dict, dict, list[dict], dict, dict]:
+    decision = dict(policy(), target=target, variant=variant)
+    calibration = candidate(repetitions)
+    holdout = candidate(6, split="holdout")
+    broken = candidate(3, split="holdout")
+    for doc in (calibration, holdout, broken):
+        doc["synthetic"] = synthetic
+        doc["metric_profile_id"] = target
+        doc["stop"]["max_attempts_per_repetition"] = 1
+        execution = {"agent": "qa:" + target.partition(":")[2],
+                     "mode": "automated" if variant == "automated" else "manual"}
+        doc["execution"] = execution
+        doc["candidate"]["grader_version"] = grader_version
+        for row in doc["units"]:
+            row["execution"] = execution
+    frozen = gates(decision, [calibration], COMPUTED)
+    holdout["baseline_gates_sha256"] = digest(frozen)
+    broken["candidate"]["plugins"]["qa"]["sha256"] = "1" * 64
+    for row in broken["units"]:
+        row["outcome"] = "failure" if broken_fails else "success"
+    return decision, frozen, [calibration], holdout, broken
+
+
+class BaselineRegistryTests(unittest.TestCase):
+    def test_approval_replacement_restore_and_withdraw_keep_the_history(self) -> None:
+        first = propose(*role_evidence())
+        second = propose(*role_evidence(grader_version="2"))
+        original = deepcopy(first)
+        initial = approve(None, first, approval_ref="ticket #1", at=APPROVED)
+        initial_id = f"{TARGET}/manual/{digest(first)[:12]}"
+        newer = approve(initial, second, approval_ref="ticket #2", at=REPLACED)
+        new_id = f"{TARGET}/manual/{digest(second)[:12]}"
+        restored = switch(newer, target=TARGET, variant="manual", to=initial_id,
+                          approval_ref="ticket #3", reason="check older version", at=RESTORED)
+        withdrawn = switch(restored, target=TARGET, variant="manual", to=None,
+                           approval_ref="ticket #4", reason="pause comparisons", at=WITHDRAWN)
+
+        self.assertEqual(first, original)
+        self.assertEqual([entry["baseline_id"] for entry in current(initial, TARGET)], [initial_id])
+        self.assertEqual([entry["baseline_id"] for entry in current(newer, TARGET)], [new_id])
+        self.assertEqual([entry["baseline_id"] for entry in current(restored, TARGET)], [initial_id])
+        self.assertEqual(current(withdrawn, TARGET), [])
+        self.assertEqual(withdrawn["baselines"], newer["baselines"])
+        self.assertEqual([event["action"] for event in withdrawn["events"]],
+                         ["approve", "approve", "restore", "withdraw"])
+        self.assertEqual(withdrawn["events"][-1]["reason"], "pause comparisons")
+        self.assertEqual(withdrawn["baselines"][0]["proposal"], original)
+        validate(withdrawn)
+
+    def test_boundary_marks_grader_case_and_stop_changes_but_not_arm_only_as_new_series(self) -> None:
+        first = propose(*role_evidence())
+        initial = approve(None, first, approval_ref="initial", at=APPROVED)
+        different_revision = deepcopy(first)
+        different_revision["arm"]["revision"] = "f" * 40
+        updated = approve(initial, different_revision, approval_ref="revision", at=REPLACED)
+        self.assertEqual(updated["baselines"][-1]["boundary"], ["arm"])
+        self.assertFalse(updated["baselines"][-1]["new_series"])
+
+        next_series = deepcopy(different_revision)
+        next_series["arm"]["grader_version"] = "2"
+        next_series["holdout_cases"][0]["case_sha256"] = "f" * 64
+        updated = approve(updated, next_series, approval_ref="new series", at=RESTORED)
+        self.assertEqual(updated["baselines"][-1]["boundary"], ["arm", "grader_version", "cases"])
+        self.assertTrue(updated["baselines"][-1]["new_series"])
+
+        more_attempts = deepcopy(next_series)
+        more_attempts["stop"]["max_attempts_per_repetition"] = 3
+        updated = approve(updated, more_attempts, approval_ref="more attempts", at=WITHDRAWN)
+        entry = current(updated, TARGET)[0]
+        self.assertEqual(entry["boundary"], ["stop"])
+        self.assertTrue(entry["new_series"])
+
+    def test_reordering_cases_does_not_start_a_new_series(self) -> None:
+        proposal = propose(*role_evidence())
+        registry = approve(None, proposal, approval_ref="initial", at=APPROVED)
+        reordered = dict(proposal, calibration_cases=proposal["calibration_cases"][::-1],
+                         holdout_cases=proposal["holdout_cases"][::-1])
+
+        updated = approve(registry, reordered, approval_ref="reordered", at=REPLACED)
+        entry = current(updated, TARGET)[0]
+        self.assertEqual(entry["boundary"], [])
+        self.assertFalse(entry["new_series"])
+
+    def test_approval_after_withdraw_compares_to_the_previous_in_force_baseline(self) -> None:
+        next_proposal = propose(*role_evidence(grader_version="2"))
+        for variant in ("manual", "any"):
+            with self.subTest(previous_variant=variant):
+                first = propose(*role_evidence(variant=variant))
+                registry = approve(None, first, approval_ref="initial", at=APPROVED)
+                withdrawn = switch(registry, target=TARGET, variant=variant, to=None, approval_ref="withdraw",
+                                   reason="pause comparisons", at=REPLACED)
+
+                updated = approve(withdrawn, next_proposal, approval_ref="resume", at=RESTORED)
+                entry = current(updated, TARGET)[0]
+                self.assertEqual(entry["boundary"], ["arm", "grader_version"])
+                self.assertTrue(entry["new_series"])
+
+    def test_any_approval_uses_the_last_conflicting_variant_in_force(self) -> None:
+        manual = propose(*role_evidence(variant="manual"))
+        automated = propose(*role_evidence(variant="automated", grader_version="2"))
+        registry = approve(None, manual, approval_ref="manual", at=APPROVED)
+        registry = approve(registry, automated, approval_ref="automated", at=APPROVED)
+        for variant in ("automated", "manual"):
+            registry = switch(registry, target=TARGET, variant=variant, to=None, approval_ref="withdraw",
+                              reason="merge variants", at=REPLACED)
+
+        updated = approve(registry, propose(*role_evidence(variant="any")), approval_ref="any", at=RESTORED)
+        entry = current(updated, TARGET)[0]
+        self.assertEqual(entry["boundary"], ["arm", "grader_version"])
+        self.assertTrue(entry["new_series"])
+
+    def test_any_conflicts_with_either_specific_variant_only_while_active(self) -> None:
+        proposals = {variant: propose(*role_evidence(variant=variant))
+                     for variant in ("manual", "automated", "any")}
+        initial = approve(None, proposals["manual"], approval_ref="manual", at=APPROVED)
+        both = approve(initial, proposals["automated"], approval_ref="automated", at=REPLACED)
+        self.assertEqual({entry["variant"] for entry in current(both, TARGET)}, {"manual", "automated"})
+        with self.assertRaisesRegex(Invalid, "variant_conflict"):
+            approve(both, proposals["any"], approval_ref="any", at=RESTORED)
+
+        any_only = approve(None, proposals["any"], approval_ref="any", at=APPROVED)
+        with self.assertRaisesRegex(Invalid, "variant_conflict"):
+            approve(any_only, proposals["automated"], approval_ref="automated", at=REPLACED)
+        any_id = current(any_only, TARGET)[0]["baseline_id"]
+        withdrawn = switch(any_only, target=TARGET, variant="any", to=None, approval_ref="withdraw",
+                           reason="split modes", at=REPLACED)
+        manual = approve(withdrawn, proposals["manual"], approval_ref="manual", at=RESTORED)
+        with self.assertRaisesRegex(Invalid, "variant_conflict"):
+            switch(manual, target=TARGET, variant="any", to=any_id, approval_ref="restore",
+                   reason="revert split", at=WITHDRAWN)
+
+    def test_non_ready_and_mixed_synthetic_proposals_are_rejected(self) -> None:
+        proposal = propose(*role_evidence())
+        real = approve(None, propose(*role_evidence(synthetic=False)), approval_ref="real", at=APPROVED)
+        with self.assertRaisesRegex(Invalid, "synthetic_mismatch"):
+            approve(real, proposal, approval_ref="demo", at=REPLACED)
+        for status in ("not_confirmed", "insufficient_data"):
+            with self.subTest(status=status), self.assertRaisesRegex(Invalid, "proposal_not_ready"):
+                approve(None, dict(proposal, status=status), approval_ref="invalid", at=APPROVED)
+
+    def test_validate_rejects_modified_proposals_duplicate_entries_and_invalid_events(self) -> None:
+        proposal = propose(*role_evidence())
+        registry = approve(None, proposal, approval_ref="approved", at=APPROVED)
+        weakened = deepcopy(registry)
+        weakened["baselines"][0]["proposal"]["rules"][0]["max_regression"] = 1
+        duplicate = dict(registry, baselines=registry["baselines"] * 2)
+        unknown = dict(registry, events=[dict(registry["events"][0], baseline_id="unknown")])
+        wrong_id = dict(registry, baselines=[dict(registry["baselines"][0], baseline_id="unknown")])
+        backdated = switch(registry, target=TARGET, variant="manual", to=None, approval_ref="withdraw",
+                           reason="pause comparisons", at=REPLACED)
+        backdated["events"][-1]["at"] = COMPUTED
+        for invalid, problem in ((weakened, "proposal_mismatch"), (duplicate, "duplicate_id"),
+                                 (unknown, "unknown_baseline"), (wrong_id, "baseline_mismatch"),
+                                 (backdated, "reversed_interval")):
+            with self.subTest(problem=problem), self.assertRaisesRegex(Invalid, problem):
+                validate(invalid)
+
+    def test_exported_profile_and_rules_freeze_a_comparison(self) -> None:
+        proposal = propose(*role_evidence())
+        registry = approve(None, proposal, approval_ref="approved", at=APPROVED)
+        entry = current(registry, TARGET)[0]
+        baseline_id = entry["baseline_id"]
+        catalog, _, plan = inputs()
+        plan.update(
+            variable={"kind": "plugin", "name": "qa"}, quality_baseline_id=baseline_id,
+            metric_profile_id=TARGET, candidate=deepcopy(proposal["arm"]), rules=comparison_rules(entry),
+        )
+        plan["candidate"]["plugins"]["qa"]["sha256"] = "3" * 64
+        profile = comparison_profile(entry)
+        self.assertIs(profile["approved"], True)
+        self.assertEqual(profile["profile_version"], baseline_id)
+        self.assertEqual(set(profile["metric_profiles"]), {TARGET})
+        frozen = freeze(catalog, profile, plan, REPLACED)
+        self.assertEqual(frozen["quality_baseline_id"], baseline_id)
+        self.assertEqual(frozen["differences"][0]["path"], "plugins.qa.sha256")
+        self.assertNotIn("source", proposal["rules"][0])

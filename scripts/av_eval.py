@@ -2,6 +2,7 @@
 """Freeze, price and report on evaluations, and manage shared budget reservations."""
 
 import argparse
+import fcntl
 import hashlib
 import os
 import sqlite3
@@ -13,6 +14,8 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePath
 from typing import cast
 
+import eval_baseline
+import eval_calibration
 from eval_budget import build_quote, coverage, forecast, price_history, read_history
 from eval_contract import (
     ARMS, Invalid, digest, document, encode, freeze, loads, number, require, validate_frozen,
@@ -65,6 +68,77 @@ def _experiment_audit(args: argparse.Namespace) -> int:
 def _calibrate(args: argparse.Namespace) -> None:
     candidate = build_candidate(read_object(args.bundle, "bundle"), parse_roots(args.root))
     _write_new_document(args.out, candidate)
+
+
+def _calibration_inputs(args: argparse.Namespace) -> tuple[dict, list[dict]]:
+    return read_object(args.policy, "policy"), [read_object(path, "calibration") for path in args.calibration]
+
+
+def _baseline_gates(args: argparse.Namespace) -> int:
+    policy, calibrations = _calibration_inputs(args)
+    result = eval_calibration.gates(policy, calibrations, _now())
+    _write_new_document(args.out, result)
+    return 0 if result["status"] == "ready" else 3
+
+
+def _proposal_from_files(args: argparse.Namespace) -> dict:
+    policy, calibrations = _calibration_inputs(args)
+    return eval_calibration.propose(
+        policy, read_object(args.gates, "gates"), calibrations,
+        read_object(args.holdout, "holdout"), read_object(args.broken, "broken"),
+    )
+
+
+def _baseline_propose(args: argparse.Namespace) -> int:
+    result = _proposal_from_files(args)
+    _write_new_document(args.out, result)
+    return 0 if result["status"] == "ready" else 3
+
+
+def _baseline_approve(args: argparse.Namespace) -> None:
+    supplied = read_object(args.proposal, "proposal")
+    result = _proposal_from_files(args)
+    require(digest(supplied) == digest(result), "proposal", "proposal_mismatch")
+
+    def change(registry: dict | None) -> dict:
+        return eval_baseline.approve(registry, result, approval_ref=args.approval_ref, at=_now())
+
+    update_registry(args.registry, change)
+
+
+def _baseline_switch(args: argparse.Namespace) -> None:
+    def change(registry: dict | None) -> dict:
+        require(registry is not None, "registry", "missing_baseline")
+        return eval_baseline.switch(
+            registry, target=args.target, variant=args.variant, to=args.to,
+            approval_ref=args.approval_ref, reason=args.reason, at=_now(),
+        )
+
+    update_registry(args.registry, change)
+
+
+def _baseline_show(args: argparse.Namespace) -> None:
+    registry = read_object(args.registry, "registry")
+    active = eval_baseline.current(registry, args.target)
+
+    def selected(entry: dict) -> bool:
+        return ((args.target is None or entry["target"] == args.target)
+                and (args.variant is None or entry["variant"] == args.variant))
+
+    entries = [entry for entry in registry["baselines"] if selected(entry)]
+    selected_ids = {entry["baseline_id"] for entry in entries}
+    active = [entry for entry in active if selected(entry)]
+    active_ids = {entry["baseline_id"] for entry in active}
+    if args.out is not None:
+        require(active, "registry", "missing_baseline")
+        require(len(active) == 1, "registry", "ambiguous_baseline")
+        _write_new_document(args.out, eval_baseline.comparison_profile(active[0]))
+    print(encode({
+        "synthetic": registry["synthetic"],
+        "current": active,
+        "history": [entry for entry in entries if entry["baseline_id"] not in active_ids],
+        "events": [event for event in registry["events"] if event["baseline_id"] in selected_ids],
+    }).decode())
 
 
 @contextmanager
@@ -285,8 +359,11 @@ def _quote_inputs(args: argparse.Namespace) -> tuple[dict, dict, dict]:
     )
 
 
-def write_document(path: Path, doc: dict, *additional: tuple[Path, dict]) -> None:
-    """Stage all outputs before publishing; replace only documents of the same kind."""
+def write_document(
+    path: Path, doc: dict, *additional: tuple[Path, dict],
+    check_current: Callable[[], None] | None = None,
+) -> None:
+    """Stage outputs before publishing, optionally rechecking an already validated primary file."""
     outputs = ((path, doc), *additional)
     if additional:
         require(len({target.resolve() for target, _ in outputs}) == len(outputs), "out", "occupied_output")
@@ -294,17 +371,54 @@ def write_document(path: Path, doc: dict, *additional: tuple[Path, dict]) -> Non
     with ExitStack() as stack:
         stages = []
         for target, output in outputs:
-            require(not target.is_symlink(), "out", "occupied_output")
-            if target.exists():
-                require(target.is_file(), "out", "occupied_output")
-                try:
-                    document(read_object(target, "out"), output["kind"])
-                except Invalid as error:
-                    raise Invalid("occupied_output", "out") from error
+            if check_current is None or target != path:
+                require(not target.is_symlink(), "out", "occupied_output")
+                if target.exists():
+                    require(target.is_file(), "out", "occupied_output")
+                    try:
+                        document(read_object(target, "out"), output["kind"])
+                    except Invalid as error:
+                        raise Invalid("occupied_output", "out") from error
             stages.append((stack.enter_context(_stage_write(target, encode(output))), target))
 
+        if check_current is not None:
+            check_current()
         for staged, target in stages:
             os.replace(staged, target)
+
+
+def _optional_bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def update_registry(path: Path, change: Callable[[dict | None], dict]) -> None:
+    """Hold the sidecar lock across an atomic registry read, change and replacement."""
+    with path.with_name(path.name + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        require(not path.is_symlink(), "registry", "occupied_output")
+        before = _optional_bytes(path)
+        registry = None
+        expected = None
+        if before is not None:
+            registry = cast(dict, loads(before, "registry"))
+            eval_baseline.validate(registry)
+            expected = hashlib.sha256(before).digest()
+
+        def unchanged() -> None:
+            require(not path.is_symlink(), "registry", "stale_registry")
+            try:
+                raw = _optional_bytes(path)
+            except IsADirectoryError as error:
+                raise Invalid("stale_registry", "registry") from error
+            actual = None if raw is None else hashlib.sha256(raw).digest()
+            require(actual == expected, "registry", "stale_registry")
+
+        updated = change(registry)
+        document(updated, "baseline_registry")
+        write_document(path, updated, check_current=unchanged)
 
 
 def _estimate(args: argparse.Namespace) -> None:
@@ -417,6 +531,43 @@ def _status(args: argparse.Namespace) -> None:
     sys.stdout.write(render_status(doc))
 
 
+def _baseline_commands(command: argparse.ArgumentParser) -> None:
+    commands = command.add_subparsers(required=True)
+    gates = commands.add_parser("gates")
+    propose = commands.add_parser("propose")
+    approve = commands.add_parser("approve")
+    switch = commands.add_parser("switch")
+    show = commands.add_parser("show")
+
+    gates.set_defaults(action=_baseline_gates)
+    propose.set_defaults(action=_baseline_propose)
+    approve.set_defaults(action=_baseline_approve)
+    switch.set_defaults(action=_baseline_switch)
+    show.set_defaults(action=_baseline_show)
+
+    for item in (gates, propose, approve):
+        item.add_argument("--policy", type=Path, required=True)
+        item.add_argument("--calibration", type=Path, action="append", required=True)
+    for item in (propose, approve):
+        for name in ("gates", "holdout", "broken"):
+            item.add_argument("--" + name, type=Path, required=True)
+    for item in (gates, propose):
+        item.add_argument("--out", type=Path, required=True)
+    for item in (approve, switch, show):
+        item.add_argument("--registry", type=Path, required=True)
+    for item in (approve, switch):
+        item.add_argument("--approval-ref", required=True)
+    for item in (switch, show):
+        item.add_argument("--target", required=item is switch)
+        item.add_argument("--variant", choices=eval_baseline.VARIANTS, required=item is switch)
+    approve.add_argument("--proposal", type=Path, required=True)
+    switch.add_argument("--reason", required=True)
+    destination = switch.add_mutually_exclusive_group(required=True)
+    destination.add_argument("--to")
+    destination.add_argument("--withdraw", action="store_true")
+    show.add_argument("--out", type=Path)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
@@ -449,6 +600,8 @@ def main(argv: list[str] | None = None) -> int:
     calibrate.add_argument("--bundle", type=Path, required=True)
     calibrate.add_argument("--root", action="append", required=True, metavar="NAME=DIR")
     calibrate.add_argument("--out", type=Path, required=True)
+
+    _baseline_commands(commands.add_parser("baseline"))
 
     view = commands.add_parser("report")
     view.set_defaults(action=_report)
