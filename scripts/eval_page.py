@@ -98,6 +98,7 @@ _REASONS = {
     "no_findings": "brak potwierdzonych ustaleń",
     "zero_denominator": "zerowy mianownik",
     "stale_coverage": "wycena nie odzwierciedla wykonanych prób",
+    "experiment_deviation": "odpowiedzi modeli odbiegają od profilu eksperymentu",
     "unresolved_coverage": "próby lub opłaty nie zostały rozliczone",
 }
 _ARM = {"baseline": "baza", "candidate": "badana wersja"}
@@ -108,7 +109,7 @@ _CHARGE_SCOPES = {
 }
 _REQUIREMENTS = {"met": "spełnione", "unmet": "niespełnione", "unknown": "nie sprawdzono"}
 _LIMITS = {"time_limit", "cost_limit", "attempt_limit", "limit_reached", "over_limit"}
-_SUBSTITUTIONS = {"model_substituted", "billing_switched"}
+_TERMINAL_STOPS = {"model_substituted", "billing_switched", "experiment_deviation"}
 
 _Number = Decimal | int
 _Card = tuple[str, str, list[str]]
@@ -268,12 +269,12 @@ def _decision_reason(item: dict) -> str:
             f"dozwolone pogorszenie: {_delta(rule['threshold'], rule['unit'], signed=False)}"
         )
     if gap := item["gap"]:
-        reason = (
-            "brak pasującego, zatwierdzonego profilu Claude Code"
-            if gap["group"] == "baseline" and item["control"]
-            else _reason(gap["group"])
-        )
-        return f"{_upper_first(reason)} ({gap['code']})"
+        code, group = gap["code"], gap["group"]
+        if group == "baseline" and item["control"]:
+            reason = "brak pasującego, zatwierdzonego profilu Claude Code"
+        else:
+            reason = _reason(code if code == "experiment_deviation" else group)
+        return f"{_upper_first(reason)} ({code})"
     return "Reguły wymagane przez plan są spełnione."
 
 
@@ -549,10 +550,10 @@ def _efficiency_card(page: _Page, focus: _Series | None) -> tuple[str, list[str]
 
 def _unfinished_action(series: _Series) -> tuple[str, bool]:
     stop = series.entry["execution"].get("stop_reason")
-    if stop in _SUBSTITUTIONS:
+    codes = {issue["code"] for issue in series.entry["reasons"]}
+    if stop in _TERMINAL_STOPS or _TERMINAL_STOPS.intersection(codes):
         return "Zacznij nową serię na warunkach z planu; tej próby nie można ponowić w tej serii.", True
 
-    codes = {issue["code"] for issue in series.entry["reasons"]}
     if stop == "time_limit" or "time_limit" in codes:
         return "Zacznij nową serię; w tej serii nie da się przedłużyć limitu czasu.", True
     if _LIMITS.intersection(codes) or stop in _LIMITS:
@@ -573,7 +574,9 @@ def _series_action(series: _Series) -> tuple[str, bool] | None:
     if item["status"] != "ok":
         stop = series.entry["execution"].get("stop_reason")
         if (stop and stop not in ("incomplete", "interrupted")) or any(
-            issue["code"] in _LIMITS or issue["code"] == "after_stop"
+            issue["code"] in _LIMITS
+            or issue["code"] in _TERMINAL_STOPS
+            or issue["code"] == "after_stop"
             for issue in series.entry["reasons"]
         ):
             return _unfinished_action(series)

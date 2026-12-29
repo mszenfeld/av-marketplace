@@ -37,6 +37,7 @@ _GAP_CODES = {
     "conditions": (
         "stale_sha",
         "model_substituted",
+        "experiment_deviation",
         "plan_mismatch",
         "edition_mismatch",
         "split_conflict",
@@ -49,6 +50,7 @@ _GAP_CODES = {
     ),
     "evidence": (
         "evidence_missing",
+        "missing_audit",
         "evidence_mismatch",
         "evidence_reused",
         "identity_conflict",

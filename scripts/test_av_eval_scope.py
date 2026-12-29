@@ -6,6 +6,7 @@ from pathlib import Path
 from eval_assess import assess
 from eval_budget import build_quote, coverage, forecast, zero
 from eval_contract import Invalid, digest, freeze, loads
+from eval_ledger import Ledger
 from eval_result import build_result
 from eval_scope import (
     history,
@@ -19,6 +20,18 @@ from test_av_eval_adapters import save_jsonl
 from test_av_eval_budget import documents
 from test_av_eval_contract import STAMP, inputs
 from test_av_eval_evidence import save, trial
+from test_av_eval_ledger import (
+    actual_routes,
+    audit_bundle,
+    audited_record,
+    experiment_comparison,
+    file_result,
+    period,
+    settings,
+    settlement,
+    stamp,
+    work,
+)
 
 END = "2026-01-02T00:00:00Z"
 SHA = "b" * 40
@@ -510,6 +523,42 @@ def estimate(quote: dict, runs: list[dict]) -> dict:
         coverage=snapshot,
         forecast=forecast(quote, done, []),
     )
+
+
+def host_deviation(root: Path) -> tuple[dict, dict]:
+    parts = experiment_comparison()
+    frozen, _, _ = parts
+    ledger = Ledger(root / "ledger.sqlite3")
+    ledger.set_period(period(), STAMP)
+    quote = build_quote(*parts, STAMP)
+    cap = quote["totals"]["maximum"]
+    ledger.approve(*parts, cap["api_usd"], cap["plan_usd"], "approved", STAMP)
+    rows = []
+    for arm, start, response in (("baseline", 1, None), ("candidate", 4, {"host": "other.example"})):
+        item = work(quote, arm)
+        grant = ledger.claim("run", item["trial_id"], settings(parts, item), 100, "test", stamp(start))
+        row = audited_record(root, frozen, item, grant, response=response, start=start)
+        ledger.settle(settlement(grant, actual_routes(parts, item), status="completed",
+                                 result=file_result(root, row)), stamp(start + 2))
+        rows.append(row)
+    snapshot = ledger.status("run", stamp(7))
+    bundle = audit_bundle(root, frozen, rows, snapshot["bundle_stop_reason"])
+    result = build_result(bundle, {"r": root}, frozen["profile"])
+    return result, estimate(quote, ledger.runs(quote))
+
+
+class ExperimentPricingTests(unittest.TestCase):
+    def test_host_deviation_is_failed_coverage_and_retains_spending(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result, snapshot = host_deviation(Path(tmp))
+        entry, = result["series"]
+        row = next(r for r in entry["execution"]["attempts"] if r["arm"] == "candidate")
+        self.assertEqual(row["audit_status"], "disqualified")
+        self.assertEqual(row["functional_outcome"], "unknown")
+        self.assertEqual(entry["execution"]["stop_reason"], "experiment_deviation")
+        quoted = price(snapshot, entry["plan"], execution=entry["execution"])
+        self.assertEqual(quoted["state"], "priced")
+        self.assertEqual(quoted["spent"]["plan_usd"], 2)
 
 
 def completed_runs(quote: dict) -> list[dict]:

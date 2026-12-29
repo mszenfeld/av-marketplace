@@ -773,6 +773,15 @@ class AssessmentTests(unittest.TestCase):
                     if reason["field"] not in (group, "a later baseline issue")
                 ]
 
+    def test_audit_gaps_distinguish_execution_conditions_from_missing_evidence(self) -> None:
+        frozen = self.lock()
+        entry = self.result(frozen, self.pairings(frozen)[:-1])
+        for code, group in (("experiment_deviation", "conditions"), ("missing_audit", "evidence")):
+            with self.subTest(code=code):
+                issue = {"code": code, "field": "evidence.audit"}
+                answer = assess(dict(entry, reasons=[*entry["reasons"], issue]))
+                self.assertEqual(answer["gap"], {"group": group, **issue})
+
     def test_failed_rule_prefers_quality_and_largest_relative_regression(self) -> None:
         self.metric(
             "alpha", "quality", "lower", "count", 0, scope="required", aggregation="sum"

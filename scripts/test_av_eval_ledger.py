@@ -14,11 +14,13 @@ from typing import Any
 
 from eval_budget import DIMENSIONS, build_quote, zero
 from eval_contract import Invalid, freeze
+from eval_experiment import audit
 from eval_ledger import Ledger
 from eval_result import build_result
-from test_av_eval_budget import documents, offer
-from test_av_eval_contract import STAMP, inputs
+from test_av_eval_budget import documents, offer, single_arm_documents, tariff_entry
+from test_av_eval_contract import STAMP, configured_arm, inputs, role_comparison_inputs
 from test_av_eval_evidence import save, trial
+from test_av_eval_experiment import proc, telemetry
 
 
 def stamp(seconds: int) -> str:
@@ -45,15 +47,17 @@ def period(**limits: int | Decimal) -> dict:
 def settings(parts: tuple[dict, dict, dict], item: dict) -> dict:
     frozen, budget, _ = parts
     if item["stage"] == "judging":
-        return {
+        config = {
             "grader_version": frozen["candidate"]["grader_version"],
             "roles": budget["judging"]["roles"],
         }
-    return (
-        frozen["candidate"]
-        if item["arm"] == "candidate"
-        else frozen["profile"]["baseline"]
-    )
+    else:
+        config = (
+            frozen["candidate"]
+            if item["arm"] == "candidate"
+            else frozen["profile"]["baseline"]
+        )
+    return config | {key: item[key] for key in ("experiment_sha256", "uses") if key in item}
 
 
 def actual_routes(parts: tuple[dict, dict, dict], item: dict) -> list[dict]:
@@ -107,8 +111,62 @@ def file_result(root: Path, record: dict) -> dict:
     return {"attempt_id": record["attempt_id"]} | {
         role: {"path": str(root / ref["path"]), "sha256": ref["sha256"]}
         for role, ref in record["evidence"].items()
-        if role in ("execution", "output")
+        if role in ("execution", "output", "audit")
     }
+
+
+def experiment_comparison(series_id: str = "run", variant: str = "standard") -> tuple[dict, dict, dict]:
+    catalog, profile, plan = role_comparison_inputs()
+    plan["series_id"] = series_id
+    plan["experiments"]["baseline"]["profile"]["routes"]["claude"]["variant"] = variant
+    # Keep the same route for unchanged roles; only plan switches to Google.
+    plan["experiments"]["candidate"]["profile"]["routes"]["claude"]["variant"] = variant
+    _, budget, tariff = documents(judging_per=None)
+    tariff["entries"] = [
+        tariff_entry(role["requested_model"], operator=role["operator"])
+        for arm in (profile["baseline"], plan["candidate"])
+        for role in arm["roles"]
+    ]
+    return freeze(catalog, profile, plan, STAMP), budget, tariff
+
+
+def audited_record(
+    root: Path, frozen: dict, item: dict, grant: dict, *,
+    response: dict | None = None, omit_role: bool = False, run_id: str | None = None,
+    forged: bool = False, outcome: str = "success", start: int = 1,
+) -> dict:
+    stage = "judging" if item["stage"] == "judging" else item["arm"]
+    policy = frozen["experiments"][stage]
+    aid = f"attempt-{grant['run_id']}"
+    record = trial(root, frozen, item["arm"], item["repetition_ids"][0], outcome, aid)
+    record.update(started_at=stamp(start), ended_at=stamp(start + 2), visible_at=stamp(start + 2))
+    names = policy["uses"][:1] if omit_role else policy["uses"]
+    procs = [proc(str(i), name, "0" if i else None) for i, name in enumerate(names)]
+    raw = telemetry(policy["profile"], *procs)
+    if response:
+        raw["responses"][0].update(response)
+    checked = audit(
+        policy["profile"], policy["uses"], raw,
+        run_id=run_id or grant["run_id"], attempt_id=aid,
+    )
+    if forged:
+        checked.update(quality="accepted", deviations=[])
+    record["evidence"]["audit"] = save(root, aid + ".audit", checked)
+    return record
+
+
+def audit_bundle(root: Path, frozen: dict, records: list[dict], stop: str | None = None) -> dict:
+    return {"kind": "bundle", "schema_version": 1, "series": [{
+        "series_id": frozen["series_id"],
+        "git_base_sha": frozen["git_base_sha"],
+        "candidate_sha": frozen["candidate_sha"],
+        "frozen_plan": save(root, frozen["series_id"] + ".frozen", frozen),
+        "started_at": STAMP, "ended_at": stamp(10), "stop_reason": stop,
+        "sources": [
+            dict(adapter="native", consent="public", **save(root, r["attempt_id"] + ".json", r))
+            for r in records
+        ],
+    }]}
 
 
 def claim_worker(
@@ -281,6 +339,203 @@ class LedgerTests(unittest.TestCase):
             {"r": self.root},
             inputs()[1],
         )
+
+    def test_experiment_audit_is_bound_to_the_run_and_evidence_hash(self) -> None:
+        self.ledger.set_period(period(), STAMP)
+        catalog, metrics, plan, budget, tariff = single_arm_documents()
+        parts = (freeze(catalog, metrics, plan, STAMP), budget, tariff)
+        quote = self.approve(parts)
+        first, second = [work(quote, rep=rep) for rep in ("1", "2")]
+        left, right = self.claim(parts, first), self.claim(parts, second)
+        routes = actual_routes(parts, first)
+        record = audited_record(self.root, parts[0], first, left)
+        result = file_result(self.root, record)
+        swapped = audited_record(self.root, parts[0], first, left, run_id=right["run_id"])
+        for invalid, code, field in (
+            ({k: v for k, v in result.items() if k != "audit"}, "missing_audit", "settlement.result.audit"),
+            (result | {"audit": file_result(self.root, swapped)["audit"]}, "identity_conflict", "experiment_audit.run_id"),
+            (result | {"audit": result["audit"] | {"sha256": "0" * 64}}, "evidence_mismatch", "settlement.result.audit.sha256"),
+        ):
+            with self.subTest(field=field), self.assertRaises(Invalid) as bad:
+                self.ledger.settle(settlement(left, routes, status="completed", result=invalid), stamp(3))
+            self.assertEqual(bad.exception.issue, {"code": code, "field": field})
+            snapshot = self.ledger.status("run", stamp(3))["coverage"]
+            self.assertEqual(snapshot["states"][first["trial_id"]], "running")
+            self.assertEqual(snapshot["costs"]["reserved"]["attempts"], 2)
+
+        result["audit"] = file_result(self.root, audited_record(self.root, parts[0], first, left))["audit"]
+        reply = self.ledger.settle(settlement(left, routes, status="completed", result=result), stamp(3))
+        self.assertEqual(reply["state"], "completed")
+
+    def test_fallback_and_missing_used_role_disqualify(self) -> None:
+        for response, missing in (({"fallback": True}, False), (None, True)):
+            with self.subTest(response=response, missing=missing):
+                ledger = Ledger(self.root / f"deviation-{missing}.sqlite3")
+                ledger.set_period(period(), STAMP)
+                catalog, metrics, plan, budget, tariff = single_arm_documents()
+                policy = plan["experiments"]["candidate"]
+                if missing:
+                    policy["uses"].append("code_review")
+                    plan["candidate"] = configured_arm(policy["profile"], policy["uses"], plan["candidate"])
+                frozen = freeze(catalog, metrics, plan, STAMP)
+                parts = (frozen, budget, tariff)
+                quote = build_quote(*parts, STAMP)
+                cap = quote["totals"]["maximum"]
+                ledger.approve(*parts, cap["api_usd"], cap["plan_usd"], "approved", STAMP)
+                item = work(quote)
+                grant = ledger.claim("run", item["trial_id"], settings(parts, item), 1000, "test", stamp(1))
+                record = audited_record(self.root, frozen, item, grant, response=response,
+                                        omit_role=missing, forged=True)
+                routes = actual_routes(parts, item)
+                if missing:
+                    routes.pop()
+                reply = ledger.settle(
+                    settlement(grant, routes, status="completed", result=file_result(self.root, record)),
+                    stamp(3),
+                )
+                snapshot = ledger.status("run", stamp(3))
+                self.assertEqual(reply["state"], "failed")
+                self.assertEqual(snapshot["stop_reason"], "experiment_deviation")
+                self.assertEqual(snapshot["coverage"]["costs"]["spent"]["plan_usd"], 1)
+
+    def test_ambiguous_deviation_stops_and_keeps_the_reservation_until_replayed(self) -> None:
+        catalog, metrics, plan, budget, tariff = single_arm_documents()
+        parts = (freeze(catalog, metrics, plan, STAMP), budget, tariff)
+        self.ledger.set_period(period(), STAMP)
+        quote = self.approve(parts)
+        item = work(quote)
+        grant = self.claim(parts, item)
+        record = audited_record(self.root, parts[0], item, grant, response={"fallback": True})
+        result = file_result(self.root, record)
+        routes = actual_routes(parts, item)
+        pending = settlement(grant, routes, status="completed", cost=None, result=result)
+        reply = self.ledger.settle(pending, stamp(3))
+        self.assertEqual(reply["state"], "ambiguous")
+        state = self.ledger.status("run", stamp(3))
+        self.assertEqual(state["stop_reason"], "experiment_deviation")
+        self.assertEqual(state["coverage"]["costs"]["reserved"], grant["reserved"])
+        with self.assertRaisesRegex(Invalid, "not_retryable"):
+            self.ledger.resume("run", "retry", stamp(4))
+
+        audited = Path(result["audit"]["path"])
+        original = audited.read_bytes()
+        audited.write_bytes(b"tampered")
+        proof = self.root / "receipt"
+        proof.write_text("confirmed charge")
+        final = settlement(grant, routes, status="completed", result=result)
+        with self.assertRaisesRegex(Invalid, "evidence_mismatch"):
+            self.ledger.reconcile(final, proof, stamp(4))
+        audited.write_bytes(original)
+        self.assertEqual(self.ledger.reconcile(final, proof, stamp(4))["state"], "failed")
+        state = self.ledger.status("run", stamp(4))
+        self.assertEqual(state["coverage"]["costs"]["reserved"], zero())
+        self.assertEqual(state["coverage"]["costs"]["spent"]["plan_usd"], 1)
+        self.assertEqual(state["bundle_stop_reason"], "experiment_deviation")
+
+    def test_reconciling_verified_result_with_lost_audit_releases_global_block(self) -> None:
+        for response, state, stop in (
+            (None, "completed", None),
+            ({"fallback": True}, "failed", "experiment_deviation"),
+        ):
+            with self.subTest(state=state):
+                self.ledger = Ledger(self.root / f"{state}.sqlite3")
+                self.ledger.set_period(period(), STAMP)
+                catalog, metrics, plan, budget, tariff = single_arm_documents()
+                parts = (freeze(catalog, metrics, plan, STAMP), budget, tariff)
+                unrelated = documents(series_id="unrelated")
+                item = work(self.approve(parts))
+                other = work(self.approve(unrelated), "baseline")
+                grant = self.claim(parts, item)
+                record = audited_record(self.root, parts[0], item, grant, response=response)
+                result = file_result(self.root, record)
+                bill = settlement(grant, [], status="completed", cost=None, result=result)
+                pending = self.ledger.settle(bill, stamp(3))
+                self.assertEqual((pending["state"], pending["unbounded"]), ("ambiguous", True))
+                Path(result["audit"]["path"]).unlink()
+                self.ledger.close("run", "finish after reconciliation", stamp(4))
+                self.assert_decision(
+                    self.claim(unrelated, other, 4), "refused", "unreconciled_charge"
+                )
+
+                receipt = self.root / "receipt"
+                receipt.write_text("confirmed charge")
+                final = settlement(grant, actual_routes(parts, item), status="completed", result=result)
+                reply = self.ledger.reconcile(final, receipt, stamp(5))
+                self.assertEqual((reply["state"], reply["charged"]["plan_usd"]), (state, 1))
+                self.assertEqual(self.ledger.status("run", stamp(5))["stop_reason"], stop)
+                self.assertEqual(self.claim(unrelated, other, 5)["decision"], "granted")
+
+    def test_experiment_variant_is_bound_to_claim_and_baseline_reuse(self) -> None:
+        self.ledger.set_period(period(), STAMP)
+        source = experiment_comparison("source")
+        same = experiment_comparison("same")
+        changed = experiment_comparison("changed", "different")
+        sq, iq, cq = (self.approve(parts) for parts in (source, same, changed))
+        base, identical, variant = (work(q, "baseline") for q in (sq, iq, cq))
+        grant = self.claim(source, base)
+        record = audited_record(self.root, source[0], base, grant)
+        result = file_result(self.root, record)
+        self.assertEqual(self.ledger.settle(
+            settlement(grant, actual_routes(source, base), status="completed", result=result), stamp(3)
+        )["state"], "completed")
+        self.assertEqual(self.claim(same, identical, 4)["decision"], "reuse")
+        self.assert_decision(
+            self.claim(same, identical, 4, config=settings(changed, variant)),
+            "refused", "config_mismatch",
+        )
+        wrong = settings(source, base)
+        self.assert_decision(self.claim(changed, variant, 4, config=wrong), "refused", "config_mismatch")
+        self.assertEqual(self.claim(changed, variant, 4)["decision"], "granted")
+
+        Path(result["audit"]["path"]).unlink()
+        status = self.ledger.status("source", stamp(5))["coverage"]
+        self.assertEqual(status["states"][base["trial_id"]], "invalid")
+        self.assertNotEqual(self.claim(same, identical, 5)["decision"], "reuse")
+
+    def test_single_arm_completion_does_not_transfer_to_another_series(self) -> None:
+        catalog, metrics, plan, budget, tariff = single_arm_documents()
+        self.ledger.set_period(period(), STAMP)
+        source = (freeze(catalog, metrics, plan, STAMP), budget, tariff)
+        dest = (freeze(catalog, metrics, dict(plan, series_id="dest"), STAMP), budget, tariff)
+        task, dest_task = (work(self.approve(parts)) for parts in (source, dest))
+        grant = self.claim(source, task)
+        record = audited_record(self.root, source[0], task, grant)
+        reply = self.ledger.settle(
+            settlement(grant, actual_routes(source, task), status="completed",
+                       result=file_result(self.root, record)),
+            stamp(3),
+        )
+        self.assertEqual(reply["state"], "completed")
+        self.assertEqual(self.claim(dest, dest_task, 4)["decision"], "granted")
+
+    def test_experiment_judges_settle_using_their_own_profile(self) -> None:
+        self.ledger.set_period(period(), STAMP)
+        for per in ("trial", "case"):
+            with self.subTest(per=per):
+                catalog, metrics, plan, budget, tariff = single_arm_documents(per)
+                plan["series_id"] = per
+                parts = (freeze(catalog, metrics, plan, STAMP), budget, tariff)
+                quote = self.approve(parts)
+                item = work(quote)
+                adjudicate = judge(quote, item)
+                self.assert_decision(self.claim(parts, adjudicate), "refused", "not_ready")
+                dependencies = []
+                for rep in adjudicate["repetition_ids"]:
+                    work_item = work(quote, rep=rep)
+                    grant = self.claim(parts, work_item)
+                    record = audited_record(self.root, parts[0], work_item, grant)
+                    reply = self.ledger.settle(settlement(grant, actual_routes(parts, work_item),
+                                                         status="completed", result=file_result(self.root, record)), stamp(3))
+                    self.assertEqual(reply["state"], "completed")
+                    dependencies.append(grant["run_id"])
+
+                grant = self.claim(parts, adjudicate, 4)
+                self.assertCountEqual([row["run_id"] for row in grant["inputs"]], dependencies)
+                record = audited_record(self.root, parts[0], adjudicate, grant, start=4)
+                reply = self.ledger.settle(settlement(grant, actual_routes(parts, adjudicate),
+                                                     status="completed", result=file_result(self.root, record)), stamp(6))
+                self.assertEqual(reply["state"], "completed")
+                self.assertEqual(self.claim(parts, adjudicate, 7)["decision"], "reuse")
 
     def test_only_approved_budget_can_launch(self) -> None:
         parts = documents()
