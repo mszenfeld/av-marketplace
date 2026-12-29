@@ -37,6 +37,11 @@ _USAGE = tuple(key for key in DIMENSIONS if key != "attempts")
 _MAX_USAGE = 10**15
 _PENDING = ("running", "ambiguous")
 _ROUTE = "role model reasoning operator billing_source"
+_PRICE_DEVIATIONS = frozenset({
+    "model_mismatch", "unknown_model", "provider_mismatch", "host_not_allowed",
+    "reasoning_mismatch", "operator_mismatch", "variant_mismatch", "billing_source_mismatch",
+    "fallback", "unexpected_role",
+})
 _STOP_PRIORITY = {
     "experiment_deviation": 0,
     "billing_switched": 1,
@@ -1229,7 +1234,10 @@ class Ledger:
         unbounded = False
         if ambiguous:
             state = "ambiguous"
-            unbounded = billing or model or routes_unknown
+            unbounded = billing or model or routes_unknown or (
+                deviations is not None
+                and any(issue["code"] in _PRICE_DEVIATIONS for issue in deviations)
+            )
         elif status == "completed" and not (billing or model or deviations):
             state = "completed"
         else:

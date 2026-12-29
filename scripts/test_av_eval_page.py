@@ -115,14 +115,18 @@ class PageTests(unittest.TestCase):
     def test_host_deviation_requires_a_new_series_in_the_rendered_report(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             result, snapshot = host_deviation(Path(tmp))
-        summary, page = _render(result, estimates={"run": snapshot})
-        step = summary.split("Co dalej?\n", 1)[1]
-        reason = "Odpowiedzi modeli odbiegają od profilu eksperymentu (experiment_deviation)"
-        self.assertIn(reason, summary.splitlines())
-        self.assertIn(reason, page)
-        self.assertIn("Zacznij nową serię", step)
-        self.assertIn("tej próby nie można ponowić w tej serii", page)
-        self.assertNotIn("przed wznowieniem serii", step)
+        entry, = result["series"]
+        for stop in ("experiment_deviation", None):
+            with self.subTest(stop=stop):
+                entry["execution"]["stop_reason"] = stop
+                summary, page = _render(result, estimates={"run": snapshot})
+                step = summary.split("Co dalej?\n", 1)[1]
+                reason = "Odpowiedzi modeli odbiegają od profilu eksperymentu (experiment_deviation)"
+                self.assertIn(reason, summary.splitlines())
+                self.assertIn(reason, page)
+                self.assertIn("Zacznij nową serię", step)
+                self.assertIn("tej próby nie można ponowić w tej serii", page)
+                self.assertNotIn("przed wznowieniem serii", step)
 
     def test_package_readiness_requires_non_synthetic_evidence(self) -> None:
         result = _example_result("improvement")

@@ -14,26 +14,58 @@ from pathlib import Path, PurePath
 from typing import cast
 
 from eval_budget import build_quote, coverage, forecast, price_history, read_history
-from eval_contract import Invalid, digest, document, encode, freeze, loads, number, require
+from eval_contract import (
+    ARMS, Invalid, digest, document, encode, freeze, loads, number, require, validate_frozen,
+)
 from eval_evidence import local_path
+from eval_experiment import audit, check, single_change, validate_plan
 from eval_ledger import Ledger
 from eval_page import render_page
-from eval_result import build_result
+from eval_result import build_candidate, build_result
 from eval_scope import index_estimates, validate_history, validate_scope
 from eval_views import render, render_estimate, render_status
 
 
 def _freeze(args: argparse.Namespace) -> None:
     docs = [
-        loads(getattr(args, name).read_bytes(), name)
+        read_object(getattr(args, name), name)
         for name in ("catalog", "profile", "plan")
     ]
-    data = encode(freeze(*docs, datetime.now(UTC).isoformat()))
-    # Link only a fully written file, and never replace an existing plan.
-    with tempfile.NamedTemporaryFile(dir=args.out.parent) as tmp:
-        tmp.write(data)
-        tmp.flush()
-        os.link(tmp.name, args.out)
+    frozen = freeze(*docs, _now())
+    if "experiments" in frozen:
+        validate_plan(frozen)
+    _write_new_document(args.out, frozen)
+
+
+def _experiment_check(args: argparse.Namespace) -> None:
+    profile = check(read_object(args.profile, "experiment"), unattended=args.unattended)
+    print(encode({key: profile[key] for key in ("roles", "agents", "routes")}).decode())
+
+
+def _experiment_compare(args: argparse.Namespace) -> None:
+    change = single_change(
+        read_object(args.base, "base"), read_object(args.candidate, "candidate")
+    )
+    print(encode(change).decode())
+
+
+def _experiment_audit(args: argparse.Namespace) -> int:
+    frozen = read_object(args.plan, "frozen_plan")
+    validate_frozen(frozen)
+    validate_plan(frozen)
+    entry = frozen.get("experiments", {}).get(args.arm)
+    require(entry is not None, f"plan.experiments.{args.arm}", "missing_experiment")
+    result = audit(
+        entry["profile"], entry["uses"], read_object(args.telemetry, "telemetry"),
+        run_id=args.run_id, attempt_id=args.attempt_id,
+    )
+    _write_new_document(args.out, result)
+    return 3 if result["deviations"] else 0
+
+
+def _calibrate(args: argparse.Namespace) -> None:
+    candidate = build_candidate(read_object(args.bundle, "bundle"), parse_roots(args.root))
+    _write_new_document(args.out, candidate)
 
 
 @contextmanager
@@ -46,6 +78,12 @@ def _stage_write(path: Path, data: bytes) -> Iterator[Path]:
             yield staged
         finally:
             staged.unlink(missing_ok=True)
+
+
+def _write_new_document(path: Path, doc: dict) -> None:
+    with _stage_write(path, encode(doc)) as staged:
+        # Publish only a fully written file, without replacing an existing entry.
+        os.link(staged, path)
 
 
 def _approved_profile(path: Path | None) -> dict | None:
@@ -387,6 +425,32 @@ def main(argv: list[str] | None = None) -> int:
     lock.set_defaults(action=_freeze)
     for name in ("catalog", "profile", "plan", "out"):
         lock.add_argument("--" + name, type=Path, required=True)
+    experiment = commands.add_parser("experiment").add_subparsers(required=True)
+
+    check_profile = experiment.add_parser("check")
+    check_profile.set_defaults(action=_experiment_check)
+    check_profile.add_argument("--profile", type=Path, required=True)
+    check_profile.add_argument("--unattended", action="store_true")
+
+    compare = experiment.add_parser("compare")
+    compare.set_defaults(action=_experiment_compare)
+    for name in ("base", "candidate"):
+        compare.add_argument("--" + name, type=Path, required=True)
+
+    audit_run = experiment.add_parser("audit")
+    audit_run.set_defaults(action=_experiment_audit)
+    audit_run.add_argument("--arm", choices=(*ARMS, "judging"), required=True)
+    for name in ("run-id", "attempt-id"):
+        audit_run.add_argument("--" + name, required=True)
+    for name in ("plan", "telemetry", "out"):
+        audit_run.add_argument("--" + name, type=Path, required=True)
+
+    calibrate = commands.add_parser("calibrate")
+    calibrate.set_defaults(action=_calibrate)
+    calibrate.add_argument("--bundle", type=Path, required=True)
+    calibrate.add_argument("--root", action="append", required=True, metavar="NAME=DIR")
+    calibrate.add_argument("--out", type=Path, required=True)
+
     view = commands.add_parser("report")
     view.set_defaults(action=_report)
     view.add_argument("--bundle", type=Path, required=True)

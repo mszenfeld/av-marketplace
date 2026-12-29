@@ -9,6 +9,7 @@ from pathlib import Path
 from av_eval import report
 from eval_budget import DIMENSIONS
 from eval_contract import ARMS, digest, encode, freeze
+from eval_experiment import audit, to_arm, validate_plan
 
 
 def _time(seconds: int) -> str:
@@ -143,18 +144,21 @@ def _trial(
     start: int,
     end: int,
     previous: str | None = None,
+    *,
+    telemetry: dict | None = None,
 ) -> dict:
     name = plan["series_id"]
     aid = f"{name}/{arm}-{rep}" + ("-retry" if previous else "")
     observed = deepcopy(
         plan["candidate"] if arm == "candidate" else plan["profile"]["baseline"]
     )
+    case = plan["cases"][0]
     for key in ("initial_sha", "tools", "input_sha256", "limits"):
-        observed[key] = plan["cases"][0][key]
-    role = observed["roles"][0]
-    role["actual_models"] = [
-        {"model": role["requested_model"], "reasoning": role["reasoning"]}
-    ]
+        observed[key] = case[key]
+    for role in observed["roles"]:
+        role["actual_models"] = [
+            {"model": role["requested_model"], "reasoning": role["reasoning"]}
+        ]
     run = {
         "attempt_id": aid,
         "started_at": _time(start),
@@ -172,6 +176,13 @@ def _trial(
     proof = {"input": material, "execution": execution}
     completed = status in ("success", "failure")
     if completed:
+        if telemetry is not None:
+            policy = plan["experiments"][arm]
+            checked = audit(
+                policy["profile"], policy["uses"], telemetry,
+                run_id=f"synthetic-{aid}", attempt_id=aid,
+            )
+            proof["audit"] = save(root, aid + ".audit.json", checked)
         proof["output"] = save(
             root, aid + ".out.json", {"detected": status == "success"}
         )
@@ -213,10 +224,9 @@ def _trial(
         "schema_version": version,
         "series_id": name,
         "plan_sha256": plan["plan_sha256"],
-        "quality_baseline_id": plan["quality_baseline_id"],
         "arm": arm,
-        "case_id": "example",
-        "case_version": "1",
+        "case_id": case["case_id"],
+        "case_version": case["case_version"],
         "repetition_id": str(rep),
         "attempt_id": aid,
         "retry_of": previous,
@@ -233,6 +243,8 @@ def _trial(
         "evidence": proof,
         "execution_status": "completed" if completed else status,
     }
+    if "quality_baseline_id" in plan:
+        attempt["quality_baseline_id"] = plan["quality_baseline_id"]
     return dict(
         adapter="native", consent="public", **save(root, aid + ".json", attempt)
     )
@@ -403,6 +415,148 @@ def _series(
     return series
 
 
+def _experiment_examples(root: Path) -> dict:
+    claude = {
+        "provider": "anthropic",
+        "hosts": ["api.anthropic.com"],
+        "operator": "anthropic",
+        "variant": "standard",
+        "billing_source": "subscription",
+        "retention": "unknown",
+        "data_scope": "approved_cases",
+    }
+    codex = dict(claude, provider="openai-codex", hosts=["chatgpt.com"], operator="openai")
+    opus = {
+        "model": "anthropic/claude-opus-5-6", "producer": "anthropic",
+        "route": "claude", "reasoning": "high",
+    }
+    sol = dict(opus, model="openai-codex/gpt-6.2-sol", producer="openai", route="codex")
+    experiment = {
+        "kind": "experiment",
+        "schema_version": 1,
+        "experiment_id": "synthetic-omp",
+        "edition": "omp",
+        "harness_version": "demo-1",
+        "session": "default",
+        "launch": {"planning": "plan", "continue": "default"},
+        "roles": {
+            "default": opus,
+            "plan": dict(opus, reasoning="max"),
+            "advisor": dict(sol, model="openai-codex/gpt-6.3-astra"),
+            "executor": sol,
+        },
+        "agents": {},
+        "frozen_predecessors": {"baseline": "b" * 40},
+        "tools": {"read": True},
+        "routes": {"claude": claude, "codex": codex},
+    }
+    candidate = experiment | {
+        "roles": experiment["roles"] | {
+            "plan": dict(opus, model="google-ai-ultra/gemini-4-neon", producer="google", route="google"),
+        },
+        "routes": experiment["routes"] | {
+            "google": dict(
+                claude, provider="google-ai-ultra", operator="google",
+                hosts=["generativelanguage.googleapis.com"], data_scope="public_only",
+            ),
+        },
+    }
+    same_producer = experiment | {"roles": experiment["roles"] | {"plan": sol}}
+    no_consent = experiment | {
+        "roles": experiment["roles"] | {
+            "plan": dict(opus, model="kimi-code/k3.1-pro", producer="moonshot", route="kimi"),
+        },
+        "routes": experiment["routes"] | {
+            "kimi": dict(
+                claude, provider="kimi-code", operator="moonshot",
+                hosts=["api.kimi.com"], data_scope="public_only",
+            ),
+        },
+    }
+    for name, specimen in (
+        ("experiment.json", experiment),
+        ("experiment-candidate.json", candidate),
+        ("experiment-sol-astra.json", same_producer),
+        ("experiment-kimi-no-consent.json", no_consent),
+    ):
+        save(root, name, specimen)
+
+    return experiment
+
+
+def _example_telemetry(profile: dict, uses: list[str]) -> dict:
+    evidence: dict[str, list[dict]] = {"processes": [], "requests": [], "responses": []}
+    for index, name in enumerate(uses):
+        identity = str(index)
+        setting = profile["roles"][name]
+        route = profile["routes"][setting["route"]]
+        evidence["processes"].append({
+            "process_id": identity, "parent_id": "0" if index else None,
+            "agent": name if index else None, "resumed": False,
+        })
+        evidence["requests"].append({"request_id": identity, "process_id": identity})
+        evidence["responses"].append({
+            "request_id": identity, "model": setting["model"], "reasoning": setting["reasoning"],
+            "host": route["hosts"][0], "operator": route["operator"], "variant": route["variant"],
+            "billing_source": route["billing_source"], "fallback": False,
+        })
+
+    return evidence
+
+
+def _calibration_example(root: Path, catalog: dict, experiment: dict) -> None:
+    material = save(root, "calibration/input.json", {"fixture": "synthetic calibration defect"})
+    case = dict(
+        catalog["cases"][0], case_id="calibration-example",
+        family_id="demo-calibration", input_sha256=material["sha256"],
+    )
+    catalog = catalog | {
+        "families": [{"family_id": case["family_id"], "split": "calibration"}],
+        "cases": [case],
+    }
+    profile = _profile()
+    plan = _plan(profile, "calibration", 2)
+    plan["cases"][0]["case_id"] = case["case_id"]
+    uses = ["default", "executor"]
+    plan.update(
+        purpose="single_arm", split="calibration", goal="Measure detection on synthetic evidence",
+        experiments={"candidate": {"profile": experiment, "uses": uses}},
+        candidate=to_arm(
+            experiment, uses, **{
+                key: plan["candidate"][key]
+                for key in ("revision", "plugins", "instructions_sha256", "test_version", "grader_version")
+            },
+        ),
+    )
+    for key in ("quality_baseline_id", "variable", "rules"):
+        del plan[key]
+    del profile["quality_baseline_id"]
+    profile.update(approved=False, baseline=None)
+    lock = freeze(catalog, profile, plan, "2026-01-01T00:00:00Z")
+    validate_plan(lock)
+
+    save(root, "calibration-catalog.json", catalog)
+    save(root, "calibration-profile.json", profile)
+    save(root, "calibration-plan.json", plan)
+    telemetry = _example_telemetry(experiment, uses)
+    save(root, "experiment-telemetry.json", telemetry)
+    series = {
+        "series_id": plan["series_id"],
+        "frozen_plan": save(root, "calibration/lock.json", lock),
+        "sources": [
+            _trial(root, lock, material, "candidate", 1, "success", 3, 0, 4, telemetry=telemetry),
+            _trial(root, lock, material, "candidate", 2, "failure", 3, 5, 10, telemetry=telemetry),
+        ],
+        "git_base_sha": plan["git_base_sha"],
+        "candidate_sha": plan["candidate_sha"],
+        "started_at": _time(0),
+        "ended_at": _time(10),
+    }
+    save(root, "calibration-bundle.json", {
+        "kind": "bundle", "schema_version": 1, "synthetic": True, "series": [series],
+    })
+
+
 def generate(root: Path) -> None:
     material = save(root, "input.json", {"fixture": "synthetic defect"})
     catalog = {
@@ -459,6 +613,7 @@ def generate(root: Path) -> None:
     }
     save(root, "bundle.json", bundle)
     report(root / "bundle.json", root / "profile.json", {"demo": root}, root / "report")
+    _calibration_example(root, catalog, _experiment_examples(root))
 
 
 if __name__ == "__main__":

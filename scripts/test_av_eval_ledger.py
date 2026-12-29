@@ -368,9 +368,13 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(reply["state"], "completed")
 
     def test_fallback_and_missing_used_role_disqualify(self) -> None:
-        for response, missing in (({"fallback": True}, False), (None, True)):
-            with self.subTest(response=response, missing=missing):
-                ledger = Ledger(self.root / f"deviation-{missing}.sqlite3")
+        for response, missing, over_limit in (
+            ({"fallback": True}, False, False),
+            ({"fallback": True}, False, True),
+            (None, True, False),
+        ):
+            with self.subTest(response=response, missing=missing, over_limit=over_limit):
+                ledger = Ledger(self.root / f"deviation-{missing}-{over_limit}.sqlite3")
                 ledger.set_period(period(), STAMP)
                 catalog, metrics, plan, budget, tariff = single_arm_documents()
                 policy = plan["experiments"]["candidate"]
@@ -389,20 +393,26 @@ class LedgerTests(unittest.TestCase):
                 routes = actual_routes(parts, item)
                 if missing:
                     routes.pop()
+                cost = grant["reserved"]["plan_usd"] + 1 if over_limit else 1
                 reply = ledger.settle(
-                    settlement(grant, routes, status="completed", result=file_result(self.root, record)),
+                    settlement(grant, routes, status="completed", cost=cost,
+                               result=file_result(self.root, record)),
                     stamp(3),
                 )
                 snapshot = ledger.status("run", stamp(3))
                 self.assertEqual(reply["state"], "failed")
                 self.assertEqual(snapshot["stop_reason"], "experiment_deviation")
-                self.assertEqual(snapshot["coverage"]["costs"]["spent"]["plan_usd"], 1)
+                self.assertEqual(snapshot["coverage"]["costs"]["spent"]["plan_usd"], cost)
+                with self.assertRaisesRegex(Invalid, "not_retryable"):
+                    ledger.resume("run", "retry", stamp(4))
 
     def test_ambiguous_deviation_stops_and_keeps_the_reservation_until_replayed(self) -> None:
         catalog, metrics, plan, budget, tariff = single_arm_documents()
         parts = (freeze(catalog, metrics, plan, STAMP), budget, tariff)
         self.ledger.set_period(period(), STAMP)
         quote = self.approve(parts)
+        unrelated = documents(series_id="unrelated")
+        other = work(self.approve(unrelated), "baseline")
         item = work(quote)
         grant = self.claim(parts, item)
         record = audited_record(self.root, parts[0], item, grant, response={"fallback": True})
@@ -411,6 +421,8 @@ class LedgerTests(unittest.TestCase):
         pending = settlement(grant, routes, status="completed", cost=None, result=result)
         reply = self.ledger.settle(pending, stamp(3))
         self.assertEqual(reply["state"], "ambiguous")
+        self.assert_decision(self.claim(unrelated, other, 3), "refused", "unreconciled_charge")
+        self.assertTrue(reply["unbounded"])
         state = self.ledger.status("run", stamp(3))
         self.assertEqual(state["stop_reason"], "experiment_deviation")
         self.assertEqual(state["coverage"]["costs"]["reserved"], grant["reserved"])
@@ -431,6 +443,7 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(state["coverage"]["costs"]["reserved"], zero())
         self.assertEqual(state["coverage"]["costs"]["spent"]["plan_usd"], 1)
         self.assertEqual(state["bundle_stop_reason"], "experiment_deviation")
+        self.assertEqual(self.claim(unrelated, other, 4)["decision"], "granted")
 
     def test_reconciling_verified_result_with_lost_audit_releases_global_block(self) -> None:
         for response, state, stop in (
@@ -520,15 +533,23 @@ class LedgerTests(unittest.TestCase):
                 adjudicate = judge(quote, item)
                 self.assert_decision(self.claim(parts, adjudicate), "refused", "not_ready")
                 dependencies = []
+                audit_paths = []
                 for rep in adjudicate["repetition_ids"]:
                     work_item = work(quote, rep=rep)
                     grant = self.claim(parts, work_item)
                     record = audited_record(self.root, parts[0], work_item, grant)
+                    result = file_result(self.root, record)
                     reply = self.ledger.settle(settlement(grant, actual_routes(parts, work_item),
-                                                         status="completed", result=file_result(self.root, record)), stamp(3))
+                                                         status="completed", result=result), stamp(3))
                     self.assertEqual(reply["state"], "completed")
                     dependencies.append(grant["run_id"])
+                    audit_paths.append(Path(result["audit"]["path"]))
 
+                first_audit = audit_paths[0]
+                body = first_audit.read_bytes()
+                first_audit.unlink()
+                self.assert_decision(self.claim(parts, adjudicate, 4), "refused", "result_missing")
+                first_audit.write_bytes(body)
                 grant = self.claim(parts, adjudicate, 4)
                 self.assertCountEqual([row["run_id"] for row in grant["inputs"]], dependencies)
                 record = audited_record(self.root, parts[0], adjudicate, grant, start=4)
