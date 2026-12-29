@@ -1,6 +1,12 @@
 # Offline AV Harness evaluations
 
-Compare two plugin releases or two models on the same work. Keep the approved baseline, trial files, local reports and any private data outside the repository. The importer reads existing measurements; it does not start agents, execute archive code, consult installed settings or contact a provider. Importing costs no model calls. The prices below describe **collecting** the evidence, not reading it back.
+Compare two plugin releases or role settings on the same work, or measure
+one configuration to prepare a baseline. Keep the approved baseline, trial
+files, local reports and any private data outside the repository. The
+importer reads existing measurements; it does not start agents, execute
+archive code, consult installed settings or contact a provider. Importing
+costs no model calls. The prices below describe **collecting** the evidence,
+not reading it back.
 
 ## Evidence inventory
 
@@ -115,9 +121,10 @@ as faster when the candidate has more unfinished attempts or no successes.
 
 The next step distinguishes missing repetitions from missing measurements.
 An active stop can still block a series with every repetition present.
-Resolve the recorded stop before resuming; if a limit is exhausted, obtain
-valid approval for further work where the limit allows it. A report does
-not authorize another run. Follow [Claim, settle, recover](#claim-settle-recover).
+Resolve the recorded stop before resuming. `experiment_deviation` requires
+a new series if more work is needed. If a limit is exhausted, obtain valid
+approval for further work where the limit allows it. A report does not
+authorize another run. Follow [Claim, settle, recover](#claim-settle-recover).
 
 ### Work units
 
@@ -147,9 +154,11 @@ zero findings, leaves the cost per finding unavailable.
 
 ### Claude Code controls
 
-Pass `--control-profile FILE` for series with `purpose: claude_control`.
-These use their own approved baseline and thresholds; `--profile` supplies
-the OMP baseline, not a fallback for Claude Code. The report shows Claude Code
+Runners should use OMP by default. If OMP is unavailable, stop and report
+the gap; never launch Claude Code in its place. Request a Claude Code
+control explicitly. Pass `--control-profile FILE` to report series with
+`purpose: claude_control`. These use their own approved baseline and thresholds;
+`--profile` supplies the OMP baseline. The report shows Claude Code
 under “Zgodność z Claude Code”. Those controls do not contribute to any of
 the four answers or to release readiness. The `claude-only-pass` example
 shows a passing control alongside missing OMP baseline evidence. With only
@@ -715,28 +724,201 @@ with [`--scope`](#scope-and-release-readiness).
 
 ## Before the first attempt
 
-Use `demo/catalog.json`, `demo/profile.json` and `demo/plan.json` as field examples, not as defaults. Replace the synthetic profile with the owner's approved OMP quality profile. Keep the original three files and run:
+Use the files from [Try the contract](#try-the-contract) to freeze a
+synthetic comparison:
 
 ```sh
-python3 scripts/av_eval.py freeze --catalog catalog.json --profile profile.json \
-  --plan plan.json --out frozen.json
+python3 scripts/av_eval.py freeze --catalog "$out/demo/catalog.json" \
+  --profile "$out/demo/profile.json" --plan "$out/demo/plan.json" \
+  --out "$out/frozen.json"
 ```
+
+For a real comparison, supply your own catalog and plan and the owner's
+approved quality profile. Keep all three source files.
 
 This creates a new file, never overwrites an existing plan and never starts a trial. The approved file is a trust input, not a signature. The comparator does not read current model settings. An absent baseline, missing evidence or a stale version cannot be repaired by consulting today's installation.
 
 Each document has numeric `schema_version: 1` and a `kind`. SHA-256 values use lowercase hex. A file reference hashes its exact bytes. Document hashes use compact, sorted-key UTF-8 JSON with array order preserved. Git revisions are full 40-character hashes.
 
 - `catalog`: `catalog_version`, `families` (one `family_id` → `split` assignment), `cases`. Use one stable family across versions and mutations of the same defect. `work` is for iteration, `calibration` for setting thresholds, `holdout` for closed confirmation. Reusing an input or family across splits invalidates the comparison. Each case records `task_id`, `case_id`, `family_id`, their respective `_version` fields, `source_id`, `consent`, `initial_sha` or `initial_state_sha256`, `input_sha256`, `tools`, named numeric `limits`, `expected` and `does_not_prove`. Use short assessment criteria, never client text. Only `public` and `local_only` allow use; `denied` cannot be selected.
-- `profile`: `approved: true`, `profile_version`, `quality_baseline_id`, `baseline` and `metric_profiles` keyed by ID. The quality baseline is distinct from the plan's `git_base_sha` and `candidate_id`/`candidate_sha`, and from each case's initial state. `baseline` and `candidate` have `edition`, `harness_version`, `revision`, `plugins` keyed by name with `version`, `sha256` and optional `instructions_sha256`, shared `instructions_sha256` and `config_sha256`, `test_version`, `grader_version`, `uses_model`, `roles`. Each role has `role`, `requested_model`, `reasoning`, `producer`, `operator`, `billing_source`. Model-free checks use `uses_model: false`, `roles: []` and no invented model.
-- `plan`: `series_id`, `goal`, explicit process `level` (L0 through L3, independent of `source_level`), `purpose` (default `omp_quality`), `variable`, baseline and Git identities, candidate, `metric_profile_id`, `split`, `cases`, `rules` and `stop`. Each case selection names its ID, version, unique `repetition_ids` (strings) and `scope` (`required` or `informational`). Optional `calibration` entries are informational and come only from calibration families. Both arms owe the same pairs. A `plugin` variable changes one named plugin and its release revision. A `model` variable changes one named role's selector and supply chain, not reasoning. A `claude_control` requires a separate Claude Code profile and thresholds. It never authorizes an OMP release.
+- `profile`: `profile_version`, `approved`, `baseline` and `metric_profiles` keyed by ID. Comparisons require `approved: true`, a `quality_baseline_id` and a populated `baseline`. The quality baseline is distinct from the plan's `git_base_sha` and `candidate_id`/`candidate_sha`, and from each case's initial state. `baseline` and `candidate` have `edition`, `harness_version`, `revision`, `plugins` keyed by name with `version`, `sha256` and optional `instructions_sha256`, shared `instructions_sha256` and `config_sha256`, `test_version`, `grader_version`, `uses_model`, `roles`. Each role has `role`, `requested_model`, `reasoning`, `producer`, `operator`, `billing_source`. Model-free checks use `uses_model: false`, `roles: []` and no invented model.
+- `plan`: `series_id`, `goal`, explicit process `level` (L0 through L3, independent of `source_level`), `purpose`, `git_base_sha`, `candidate_id`, `candidate_sha`, `candidate`, `metric_profile_id`, `split`, `cases` and `stop`. Each case selection names its ID, version, unique `repetition_ids` (strings) and `scope` (`required` or `informational`). Comparisons also require `quality_baseline_id`, `variable` and `rules`. Both arms owe the same pairs. Optional `calibration` entries in comparisons are informational and come only from calibration families.
+- `experiments`: one `{profile, uses}` entry per work arm (`baseline` and `candidate`, or only `candidate` for `single_arm`). Required for `role` comparisons and OMP `single_arm` plans (`missing_experiment` otherwise). Each `profile` is an [experiment profile](#experiment-profiles); `uses` lists the unique role or agent override names expected to make model calls. A model-free arm uses `[]`. For model-backed judging in a `single_arm` or experiment-backed plan, supply a separate `judging` entry with its own profile and `uses` (`missing_experiment` otherwise). The judge's routes and data restrictions are checked before pricing, and its own profile governs settlement whether it judges per trial or per case.
 - `stop`: `max_attempts_per_repetition`, `time` and `cost`. Use `null` for no limit, otherwise `{amount, unit}` (time in `s`) and `basis` for cost. `frozen_plan` expands cases and metrics, saves assignments, differences, profile, UTC `frozen_at` and input hashes. `plan_sha256` excludes itself. Keep this value on every attempt; a new plan is not a continuation of an old series.
+
+| `purpose` | What it measures |
+|---|---|
+| `omp_quality` (default) | An OMP comparison against the approved OMP quality baseline. |
+| `claude_control` | An explicitly requested Claude Code comparison with its own approved profile and thresholds. It never authorizes an OMP release. |
+| `single_arm` | An OMP calibration or connection check, or an explicitly requested Claude Code check without an approved baseline. Only `candidate` runs. All metrics are informational. |
+
+For a comparison, `variable` has `kind` and `name`. If the plan includes
+experiments, the two work arms must have the same `uses` list.
+
+| `kind` | What `name` can change |
+|---|---|
+| `plugin` | One named plugin and its release revision. If experiments are supplied, both arms must use identical experiment profiles. |
+| `model` | One named role's model selector and supply chain, without changing its reasoning. With experiments, the route can differ only in `operator` and `billing_source`. |
+| `role` | One named role or agent override in use on both arms. Its model, reasoning and route can change together; read `differences` to see what changed. This measures the role setting as a whole, not the effect of any one field. |
+
+### Experiment profiles
+
+An experiment profile pins the settings a runner should use. It is separate
+from the quality `profile` that defines a baseline and metrics.
+
+| Field | Value |
+|---|---|
+| `kind`, `schema_version`, `experiment_id` | `"experiment"`, `1` and a nonempty identifier. |
+| `edition`, `harness_version` | `omp` or `claude`, and the harness version. |
+| `session`, `launch` | The main session's role, and `{planning, continue}` for a planning launch and a resumed session. All three names refer to `roles`. |
+| `roles`, `agents` | Objects keyed by role and by [supported agent override](../scripts/eval_experiment.py#L59), respectively. An unsupported name in `agents` gives `unknown_agent`. Each setting has `model`, `reasoning`, `producer` and `route` (a key in `routes`). |
+| `frozen_predecessors`, `tools` | Objects recording fixed predecessor inputs and tools. Keep these, the edition, version and session and launch settings fixed in a comparison. |
+| `routes` | Named routes with `provider`, a nonempty list of `hosts`, `operator`, `variant`, `billing_source`, `retention` and `data_scope`. Optional fields are `fallback` (only `false` is allowed) and `automation_consent: {date, source}`. OpenRouter requires explicit `fallback: false`. |
+
+The producer is the model maker, regardless of which gateway or operator
+serves it. Both configured and observed pairs must use different producers
+when both sides are present:
+
+- `plan` and the planning launch role, each against `advisor`;
+- `executor` against `code_review`;
+- `code_review`, the main session and the continuation role, each against `challenger`;
+- `qa:test-planner` against `qa:test-plan-reviewer`, using their effective
+  bindings (by default `plan` and `advisor`).
+
+Agent overrides count in these checks. Two differently named models or
+gateways can still give `same_producer`. `unknown_model` means the selector
+is not recognized; `producer_mismatch` means it belongs to a different
+producer than declared. See the [trusted inference table](../scripts/eval_experiment.py)
+for supported providers, hosts and model families. Profiles can narrow that
+table but cannot add hosts or make an incompatible selector valid
+(`host_not_allowed`, `provider_mismatch`).
+
+Pin a single explicit operator and variant for OpenRouter. Its `retention`
+must give `{date, source, policy}` with a confirmed policy. Other routes may
+use a nonempty text description or the same evidence object. Use
+`data_scope: public_only` or `approved_cases`. The `kimi-code`,
+`kimi-code-global` and `google-ai-ultra` routes are always `public_only`
+(`data_scope_not_allowed` otherwise). If a role or override in `uses` has
+a `public_only` route, whatever its provider, the frozen plan rejects any
+selected case whose `consent` is not `public` (`private_input`).
+For unattended use of either Kimi Code route, record the provider's
+permission as `automation_consent` with a `YYYY-MM-DD` date and a source.
+Without it, the route fails with `automation_not_permitted`. Budget approval
+does not supply provider consent. `freeze`, `estimate`, `report`,
+`calibrate` and `experiment audit` always apply the unattended check to
+every route in the profile, even routes not needed by `uses`.
+
+Each arm's settings must match the roles selected by `uses` and the shared
+experiment settings (`experiment_mismatch` otherwise). The arm's
+`config_sha256` hashes only `edition`, `harness_version`, `session`, `launch`,
+`tools` and `frozen_predecessors`. The full profile hash, `experiment_sha256`,
+includes all roles and routes, even those unused by a short trial. The trial
+identity includes that full hash and `uses`; changing only a host or variant
+does not reuse an old trial. Plans without experiments keep their existing
+trial IDs. `freeze` and `estimate` check experiment policy, and `report` and
+`calibrate` recheck it when loading a frozen plan from a bundle.
+
+Check a profile for unattended use and inspect one role change with the
+synthetic files:
+
+```sh
+python3 scripts/av_eval.py experiment check --profile "$out/demo/experiment.json" --unattended
+python3 scripts/av_eval.py experiment compare --base "$out/demo/experiment.json" \
+  --candidate "$out/demo/experiment-candidate.json"
+```
+
+`check` prints the roles, overrides and routes. `compare` prints the role or
+override and its changes, or rejects a second variable (`second_variable`)
+or an unchanged setting (`no_change`). Run `check --unattended` on both
+profiles before using them for unattended work; `compare` does not check
+automation consent. With `check --unattended`, `experiment-sol-astra.json`
+fails with `same_producer` and `experiment-kimi-no-consent.json` fails with
+`automation_not_permitted` (exit 2 in both cases).
+
+### Audit model responses
+
+Record processes, requests and responses for each run, including subagents
+and resumed processes. Telemetry is one JSON object with three arrays:
+
+| Array | Fields in each record |
+|---|---|
+| `processes` | `process_id`, `parent_id` (`null` for a root), `agent` (`null` for an unnamed process), `resumed` (boolean), optional `no_model` (boolean). |
+| `requests` | `request_id`, `process_id`. |
+| `responses` | `request_id`, actual `model`, `reasoning`, `host`, `operator`, `variant`, `billing_source` and `fallback` (boolean). On a request error, record `error`; fields that are not known can be absent or `null`. |
+
+Set `agent` to the process's role or agent name. Every subagent that makes
+model calls must record its name: a call from an unnamed process that is
+neither a root nor a resumed continuation of the main session gives
+`unexpected_role`. An unnamed root uses `session`, or `launch.continue` if
+resumed. Give each process a request or explicitly mark it `no_model: true`.
+Each request needs a
+response or a recorded error, and each role or override in `uses` needs
+a successful response. Missing records give
+`missing_request` or `missing_response`; broken links or duplicate IDs give
+`uncorrelated`. Model calls from an unplanned binding give `unexpected_role`.
+The audit checks actual settings, including a fallback (`fallback`), a
+model change (`model_mismatch`), a foreign host (`host_not_allowed`), and
+changes to reasoning, operator, variant or billing source
+(`reasoning_mismatch`, `operator_mismatch`, `variant_mismatch`,
+`billing_source_mismatch`). A matching top-level model does not make up
+for a missing or substituted subagent response.
+
+Pass the granted `run_id` and the `attempt_id` recorded for that execution.
+The command reads the profile and `uses` from the frozen plan entry named
+by `--arm`: `baseline`, `candidate` or `judging`. This example uses
+synthetic IDs and makes no requests:
+
+```sh
+python3 scripts/av_eval.py experiment audit --plan "$out/demo/calibration/lock.json" \
+  --arm candidate --run-id synthetic-calibration/candidate-1 --attempt-id calibration/candidate-1 \
+  --telemetry "$out/demo/experiment-telemetry.json" --out "$out/audit.json"
+```
+
+The command creates a new `experiment_audit` document (schema version 1)
+with both IDs, `experiment_sha256`, `uses`, the three raw arrays, `deviations`
+and `quality` (`accepted` or `disqualified`). Exit 3 means the document was
+written and contains deviations. Keep it even then. The ledger checks the
+checksum and identities and recomputes the verdict from the raw records,
+using the frozen policy; it does not trust the supplied `quality` or
+`deviations`. See [Claim, settle, recover](#claim-settle-recover) for how a
+deviation affects charges and stops.
+
+### Calibrate a baseline candidate
+
+For `single_arm`, use a metric `profile` with `approved: false` and
+`baseline: null`. Omit `quality_baseline_id` from both the plan and the metric
+profile. Omit `variable`, `rules` and the separate `calibration` list from
+the plan. Set `split: calibration` and put each measured case in `cases`
+with `scope: required`. For a paid trial, freeze, quote, get approval,
+claim and settle as for a comparison.
+
+The generator supplies a calibration plan and a bundle with attempts
+already recorded against its own frozen copy:
+
+```sh
+python3 scripts/av_eval.py freeze --catalog "$out/demo/calibration-catalog.json" \
+  --profile "$out/demo/calibration-profile.json" --plan "$out/demo/calibration-plan.json" \
+  --out "$out/calibration-frozen.json"
+python3 scripts/av_eval.py calibrate --bundle "$out/demo/calibration-bundle.json" \
+  --root "demo=$out/demo" --out "$out/baseline-candidate.json"
+```
+
+`calibrate` reads a bundle with exactly one `single_arm` series. It writes
+a new `baseline_candidate` with the profile, candidate settings, metrics,
+attempt count, reliability, coverage, costs and gaps, plus the experiment
+and its hash when present. It never overwrites an existing file. The
+result always has `approved: false` and
+`release: not_applicable`. Inspect the gaps and obtain separate owner
+approval for a quality baseline and its thresholds before using them in a
+comparison. `report` rejects `single_arm` series; calibration evidence
+cannot satisfy release readiness.
 
 ## Budget before a paid series
 
 A trial is one planned unit of work or judging, identified by `trial_id`. A run is one granted attempt at that trial. Quote the frozen plan before asking for approval. `estimate` runs offline and writes its output file without creating or changing the ledger. A quote with `startable: true` passed the pricing checks; it does not authorize a start.
 
 - `tariff`: `tariff_version`, UTC `valid_from` and `valid_to`, and an `entries` list with one row per combination of `model`, `operator` and `billing_source`. Each entry has `billing: api` or `plan` and the highest applicable `input`, `output`, `cache_read` and `cache_write` rates in USD per million tokens. Include long-context and cache-write rates where they apply. Optional `quota` gives `window`, `points_per_usd` and `source`; without a conversion, quota remains unknown. Selectors match exactly. Prefer `provider/model` to match archives and OMP transcripts; the contract does not require the slash. Keep `reasoning` separate.
-- `budget`: series concurrency `parallel`, one run specification under each of `arms.baseline` and `arms.candidate`, and optional independent `judging` (`null` or `{roles, per, run}`). `per: trial` judges each work trial; `per: case` judges all repetitions of one arm and case together. `limits.case` and `limits.series` use the same seven dimensions. `human_s.trial` and `human_s.judging` estimate active human time per unit outside those limits.
+- `budget`: series concurrency `parallel`, one run specification under each of `arms.baseline` and `arms.candidate` (only `arms.candidate` for `single_arm`), and independent `judging` (`null` or `{roles, per, run}`). `per: trial` judges each work trial; `per: case` judges all repetitions of one arm and case together. `limits.case` and `limits.series` use the same seven dimensions. `human_s.trial` and `human_s.judging` estimate active human time per unit outside those limits.
 - `period`: `period_id`, UTC `starts_at` (inclusive) and `ends_at` (exclusive), `limits`, `approved: true` and `approval_ref`. Periods cannot overlap. Resubmitting the same `period_id` replaces only `limits` and `approval_ref`; `starts_at` and `ends_at` cannot change once recorded. Each run counts toward the period in which it starts, even if it ends later. Replacement period limits and repeated approvals must still cover existing charges, outstanding reservations and held judging funds.
 
 Each run specification requires `cap_usd` (a USD threshold), `max_parallel_calls` (all simultaneous requests, including subagents), `context_tokens` and `output_tokens` per request, `tokens`, `turns` and `calls` per run, `timeout_s` (run timeout), `grace_s` (time to shut down), `fallbacks` and `auto_top_up`. A startable quote requires `fallbacks: []` and `auto_top_up: false`. In any run field except `cap_usd`, `null` means the runner cannot enforce that bound: the quote has an `unbounded` refusal and cannot be approved.
@@ -771,7 +953,18 @@ eval_cli approve --plan "$demo/improvement/lock.json" --budget "$demo/budget.jso
 
 ## Claim, settle, recover
 
-Pass the series and trial IDs, `--config`, the input token count and a requester name to `claim`. For work, `--config` is the frozen plan's `profile.baseline` or `candidate` object, according to the trial's arm. For judging, it is `{"grader_version": <candidate.grader_version>, "roles": <budget.judging.roles>}`. The document hash must match the trial's `config_sha256`. See `demo/baseline.json`, `demo/candidate.json` and `demo/judge.json`.
+Pass the series and trial IDs, `--config`, the input token count and a
+requester name to `claim`. Start with this configuration:
+
+- Work: the frozen plan's `profile.baseline` or `candidate` object,
+  according to the trial's arm.
+- Judging: `{"grader_version": <candidate.grader_version>, "roles": <budget.judging.roles>}`.
+- For either kind of trial with an experiment, add `experiment_sha256` and
+  `uses` at the top level, copied from the quoted trial.
+
+The resulting document hash must match the trial's `config_sha256`.
+See `demo/baseline.json`, `demo/candidate.json` and `demo/judge.json` for
+configurations without experiments.
 
 A claim checks `frozen_at`, tariff validity through the deadline, context size, remaining attempts, dependencies and applicable limits before it grants a run. It reserves atomically so concurrent requesters cannot launch the same trial. To request a synthetic candidate run without launching a model:
 
@@ -802,10 +995,10 @@ For a refusal that can be cleared without starting a new series:
 | `not_frozen` | Wait until the approved plan's `frozen_at`. |
 | `stale_tariff` | Use a tariff valid from the claim through the deadline. Reapprove with an updated tariff if needed. |
 | `not_ready` | Complete the missing work dependencies before claiming the judge again. |
-| `result_missing` | Restore the referenced execution or output at its recorded path with the original hash. Start a new series if it cannot be restored. |
+| `result_missing` | Restore the referenced execution, output or audit at its recorded path with the original hash. Start a new series if it cannot be restored. |
 | `unreconciled` | Settle the overdue run if it has no settlement yet, or reconcile the overdue or ambiguous run with independent evidence. |
 | `unreconciled_charge` | Reconcile the unresolved charge that blocks grants across the ledger. |
-| `stopped` | Read the returned `stop_reason`, address it and use `resume` if the trial can still run. |
+| `stopped` | Read the returned `stop_reason`, address it and use `resume` if the trial can still run. `experiment_deviation` cannot be resumed. |
 | `limit_reached` | Address the binding limit: reapprove the series, replace the period limits or wait for the next approved period as applicable. If a stop was set, also use `resume`. If the frozen `stop.cost` prevents the run, use a new series. |
 
 If any of these reasons applies and the run is still needed, start a new series:
@@ -814,36 +1007,70 @@ If any of these reasons applies and the run is still needed, start a new series:
 |---|---|
 | `closed` | A closed series cannot be reopened. |
 | `attempts_exhausted` | The trial has used the attempt limit in the frozen plan. |
-| `not_retryable` | The trial has a completed execution that was rejected for a substitution. `resume` does not make it retryable. |
+| `not_retryable` | The trial has a completed execution that was rejected for a substitution or an experiment deviation. `resume` does not make it retryable. |
 | `time_limit` | The run cannot fit within the frozen series time limit. Elapsed series time counts from the earliest start among the series' own runs and the runs it reuses, so an old baseline can use up the limit before the first own run. `resume` does not extend it. |
 
-Invalid CLI input or file or ledger errors return 2. Commands other than `claim` return 0 when they execute successfully. This includes `estimate` when its quote is refused: check `quote.startable` and `quote.refusals`, not the exit status, before requesting approval. A successful `estimate`, `status` or `report`, a report refresh, and a retry are not consent. Every retry needs a new grant under the existing approval. Once the series has a run, changing the run specification requires a new series, not a retry or `resume`; before the first run, approve the changed budget again.
+Invalid CLI input or file or ledger errors return 2. Commands return 0
+when they execute successfully, except for a non-granted `claim` or an
+`experiment audit` that records deviations (both return 3). A refused
+quote still returns 0 from `estimate`: check `quote.startable` and
+`quote.refusals` before requesting approval. A successful `estimate`,
+`status` or `report`, a report refresh, and a retry are not consent. Every
+retry needs a new grant under the existing approval. Once the series has
+a run, changing the run specification requires a new series, not a retry
+or `resume`; before the first run, approve the changed budget again.
 
 Start only after `granted`. Enforce `cap_usd` when set, context and output bounds per request, and the concurrency, token, turn, call and time limits from `run` across the whole run, including subagents. Count retries and side requests against those limits. Pin the approved models, reasoning and accounts. In OMP, set `retry.modelFallback: false` and empty `retry.fallbackChains` for the roles in use; prevent account switching, model promotion and automatic top-ups. Disable paid background work outside `--max-cost`, such as memory extraction. The cap is checked before each request and does not stop requests already in flight.
 
 Submit `settle --settlement FILE` for every exit, including timeouts and interruptions. The `settlement` document has `schema_version: 1`, `kind: "settlement"`, `run_id`, `status`, `error`, `routes`, `usage` and `result`:
 
 - `status` is `completed`, `error`, `timeout`, `limit` or `interrupted`. `error` is `null`, `payment_required`, `rate_limited`, `context_overflow` or `other`.
-- Each actual `routes` entry has `role`, `model`, `reasoning`, `operator` and `billing_source`. The ledger compares model and reasoning and the billing route against the approved configuration for that role. An empty list means no route is known, not proof that no requests ran. When both USD amounts are known, a `completed` settlement must report a route for every approved role. If a route is missing, the ledger rejects the submission with `unknown_route` on `settlement.routes` and leaves the run state and reservation unchanged. An ambiguous settlement may omit routes, but reconciliation of a `completed` settlement must supply them.
+- Each actual `routes` entry has `role`, `model`, `reasoning`, `operator` and `billing_source`. The ledger compares model and reasoning and the billing route against the approved configuration for that role. An empty list means no route is known, not proof that no requests ran. A `completed` settlement with known USD amounts and no audit deviations needs a route for every approved role, including during reconciliation. If a route is missing in that case, the ledger rejects the submission with `unknown_route` and leaves the run state and reservation unchanged.
 - `usage` has `api_usd`, `plan_usd`, `tokens`, `turns`, `calls` and `seconds`. Use `null` for unknown amounts; the ledger counts one attempt itself. Only an unknown `api_usd` or `plan_usd` makes the run `ambiguous`. A `null` in `tokens`, `turns`, `calls` or `seconds` is charged at the full reserved amount. Once a settlement or reconciliation with both USD amounts is recorded, that charge is final: submitting the measured value later fails with `identity_conflict`. Each known amount must be between 0 and 10^15 inclusive. A value above this limit returns `invalid_field` on that usage field and leaves the run and its reservation unchanged.
-- `result` is required for `completed`: supply `attempt_id` and `execution` and `output` references, each with an absolute `path` and `sha256`. Use `null` if there is no result.
+- `result` is required for `completed`: supply `attempt_id` and `execution` and `output` references, each with an absolute `path` and `sha256`. If an experiment applies, `completed` also requires `result.audit` with the same reference fields. A missing or unreadable audit rejects settlement with `missing_audit` and leaves the reservation unchanged. A hash mismatch gives `evidence_mismatch`; an audit for another run, attempt or frozen policy gives `identity_conflict`. Use `null` if there is no result.
 
-A grant starts in `running`. After settlement, `completed` means execution completed with verified artifacts, a reported route for every approved role, and no model or billing substitution. `failed` means known monetary charges but no usable completion. `ambiguous` means a monetary charge is unresolved: the ledger keeps at least the reservation. With unresolved monetary usage, the ledger blocks every new grant with `unreconciled_charge` until reconciliation if any approved role has no reported route (an empty or partial `routes` list) or if a route substitution was reported. An overdue `running` record also holds its reservation and blocks another run of that trial. Neither a deadline nor a crashed process releases money by itself.
+A grant starts in `running`. After settlement, `completed` means execution
+completed with verified artifacts, a reported route for every approved role,
+no model or billing substitution and no audit deviations when an experiment
+applies. `failed` means known monetary charges but no usable completion.
+`ambiguous` means a monetary charge is unresolved: the ledger keeps at least
+the reservation. With unresolved monetary usage, missing or substituted
+routes or an audit deviation that can invalidate pricing (such as a foreign
+host, fallback or unexpected role) set `unbounded`. This blocks every new
+grant in the ledger with `unreconciled_charge` until reconciliation. An
+overdue `running` record also holds its reservation and blocks another run
+of that trial. Neither a deadline nor a crashed process releases money by itself.
 
 At `limit_reached`, an unaffordable work trial sets `stop_scope: work`, leaving funded judging available. An unaffordable first-pass judge sets `stop_scope: all`, which stops every new grant for the series, including judging. An unaffordable judging retry is refused without stopping the other judges. `time_limit` also stops all new grants for the series.
 
-Settlement can stop the series for `billing_switched`, `model_substituted`, `over_limit` (usage above the reservation), `payment_required`, `rate_limited` or `run_error`. A run reported as `completed` with a substituted model, reasoning level or billing route becomes `failed` once its monetary charges are known. That trial cannot be retried in this series, even after `resume`. A `timeout`, `limit` or `interrupted` settlement does not stop the series if costs are known, usage stays within the reservation and there is no substitution, `payment_required` (402) or `rate_limited` (429) error. Request a new claim to retry such a run.
+Settlement can stop the series for `experiment_deviation`, `billing_switched`,
+`model_substituted`, `over_limit` (usage above the reservation),
+`payment_required`, `rate_limited` or `run_error`. A run reported as
+`completed` with an audit deviation stops the whole series with
+`experiment_deviation`. This stop cannot be cleared with `resume`. With
+known monetary charges the run becomes `failed`; otherwise it remains
+`ambiguous` until reconciliation. In either case it does not count as a
+completed repetition. A run reported as `completed` with a substituted
+model, reasoning level or billing route also becomes `failed` once its
+monetary charges are known and cannot be retried in that series. A `timeout`,
+`limit` or `interrupted` settlement does not stop the series if costs are
+known, usage stays within the reservation and there is no substitution,
+`payment_required` (402) or `rate_limited` (429) error. Request a new claim to
+retry such a run.
 
 After the last settlement, read `status`. In the bundle series entry, copy `started_at` and `ended_at` unchanged and put `bundle_stop_reason` in `stop_reason`. `started_at` is the earliest start among the series' own runs and the runs it reuses; with a later value, the report rejects every attempt that started before it with `plan_mismatch`. `bundle_stop_reason` is `null` only if coverage is complete, no stop is active and the series fits within the frozen `stop.cost`. An active stop reason takes precedence even with complete coverage; a stop must not become a PASS when the report is refreshed. With no active stop, unfinished coverage gives `incomplete`, and complete coverage over `stop.cost` gives `limit_reached` (reused charges count toward this limit).
 
 - Repeat an identical `settle` submission safely. A different settlement for the same run is rejected; it is not a correction mechanism.
-- Use `reconcile --settlement FILE --evidence FILE` for an ambiguous or overdue run with independently recorded evidence. Supply both monetary amounts and any missing routes required for `completed`. Keep every reported route unchanged. Fill other unresolved facts without changing known charges, execution status, error or a recorded result. Repeating the same reconciliation with the same evidence is safe; it does not authorize a retry.
+- Use `reconcile --settlement FILE --evidence FILE` for an ambiguous or overdue run with independently recorded evidence. Supply both monetary amounts and any missing routes required for `completed`. Keep every reported route unchanged. Fill other unresolved facts without changing known charges, execution status, error or a recorded result. The ledger replays the audit during reconciliation; if a previously verified audit file was lost, it can reconcile billing using the recorded deviations, but cannot reuse the result without verified evidence. Repeating the same reconciliation with the same evidence is safe; it does not authorize a retry.
 - Repeat `approve` with the new exact quoted monetary maxima and the owner's approval reference to change case or series limits, `parallel`, the tariff or `human_s`. An approved period must be active, the series must not be closed, and no run in it may be `running` or `ambiguous`. Once any run exists, `plan_sha256` and the set of trial IDs must stay the same. Reapproval preserves charges and attempt counts. It does not clear a stop or reopen a closed series; use `resume` to clear a stop after reapproval.
 - Use `resume --series ID --reason TEXT` after addressing a stop. It clears the stop without raising limits, restoring attempts or changing approval. A claim can still refuse. Use `close --series ID --reason TEXT` to permanently stop new grants and release unused judging holds. Close refuses while a run is live and does not clear unresolved charges.
 
-Only shared baseline work, started no earlier than either plan's `frozen_at`, can be reused across series. Candidate and calibration work do not qualify. The baseline must match the work trial and `assessment_sha256` (including compatible grading, criterion and judging configuration). The source run must be a standalone completion on attempt 1, with no other attempt for that trial in its series; the destination must have no run of that trial. With `judging.per: "case"`, reuse all repetitions for that arm and case from one series or none. Reuse an existing completed judgment on those same runs. In the destination's bundle, attach a copy of the original attempt record that carries the destination's `series_id` and `plan_sha256`. Keep its `attempt_id`, execution, judgment, observations, charges and every other recorded fact unchanged. Reuse does not charge the destination or shared period again, but the original cost still counts toward the destination's frozen `stop.cost`.
+Only shared baseline work, started no earlier than either plan's `frozen_at`, can be reused across series. Candidate and calibration work do not qualify. The baseline must match the work trial and `assessment_sha256` (including compatible grading, criterion and judging configuration). For experiment-backed runs it must also match `experiment_sha256` and `uses` and have verified audit evidence. The source run must be a standalone completion on attempt 1, with no other attempt for that trial in its series; the destination must have no run of that trial. With `judging.per: "case"`, reuse all repetitions for that arm and case from one series or none. Reuse an existing completed judgment on those same runs. In the destination's bundle, attach a copy of the original attempt record that carries the destination's `series_id` and `plan_sha256`. Keep its `attempt_id`, execution, audit, judgment, observations, charges and every other recorded fact unchanged. Reuse does not charge the destination or shared period again, but the original cost still counts toward the destination's frozen `stop.cost`.
 
-If a completed trial loses its execution or output file or its hash changes, coverage marks it `invalid`. Its cost stays recorded and the ledger refuses to rerun or judge it. Restore the original bytes at the recorded path so the hash matches, or start a new series with new evidence.
+If a completed trial loses its execution, output or required audit file or
+its hash changes, coverage marks it `invalid`. Its cost stays recorded and
+the ledger refuses to rerun or judge it. Restore the original bytes at the
+recorded path so the hash matches, or start a new series with new evidence.
 
 For AVH-124, read `coverage.costs` and `coverage.by_stage` from `estimate` or `status`. `spent` is settled own usage, including failures and invalid results; `reserved` is the current amount held for own running or ambiguous runs; `avoided` is the recorded cost of reused results. Stages are `baseline`, `candidate`, `calibration` and `judging`.
 
@@ -857,7 +1084,8 @@ For waiting time read `forecast` from `estimate`. Supply `--history BUNDLE` with
 
 For a history-only `estimate` (`--history` and its roots, without a plan), `quote`, `coverage` and `forecast` are `null`. History also reports source issues; it excludes rows with mismatched series IDs or disputed execution identity from pricing and forecasting and excludes charges whose proof failed. Historical prices are not approvals or quality verdicts.
 
-The ledger can stop only programs that use it and enforce their grants. The private `eval.py` does not use it yet; its runs are outside these limits.
+Every runner must claim a paid trial in the shared ledger and start it only
+after `granted`. The ledger cannot enforce limits on a runner that bypasses it.
 
 ## Evidence and execution
 
@@ -875,17 +1103,35 @@ For `adapter: native`, include the attempt file's `sha256` alongside `path`, `ro
 
 For a shared file, list the same source once per `attempt_ref`. The report counts each linked row once and keeps unlinked rows visible. A rejected or preflight tester row cannot establish a completed result. Each case must keep the same source, adapter and original case (including BE versus FE) across arms.
 
-An `attempt` binds `series_id`, `plan_sha256`, `quality_baseline_id`, `arm` (`baseline` or `candidate`), `case_id`, `case_version`, `repetition_id`, unique `attempt_id` and `retry_of` (first: `null`). Record `started_at`, `ended_at`, `visible_at`, `queue_s`, `human_wait_s`, `human_active_s`, `execution_status`, `observed`, `usage`, `charges`, `observations` and `evidence`. Use `null` for unmeasured times. `observed` repeats the actual arm and initial state, input hash, tools and limits. For every role add `actual_models`, the ordered history of `{model, reasoning}` pairs including substitutions. `usage` holds `input`, `output`, `cache_read` and `cache_write` token counts or is `null` without a model.
+An `attempt` binds `series_id`, `plan_sha256`, `arm` (`baseline` or `candidate`), `case_id`, `case_version`, `repetition_id`, unique `attempt_id` and `retry_of` (first: `null`). Include `quality_baseline_id` for comparisons; omit it for `single_arm`. Record `started_at`, `ended_at`, `visible_at`, `queue_s`, `human_wait_s`, `human_active_s`, `execution_status`, `observed`, `usage`, `charges`, `observations` and `evidence`. Use `null` for unmeasured times. `observed` repeats the actual arm and initial state, input hash, tools and limits. For every role add `actual_models`, the ordered history of `{model, reasoning}` pairs including substitutions. `usage` holds `input`, `output`, `cache_read` and `cache_write` token counts or is `null` without a model.
 
-`evidence` maps `input`, `execution`, `output`, `judgment` and optional `billing` to local file references. Technical failures need no output or judgment. The independent judgment contains `attempt_id`, `output_sha256`, `grader_version`, `criterion_id`, `outcome` (`success` or `failure`) and `metrics` matching `observations`. A deterministic check qualifies; an author's claim does not. Use a separate execution artifact for each attempt even if output text is identical. A retry points to the previous unfinished attempt of the same unit. It cannot replace an assessed failure. Copied records do not add expenses or observations. Contradictions, reuse across independent work and invalid retry chains prevent PASS.
+`evidence` maps `input`, `execution`, `output`, `judgment` and optional
+`billing` and `audit` to local file references. An `audit` reference is
+required for a completed attempt under an experiment, and uses `root`,
+`path` and `sha256` without a selector. Result collection replays the audit
+against the frozen experiment and the attempt ID; only settlement can
+check the granted run ID against the ledger. An attempt with deviations
+has `audit_status: disqualified` and `experiment_deviations`. It does not
+count toward completed coverage or quality, but stays in the cost and
+reliability records.
+
+Technical failures need no output or judgment. The independent judgment
+contains `attempt_id`, `output_sha256`, `grader_version`, `criterion_id`,
+`outcome` (`success` or `failure`) and `metrics` matching `observations`. A
+deterministic check qualifies; an author's claim does not. Use a separate
+execution artifact for each attempt even if output text is identical. A
+retry points to the previous unfinished attempt of the same unit. It
+cannot replace an assessed failure. Copied records do not add expenses
+or observations. Contradictions, reuse across independent work and invalid
+retry chains prevent PASS.
 
 ## Measurement and decisions
 
-Both arms use one metric profile: `version`, `work_unit` (see [Work units](#work-units)), `start_event: started_at`, `end_event: visible_at`, `criterion_id`, `aggregation`, `p95_min_n` and `metrics`. The criterion identifies the independent check against the case's expected result. A metric specifies `unit`, `category` (`quality`, `cost`, `time`), `direction` (`higher`, `lower`, `neutral`), optional aggregation override and `basis` for expenses. Use `sum` for counts, `ratio` for summed `{numerator, denominator}` pairs, `distribution` for samples. `success_rate` uses assessed units. `wait_s` measures from first start to visible result, including retries. Use `wait_p95_s` for a separate p95 rule. A single observation stands alone; otherwise the primary value is p50. At the planned sample minimum, p95 uses rank `ceil(0.95 × n)` starting at 1. Series duration is end minus start, never summed parallel work. Queue, human waiting and active human time are separate, not additions to wall time.
+A series uses one metric profile across its work arms: `version`, `work_unit` (see [Work units](#work-units)), `start_event: started_at`, `end_event: visible_at`, `criterion_id`, `aggregation`, `p95_min_n` and `metrics`. The criterion identifies the independent check against the case's expected result. A metric specifies `unit`, `category` (`quality`, `cost`, `time`), `direction` (`higher`, `lower`, `neutral`), optional aggregation override and `basis` for expenses. Use `sum` for counts, `ratio` for summed `{numerator, denominator}` pairs, `distribution` for samples. `success_rate` uses assessed units. `wait_s` measures from first start to visible result, including retries. Use `wait_p95_s` for a separate p95 rule. A single observation stands alone; otherwise the primary value is p50. At the planned sample minimum, p95 uses rank `ceil(0.95 × n)` starting at 1. Series duration is end minus start, never summed parallel work. Queue, human waiting and active human time are separate, not additions to wall time.
 
 Each charge names `charge_id`, `scope`, `basis`, `amount`, `unit`, `billing_source` and the `evidence` key. Include `tariff_version` if known and a `window` for quota. Do not combine `paid`, `quota`, `tariff` and `forecast`, currencies or quota windows. A subscription does not imply a zero bill. `work` includes normal Delivery review, failed attempts, timeouts and retries. `setup`, extra `calibration` and independent `judging` contribute to the series total, not the work numerator. `cost_per_unit` divides work cost by started units; `cost_per_success` divides it by independently confirmed successes. Keep the numerator at zero successes and report `no_successes`. Missing prices or incomplete observations are not zero.
 
-Rules specify `metric`, `scope`, `direction`, `unit` and, for required rules, a nonnegative `max_regression` and `source` (`edition`, `quality_baseline_id`, `metric_profile_id`). At least one quality rule must gate. Equality passes. Informational savings cannot offset a required regression. The absolute delta is candidate minus baseline. With a zero baseline, percentage change is not applicable.
+Comparison rules specify `metric`, `scope`, `direction`, `unit` and, for required rules, a nonnegative `max_regression` and `source` (`edition`, `quality_baseline_id`, `metric_profile_id`). At least one quality rule must gate a comparison. Equality passes. Informational savings cannot offset a required regression. The absolute delta is candidate minus baseline. With a zero baseline, percentage change is not applicable.
 
 Cost limits use charges known at the end of each attempt. A concurrent start does not count as work after a limit reached later. A limit spanning distinct quota windows is ambiguous and blocks a decision. A repeated baseline must keep its attempt ID, execution, judgment and expense facts. Each comparison shows its cost, but report totals count it once. Missing repetitions reduce coverage even when every submitted attempt has a valid judgment.
 
