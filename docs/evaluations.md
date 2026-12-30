@@ -1428,10 +1428,11 @@ attempt without it gets `missing_audit`. The reference uses `root`, `path`
 and `sha256` without a selector. Result collection replays the audit against
 the frozen experiment and the attempt ID; only settlement can check the
 granted run ID against the ledger. In a plan with `execution`, an unfinished
-attempt can have an empty `actual_models` for a role: it is not a gap when
-the accepted audit shows no successful response of that role, so a retry can
-still complete the repetition. An attempt with deviations has
-`audit_status: disqualified` and `experiment_deviations`. It does not count
+attempt can have an empty `actual_models` for a role: `calibrate` and `report`
+do not count it as a gap when the accepted audit shows no successful response
+of that role, so a retry can still complete the repetition. A series with such
+an attempt still reads `incomplete` in `estimate --history`. An attempt with
+deviations has `audit_status: disqualified` and `experiment_deviations`. It does not count
 toward completed coverage or quality, but stays in the cost and reliability
 records. Missing requests or responses do not disqualify an unfinished
 attempt, but any other deviation does, including a missing or wrong
