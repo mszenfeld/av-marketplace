@@ -28,6 +28,9 @@ NATIVE_MANIFEST = "omp/native/plan-review/.omp-plugin/plugin.json"
 DELIVERY_PACKAGE = "plugins-omp/delivery/package.json"
 DELIVERY_MANIFEST = "plugins-omp/delivery/.omp-plugin/plugin.json"
 DELIVERY_EXTENSION = "plugins-omp/delivery/extensions/delivery.ts"
+REVIEW_MANIFEST = "plugins/code-review/.claude-plugin/plugin.json"
+OVERVIEW_SKILL = "plugins/code-review/skills/overview-format/SKILL.md"
+OVERVIEW_TEXTS = (OVERVIEW_SKILL, "plugins/code-review/commands/overview.md", "plugins/code-review/agents/overview-reader.md")
 MARKETPLACE = ".omp-plugin/marketplace.json"
 L0 = "l0:rules"
 REPLAY = "plan-review-replay:plan-review"
@@ -63,7 +66,9 @@ class RuleSelectionTests(unittest.TestCase):
             ("tests", "scripts/test_av_eval_select.py", ()),
             ("omp-manifest", DELIVERY_PACKAGE, ()),
             ("plan-review", "omp/native/plan-review/scripts/records_setting.py", (L0, REPLAY)),
-            ("code-review", "plugins/code-review/.claude-plugin/plugin.json", (L0, CLAUDE_REVIEW)),
+            ("overview", "plugins/code-review/skills/overview-format/template.html", (L0,)),
+            ("review-manifest", REVIEW_MANIFEST, (L0,)),
+            ("code-review", "plugins/code-review/agents/challenger.md", (L0, CLAUDE_REVIEW)),
             ("claude-manifest", "plugins/qa/.claude-plugin/plugin.json", ()),
             ("plan-review-copy", "plugins-omp/plan-review/extensions/plan-review.ts", (L0,)),
             ("review-agents", "plugins-omp/code-review/agents/challenger.md", (REVIEW, "role-decisions:challenger")),
@@ -374,6 +379,33 @@ class RuntimeIdentityTests(unittest.TestCase):
                 for trial in ("delivery-scenario", "debug-scenario"):
                     self.assertEqual(projected_input(trial, path, before), projected_input(trial, path, after))
 
+    def test_overview_release_needs_no_review_eval(self) -> None:
+        body = b"---\nname: overview\ndescription: Old text\n---\n\n# Overview\n\n---\n\nOld body\n"
+        version = b'{"name":"code-review","version":"2.12.0"}'
+        result = select([
+            *(Change(path, body, body.replace(b"Old body", b"New body")) for path in OVERVIEW_TEXTS),
+            Change("plugins/code-review/skills/overview-format/template.html", None, None),
+            Change("plugins/code-review/skills/overview-format/scripts/overview.py", None, None),
+            Change(REVIEW_MANIFEST, version, version.replace(b"2.12.0", b"2.12.1")),
+        ])
+        self.assertEqual(targets(result), {L0})
+        self.assertNotIn(REVIEW_MANIFEST, [row["path"] for row in result["uncovered"]])
+        self.assertEqual(len(result["uncovered"]), 5)
+
+    def test_what_a_review_session_lists_still_needs_the_eval(self) -> None:
+        body = b"---\nname: overview\ndescription: Old text\n---\n\nBody\n"
+        manifest = b'{"name":"code-review","version":"2.12.0"}'
+        for path, before, after in (
+            *((path, body, body.replace(b"Old text", b"New text")) for path in OVERVIEW_TEXTS),
+            (OVERVIEW_SKILL, body, None),
+            (OVERVIEW_SKILL, None, body),
+            (OVERVIEW_SKILL, b"No frontmatter", b"No frontmatter here"),
+            (REVIEW_MANIFEST, manifest, manifest.replace(b"}", b',"hooks":"./hooks.json"}')),
+            (REVIEW_MANIFEST, manifest, b"not JSON"),
+        ):
+            with self.subTest(path=path, after=after):
+                self.assertEqual(targets(select([Change(path, before, after)])), {L0, CLAUDE_REVIEW})
+
     def test_native_version_projection_keeps_the_plan_generation_cutoff(self) -> None:
         early = b'{"version":"0.2.0"}'
         replayed = b'{"version":"0.3.0"}'
@@ -405,7 +437,8 @@ class RuntimeIdentityTests(unittest.TestCase):
                 self.assertEqual(targets(select([Change(MARKETPLACE, before, after)])), {DELIVERY, DEBUG})
 
     def test_content_probe_boundary(self) -> None:
-        for path in (PLAN_REVIEW, DELIVERY_EXTENSION, *MODEL_DOCS, MARKETPLACE, DELIVERY_PACKAGE, NATIVE_MANIFEST):
+        for path in (PLAN_REVIEW, DELIVERY_EXTENSION, *MODEL_DOCS, MARKETPLACE, DELIVERY_PACKAGE, NATIVE_MANIFEST,
+                     REVIEW_MANIFEST, *OVERVIEW_TEXTS):
             with self.subTest(path=path):
                 self.assertTrue(has_probe(path))
         self.assertFalse(has_probe("README.md"))

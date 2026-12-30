@@ -550,7 +550,7 @@ block at their stage.
 | Trial ID | Blocks when selected | Selection and acceptance |
 |---|---|---|
 | `l0` | Merge and release | On paths marked for L0 or without a rule. Every required control must accept its valid recording and reject its error recording. |
-| `code-review-eval` | Merge and release | `plugins/code-review/` except `tests/`. The maintainer's Claude Code comparison must pass. |
+| `code-review-eval` | Merge and release | `plugins/code-review/` except `tests/`, a manifest change that only raises the version, and the files that only `/code-review:overview` uses. The eval turns the change overview off, so in those files only changed frontmatter counts; other edits appear under **No evaluator**. The maintainer's Claude Code comparison must pass. |
 | `plan-review-replay` | Merge and release | `omp/native/plan-review/` except `tests/`, or a changed `advisor` recommendation. Replay must pass on every recorded segment. |
 | `plan-review-reviewers` | Merge and release | Changed reviewer prompt, arguments, timeout or reviewer invocation, or a changed `advisor` recommendation. The OMP reviewer comparison must pass. |
 | `delivery-scenario` | Release | Changes to Delivery and developer instructions, orchestration, runtime manifests or the relevant model recommendations. Every required case and repetition must pass its independent acceptance check. The scenario installs the Python, Frontend and PHP Developers. Rust Developer instructions select only `l0`, and their generated text appears under **No evaluator**. |
