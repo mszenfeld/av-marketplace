@@ -233,6 +233,29 @@ Invoke each available frontend-developer skill and check for violations:
 - `tanstack-router-patterns`: File-based routing, validateSearch with Zod, loader + ensureQueryData pattern
 - `form-patterns`: Zod schema as single source of truth, zodResolver, server error mapping via setError
 
+#### Rust Standards (if rust-developer skills available)
+
+Invoke each rust-developer skill listed in the review prompt and check for violations:
+
+**From `rust-developer:coding-standards`:**
+- No `unwrap()`, `expect()`, `panic!` or out-of-bounds indexing where input, I/O or configuration can cause the failure
+- Typed errors in libraries that keep their source; no error dropped silently
+- Every `unsafe` block has a `// SAFETY:` comment that holds
+- No `as` conversion that can truncate or lose the sign
+- No crate-wide `#![allow(...)]` added to silence a lint
+
+**From `rust-developer:tdd-workflow`:**
+- Fakes over mocks for internal dependencies
+- No sleeps, fixed ports or environment changes in tests
+- Assertions on the value or error variant, not only `is_ok()` or `is_err()`
+
+**From library skills (if detected):**
+- `tokio-patterns`: no blocking calls or std lock guards across `.await`, bounded channels, joined tasks, cancellation-safe `select!` branches
+- `axum-patterns`: `State` instead of `Extension`, an error type with `IntoResponse`, no SQL in handlers
+- `sqlx-patterns`: bind parameters, transactions ended with `commit()`, no query per row, no edited migrations
+- `serde-patterns`: typed structs instead of `Value`, a deliberate enum representation, `deny_unknown_fields` on configuration
+- `clap-patterns`: values validated by clap, no secrets in arguments, a `debug_assert()` test
+
 #### Report Format for Developer Standards
 
 For findings from developer skills, use the same JSON report format as other findings but with:

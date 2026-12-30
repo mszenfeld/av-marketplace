@@ -160,6 +160,29 @@ If developer plugin skills were provided in the prompt context (from the review 
 **From `frontend-developer:zustand-patterns`:**
 - **No sensitive data in persisted stores**: If persist middleware is used, verify `partialize` excludes auth tokens and sensitive data. (CWE-922)
 
+#### Rust Framework Security (if rust-developer skills available)
+
+Apply each group of checks only if its skill is listed in the review prompt.
+
+**From `rust-developer:sqlx-patterns`:**
+- **SQL built from input**: Check `format!`, `AssertSqlSafe` and `QueryBuilder::push` for values that come from a request. (CWE-89: SQL Injection)
+
+**From `rust-developer:axum-patterns`:**
+- **Missing authentication**: Verify that protected routes take the authentication extractor or sit behind `route_layer`. (CWE-306: Missing Authentication for Critical Function)
+- **Error exposure**: Check that `IntoResponse` does not return the text of internal errors. (CWE-209)
+- **Request limits**: Check for a disabled body limit or a server without a request timeout. (CWE-400)
+- **CORS**: Check for `CorsLayer::permissive()` or `very_permissive()` in production. (CWE-942: Permissive Cross-domain Policy)
+
+**From `rust-developer:tokio-patterns`:**
+- **Unbounded work**: Check for unbounded channels and tasks spawned per request without a limit. (CWE-400)
+
+**From `rust-developer:clap-patterns`:**
+- **Secrets in arguments**: Check that no secret is read from the command line. (CWE-214: Invocation of Process Using Visible Sensitive Information)
+
+**From `rust-developer:coding-standards`:**
+- **Panics from input**: Check for `unwrap()`, indexing and arithmetic that request data can make panic. (CWE-248: Uncaught Exception)
+- **Unsafe code**: Check that each new `unsafe` block has a `// SAFETY:` argument that holds. (CWE-119)
+
 For framework security findings, use the standard report format with CWE identifiers and the developer skill as the source.
 
 ---
