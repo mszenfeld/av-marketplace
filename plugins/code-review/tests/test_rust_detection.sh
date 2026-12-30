@@ -82,6 +82,27 @@ database = { package = 'sqlx', version = '0.9' }
 EOF
 printf '[dependencies]\ndatabase.workspace = true\n' > "$TMP/inherited/crates/lib/Cargo.toml"
 
+mkdir -p "$TMP/renames"
+cat > "$TMP/renames/Cargo.toml" <<'EOF'
+[dependencies]
+serde = { package = "other", version = "1" }
+tokio = { version = "1", "package" = "another" }
+package = { package = "sqlx", version = "0.9" }
+axum = { version = "0.8" } # Example: { package = "other" }
+
+[dependencies.clap]
+package = "other-cli"
+version = "1"
+EOF
+
+backslash_crate='crates\custom'
+mkdir -p "$TMP/backslashes/$backslash_crate"
+cat > "$TMP/backslashes/$backslash_crate/Cargo.toml" <<'EOF'
+[dependencies]
+helper = { path = '..\crates\helper' }
+axum = "0.8"
+EOF
+
 assert_libraries() {
     local fixture=$1 indicator=$2 expected stack output
     shift 2
@@ -114,5 +135,7 @@ for shell in /bin/bash bash zsh; do
     assert_libraries deep ./services/team/tools/greet/Cargo.toml true true true true true
     assert_libraries negative ./Cargo.toml false false false false false
     assert_libraries inherited ./crates/lib/Cargo.toml false false true false false
+    assert_libraries renames ./Cargo.toml false true true false true
+    assert_libraries backslashes "./$backslash_crate/Cargo.toml" false true false false false
     printf '%s: all Rust detection fixtures passed\n' "$shell"
 done

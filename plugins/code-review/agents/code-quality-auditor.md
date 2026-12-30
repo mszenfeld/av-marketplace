@@ -219,6 +219,8 @@ Invoke each available frontend-developer skill and check for violations:
 
 #### Rust Standards (if rust-developer skills available)
 
+Call Rust skills without arguments; Claude Code would replace numbered SQL placeholders in their text.
+
 Invoke each rust-developer skill listed in the review prompt and check for violations:
 
 **From `rust-developer:coding-standards`:**

@@ -166,11 +166,12 @@ Apply each group of checks only if its skill is listed in the review prompt.
 
 **From `rust-developer:sqlx-patterns`:**
 - **SQL built from input**: Check `format!`, `AssertSqlSafe` and `QueryBuilder::push` for values that come from a request. (CWE-89: SQL Injection)
+- **Database TLS**: For PostgreSQL and MySQL connections over the network, check the effective URL or connect options for `sslmode=verify-full` (PostgreSQL), `ssl-mode=VERIFY_IDENTITY` (MySQL), or their connect-option equivalents, and a trusted CA certificate when the server uses a private CA. A `tls-*` feature alone does not prevent plaintext fallback or verify server identity. (CWE-319: Cleartext Transmission of Sensitive Information)
 
 **From `rust-developer:axum-patterns`:**
 - **Missing authentication**: Verify that protected routes take the authentication extractor or sit behind `route_layer`. (CWE-306: Missing Authentication for Critical Function)
 - **Error exposure**: Check that `IntoResponse` does not return the text of internal errors. (CWE-209)
-- **Request limits**: Check for a disabled body limit or a server without a request timeout. (CWE-400)
+- **Request limits**: Check for a disabled body limit, a missing request timeout, or a graceful drain without a deadline. Verify that untrusted clients reach the server only through a listener or reverse proxy that enforces a header read timeout. (CWE-400)
 - **CORS**: Check for `CorsLayer::permissive()` or `very_permissive()` in production. (CWE-942: Permissive Cross-domain Policy)
 
 **From `rust-developer:tokio-patterns`:**

@@ -292,7 +292,7 @@ In Claude Code, run the `find` command below on its own. If it prints any paths,
 echo "=== Rust Stack Detection ==="
 CARGO_MANIFESTS=$(find . \( -name target -o -name node_modules -o -name vendor -o -name '.?*' \) -prune -o -name Cargo.toml -print)
 if [ -n "$CARGO_MANIFESTS" ]; then
-    echo "$CARGO_MANIFESTS"
+    printf '%s\n' "$CARGO_MANIFESTS"
     echo "Rust stack detected: true"
 else
     echo "Rust stack detected: false"
@@ -309,7 +309,8 @@ In Claude Code, use Read or Grep to inspect the dependency tables in the manifes
 
 ```bash
 echo "=== Rust Library Detection ==="
-# Keep only the lines of dependency tables.
+Q="[\"']?"
+# Keep dependency-table lines; replace inline aliases with their package key.
 RUST_DEPENDENCIES=$(find . \( -name target -o -name node_modules -o -name vendor -o -name '.?*' \) -prune -o -name Cargo.toml -print |
     while read -r manifest; do
         table=""
@@ -317,13 +318,12 @@ RUST_DEPENDENCIES=$(find . \( -name target -o -name node_modules -o -name vendor
             case "$line" in ("["*) table=$line ;; esac
             case "$table" in
                 (*metadata*) ;;
-                (*dependencies*"]"*) echo "$line" ;;
+                (*dependencies*"]"*) printf '%s\n' "$line" ;;
             esac
         done < "$manifest"
-    done)
-Q="[\"']?"
+    done | sed -E "s/^${Q}[[:alnum:]_-]+${Q}[[:space:]]*=[[:space:]]*\{([^#}]*,)?[[:space:]]*${Q}package${Q}[[:space:]]*=/package =/")
 for crate in tokio axum sqlx serde clap; do
-    if echo "$RUST_DEPENDENCIES" | grep -qE "^${Q}${crate}${Q}[[:space:]]*[=.]|^\[.*dependencies\.${Q}${crate}${Q}\]|^[^#]*package[[:space:]]*=[[:space:]]*[\"']${crate}[\"']"; then
+    if printf '%s\n' "$RUST_DEPENDENCIES" | grep -qE "^${Q}${crate}${Q}[[:space:]]*[=.]|^\[.*dependencies\.${Q}${crate}${Q}\]|^[^#]*package[[:space:]]*=[[:space:]]*[\"']${crate}[\"']"; then
         echo "$crate: true"
     else
         echo "$crate: false"
@@ -509,7 +509,9 @@ Load developer plugin skills **AFTER** standard code quality skills. Apply them 
 
 ### Security Auditor
 
-After standard security scans, check framework-specific security patterns for the detected stacks. This auditor has no Skill tool, so it applies the checks in its own instructions and the ones below:
+The security auditor has no Skill tool. After standard security scans, it applies only the framework checks in [Step 5 of `agents/security-auditor.md`](../../agents/security-auditor.md#step-5-framework-security-patterns-if-available) that match the skill names in its prompt. Add new stack-specific security checks there.
+
+The following are examples of security patterns; this list does not guarantee auditor coverage:
 
 - FastAPI: authentication middleware, CORS configuration, input validation
 - SQLAlchemy: SQL injection prevention, session management
@@ -518,8 +520,6 @@ After standard security scans, check framework-specific security patterns for th
 - Doctrine: DQL injection prevention, entity security
 - Django: CSRF protection, authentication backends, SQL injection via raw(), settings security (DEBUG, ALLOWED_HOSTS, SECRET_KEY)
 - Celery: task serialization security, broker connection security
-- Axum: authentication extractors, CORS configuration, body limits, internal errors in responses
-- SQLx: SQL built with `format!`, `AssertSqlSafe` or `QueryBuilder::push` from user input
 
 ### Fix Workflows
 
