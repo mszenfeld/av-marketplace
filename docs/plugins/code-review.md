@@ -2,7 +2,7 @@
 
 Security, architecture, and code quality analysis for your codebase.
 
-**Version:** 2.11.0
+**Version:** 2.12.0
 
 ## Commands
 
@@ -491,12 +491,12 @@ The skill ships `overview.py`: `scope` gathers the changes and evidence, `paths`
 
 **Skill:** `developer-plugins-integration`
 
-Automatically detects installed developer plugins (python-developer, frontend-developer, php-developer) and the project's tech stack, then loads relevant skills for enhanced code review and fix workflows.
+Automatically detects installed developer plugins (python-developer, frontend-developer, php-developer, rust-developer) and the project's tech stack, then loads relevant skills for enhanced code review and fix workflows.
 
 **How it works:**
-1. Detects if python-developer, frontend-developer, and/or php-developer plugins are installed
-2. Scans project config files (pyproject.toml, package.json, composer.json, etc.) to identify the tech stack
-3. Maps detected stack to relevant developer skills (coding standards, framework patterns — including Django, Celery, Symfony, Doctrine, etc.)
+1. Checks which developer plugins are installed: python-developer, frontend-developer, php-developer, and rust-developer
+2. Scans project config files (`pyproject.toml`, `package.json`, `composer.json`, `Cargo.toml`, etc.) to identify the tech stack
+3. Maps the detected stack to relevant developer skills, including coding standards and patterns for Django, Celery, Symfony, Doctrine, Tokio, Axum, SQLx, Serde, and clap
 4. Passes skills to review auditors and fix commands for stack-aware analysis
 
 **Used by:**

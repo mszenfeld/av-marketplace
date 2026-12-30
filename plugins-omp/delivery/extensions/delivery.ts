@@ -48,7 +48,7 @@ This session has the delivery plugin. An approved plan that changes files in thi
 Rules:
 - Every file change belongs to a task. Text outside tasks is context; nobody implements it.
 - Number tasks 1, 2, 3… in execution order, each number once; producers before consumers.
-- One stack per task: Python, React/TypeScript frontend, PHP, or everything else (docs, CI, configuration). A change that spans backend and frontend is two or more tasks.
+- One stack per task: Python, React/TypeScript frontend, PHP, Rust, or everything else (docs, CI, configuration). A change that spans backend and frontend is two or more tasks.
 - List every file the task creates, modifies, tests or deletes: repository-relative, in backticks. The file list picks the implementing agent.
 - Each task stands alone: its agent implements only that task. Name the functions, types and signatures that later tasks rely on.
 - Inside a task use no \`##\` or \`###\` headings outside fenced code blocks; the next one ends the task.

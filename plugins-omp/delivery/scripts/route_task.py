@@ -2,7 +2,7 @@
 """Route delivery tasks to the developer agent that owns their stack.
 
 A task's stack comes from the files it touches: `.py` is Python, `.php` is
-PHP, and TypeScript/JavaScript/CSS is React frontend only when the nearest
+PHP, `.rs` is Rust, and TypeScript/JavaScript/CSS is React frontend only when the nearest
 manifest above the file is a `package.json` that depends on React. Docs and
 config files do not vote. A task without a file list is routed by its text:
 code paths it mentions and the languages of its fenced code blocks vote, the
@@ -30,12 +30,14 @@ import subprocess
 import sys
 from collections import Counter
 from collections.abc import Iterator
+from itertools import islice
 from pathlib import Path
 
 AGENTS = {
     "python": "python-developer:developer",
     "frontend": "frontend-developer:developer",
     "php": "php-developer:developer",
+    "rust": "rust-developer:developer",
     "generic": "delivery:implementer",
 }
 PY_MANIFESTS = ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt")
@@ -52,6 +54,17 @@ PHP_FRAMEWORKS = {
 JS_FRAMEWORKS = (
     "next", "vite", "tailwindcss", "zustand",
     "@tanstack/react-query", "@tanstack/react-router", "react-hook-form",
+)
+RUST_CRATES = ("tokio", "axum", "sqlx", "serde", "clap")
+CARGO_DEPENDENCY_TABLES = {"dependencies", "dev-dependencies", "build-dependencies"}
+# Keep strings (including multiline strings) and comments whole so their
+# contents cannot become dependency keys or table headers.
+CARGO_TOML_TOKEN = re.compile(
+    r'"""(?:\\[\s\S]|"(?!"")|[^"\\])*"""(?:"{1,2})?'
+    r"|'''(?:'(?!'')|[^'])*'''(?:'{1,2})?"
+    r'|"(?:\\[^\n]|[^"\\\n])*"'
+    r"|'[^'\n]*'"
+    r"|#[^\n]*|\n|[A-Za-z0-9_-]+|\S"
 )
 
 TASK_HEADING = re.compile(r"^### Task (\d+):[ \t]*(\S.*?)[ \t]*$", re.MULTILINE)
@@ -71,9 +84,14 @@ DEBUG_SECTIONS = ("## Problem", "## Initial research", "## Hypotheses to test", 
 OPEN_FINDINGS_HEADING = "## Open review findings"
 FINDINGS_SECTION_END = re.compile(r"#{1,2}\s")
 LIST_ITEM = re.compile(r"[-*+][ \t]+\S")
-CODE_PATH = re.compile(r"(?<![\w./:~-])((?:[\w.-]+/)*[\w-][\w.-]*\.(?:py|php|tsx|ts|jsx|js|mjs|cjs|scss|css))\b", re.IGNORECASE)
+CODE_PATH = re.compile(
+    r"(?<![\w./:~-])(?!docs\.rs\b)"
+    r"((?:[\w.-]+/)*[\w-][\w.-]*\.(?:py|php|tsx|ts|jsx|js|mjs|cjs|scss|css|rs(?!/)))\b",
+    re.IGNORECASE,
+)
 FENCE_STACKS = {
     "python": "python", "py": "python", "python3": "python", "php": "php",
+    "rust": "rust", "rs": "rust",
     "tsx": "web", "jsx": "web", "ts": "web", "typescript": "web",
     "js": "web", "javascript": "web", "css": "web", "scss": "web",
 }
@@ -84,9 +102,9 @@ UNTESTABLE = tuple(re.compile(pattern) for pattern in (
     r"^\.(github|gitlab|circleci|buildkite|vscode|idea)/",
     r"(^|/)(Jenkinsfile|\.gitlab-ci\.yml|\.travis\.yml|azure-pipelines\.yml|\.pre-commit-config\.yaml)$",
     r"(^|/)(tests?|__tests__|e2e|cypress|playwright)/|^spec/",
-    r"(^|/)(test_[^/]*\.py|[^/]*_test\.py|conftest\.py|[^/]*\.(test|spec)\.[cm]?[jt]sx?)$",
+    r"(^|/)(test_[^/]*\.py|[^/]*_test\.py|conftest\.py|[^/]*\.(test|spec)\.[cm]?[jt]sx?|tests\.rs|[^/]*_tests?\.rs)$",
     r"(^|/)\.(editorconfig|gitignore|gitattributes|gitmodules|prettierrc[^/]*|prettierignore|eslintrc[^/]*|eslintignore|stylelintrc[^/]*|flake8|pylintrc|php-cs-fixer(\.dist)?\.php)$",
-    r"(^|/)(ruff\.toml|mypy\.ini|pytest\.ini|tox\.ini|phpstan\.neon(\.dist)?|phpunit\.xml(\.dist)?|biome\.jsonc?|(eslint|prettier|stylelint)\.config\.[cm]?[jt]s)$",
+    r"(^|/)(ruff\.toml|mypy\.ini|pytest\.ini|tox\.ini|phpstan\.neon(\.dist)?|phpunit\.xml(\.dist)?|biome\.jsonc?|(eslint|prettier|stylelint)\.config\.[cm]?[jt]s|\.?(rustfmt|clippy)\.toml)$",
     r"^\.av/",
 ))
 
@@ -128,7 +146,7 @@ def js_dependencies(package_json: Path) -> set[str]:
 
 
 def has_manifest(directory: Path) -> bool:
-    return any((directory / name).is_file() for name in (*PY_MANIFESTS, "composer.json", "package.json"))
+    return any((directory / name).is_file() for name in (*PY_MANIFESTS, "composer.json", "package.json", "Cargo.toml"))
 
 
 def frontend_or_generic(root: Path, rel: Path) -> str:
@@ -157,6 +175,8 @@ def classify(root: Path, raw: str) -> str | None:
         return "python"
     if suffix == ".php":
         return "php"
+    if suffix == ".rs":
+        return "rust"
     if suffix in FRONTEND_EXT:
         return frontend_or_generic(root, rel)
     return None
@@ -198,8 +218,8 @@ def route_text(root: Path, block: str, react: bool) -> dict:
     URL-shaped paths. Bare code file names vote only in inline or fenced code. Without
     a directory, a TypeScript, JavaScript or CSS file name votes like a fenced block
     in those languages — frontend when the repository has a React package (`react`),
-    generic otherwise. A fenced Python or PHP block votes for that stack. The stack
-    with the most votes wins; no votes or a tie route to the generic implementer.
+    generic otherwise. A fenced Python, PHP or Rust block votes for that stack.
+    The stack with the most votes wins; no votes or a tie route to the generic implementer.
     """
     votes: dict[str, list[str]] = {}
     fences = fenced_spans(block)
@@ -224,7 +244,7 @@ def route_text(root: Path, block: str, react: bool) -> dict:
         if stack is not None:
             votes.setdefault(stack, []).append(f"`{path}`")
     for language, count in Counter(fence_languages(block, fences)).items():
-        stack = FENCE_STACKS.get(language)
+        stack = FENCE_STACKS.get("rust" if language.startswith("rust,") else language)
         if stack == "web":
             stack = "frontend" if react else "generic"
         if stack is not None:
@@ -391,6 +411,91 @@ def check(root: Path, text: str) -> dict:
     return {"tasks": len(tasks), "problems": problems, "no_files": no_files, "debug": debug}
 
 
+def _toml_fields(tokens: Iterator[str], separator: str) -> Iterator[list[str]]:
+    """Split statements or inline fields only outside arrays and inline tables."""
+    field: list[str] = []
+    depth = 0
+    for token in tokens:
+        if token in ("[", "{"):
+            depth += 1
+        elif token in ("]", "}"):
+            depth -= 1
+        if token == separator and depth == 0:
+            if field:
+                yield field
+                field = []
+        elif token != "\n":
+            field.append(token)
+    if field:
+        yield field
+
+
+def _toml_name(token: str) -> str:
+    return token[1:-1] if token.startswith(('"', "'")) else token
+
+
+def _toml_path(tokens: list[str], start: int, end: int) -> tuple[str, ...]:
+    return tuple(_toml_name(tokens[i]) for i in range(start, end, 2))
+
+
+def _toml_assignments(
+    table: tuple[str, ...], tokens: list[str],
+) -> Iterator[tuple[tuple[str, ...], str]]:
+    try:
+        equals = tokens.index("=")
+    except ValueError:
+        return
+    if equals + 1 == len(tokens):
+        return
+
+    path = table + _toml_path(tokens, 0, equals)
+    value = tokens[equals + 1]
+    yield path, value
+    # The longest dependency path is target.<cfg>.<table>.<name>.<key>.
+    if value == "{" and len(path) < 5:
+        for fields in _toml_fields(islice(tokens, equals + 2, len(tokens) - 1), ","):
+            yield from _toml_assignments(path, fields)
+
+
+def _cargo_declarations(text: str) -> Iterator[tuple[tuple[str, ...], str]]:
+    # Layout evidence does not require Cargo or a TOML module (Python 3.9).
+    tokens = (match.group() for match in CARGO_TOML_TOKEN.finditer(text))
+    table: tuple[str, ...] = ()
+    for statement in _toml_fields((token for token in tokens if not token.startswith("#")), "\n"):
+        if statement[0] == "[":
+            brackets = 2 if len(statement) > 1 and statement[1] == "[" else 1
+            table = _toml_path(statement, brackets, len(statement) - brackets)
+            yield table, "{"
+        else:
+            yield from _toml_assignments(table, statement)
+
+
+def _cargo_packages(text: str) -> set[str]:
+    packages: dict[tuple[str, ...], str] = {}
+    for path, value in _cargo_declarations(text):
+        if not path:
+            continue
+        if path[0] in CARGO_DEPENDENCY_TABLES:
+            offset = 1
+        elif path[:2] == ("workspace", "dependencies"):
+            offset = 2
+        elif len(path) >= 3 and path[0] == "target" and path[2] in CARGO_DEPENDENCY_TABLES:
+            offset = 3
+        else:
+            continue
+
+        # Preserve the declaring table and alias until a package override is known.
+        if len(path) == offset + 1 and value.startswith(('"', "'", "{")):
+            packages.setdefault(path, path[offset])
+        elif len(path) == offset + 2:
+            if path[-1] == "package":
+                packages[path[:-1]] = _toml_name(value)
+            else:
+                packages.setdefault(path[:-1], path[offset])
+
+    return set(packages.values())
+
+
 def manifest_kinds(directory: Path) -> list[tuple[str, str]]:
     """(kind, evidence) for every manifest in one directory."""
     kinds: list[tuple[str, str]] = []
@@ -411,6 +516,11 @@ def manifest_kinds(directory: Path) -> list[tuple[str, str]]:
         found = [fw for fw in JS_FRAMEWORKS if fw in deps]
         kind = "frontend" if "react" in deps else "node"
         kinds.append((kind, ", ".join(found) or "package.json"))
+    cargo = directory / "Cargo.toml"
+    if cargo.is_file():
+        packages = _cargo_packages(cargo.read_text(errors="replace"))
+        found = [crate for crate in RUST_CRATES if crate in packages]
+        kinds.append(("rust", ", ".join(found) or cargo.name))
     return kinds
 
 
@@ -427,7 +537,7 @@ def layout(root: Path) -> dict:
         for kind, evidence in manifest_kinds(here):
             lines.append(f"{rel}/: {kind} ({evidence})")
             present.add(kind)
-    stacks = [s for s in ("python", "frontend", "php") if s in present]
+    stacks = [s for s in ("python", "frontend", "php", "rust") if s in present]
     return {"stacks": stacks, "lines": lines}
 
 

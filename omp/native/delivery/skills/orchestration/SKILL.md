@@ -200,7 +200,7 @@ Decide the implementer for each task. Never ask the user which agent to use: eve
      except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
          decision_models = set()
 
-     CRIT = {"python": "Python code or its tests.", "frontend": "React/TypeScript web app code or its tests.", "php": "PHP code or its tests."}
+     CRIT = {"python": "Python code or its tests.", "frontend": "React/TypeScript web app code or its tests.", "php": "PHP code or its tests.", "rust": "Rust code or its tests."}
      crit = {s: CRIT[s] for s in LAYOUT["stacks"]}
      crit["generic"] = "Work outside those stacks: docs, CI, repo configuration, Node tooling without React."
      crit["split"] = "The task needs changes in two or more of the stacks above."
@@ -225,7 +225,7 @@ Decide the implementer for each task. Never ask the user which agent to use: eve
      - `answer["choice"] != "split"`;
      - `answer["confidence"] >= 0.8`.
 
-     The agent is `python` → `python-developer:developer`, `frontend` → `frontend-developer:developer`, `php` → `php-developer:developer`, `generic` → `delivery:implementer`. Source: `decision model p=<confidence, 2 decimals> via <model>`.
+     The agent is `python` → `python-developer:developer`, `frontend` → `frontend-developer:developer`, `php` → `php-developer:developer`, `rust` → `rust-developer:developer`, `generic` → `delivery:implementer`. Source: `decision model p=<confidence, 2 decimals> via <model>`.
   4. Otherwise use the entry's `agent`, decided by the router from the task text. Source: `text (<evidence joined with "; ">)` when the entry's `source` is `text`, otherwise `default`.
 
 For every routed task, print exactly one line:
@@ -236,7 +236,7 @@ Routing: task <N> → <agent> (source: <source>)
 
 ## Task loop
 
-Inputs: `N`, `TASK_BLOCK`, `AGENT`, `PLAN_PATH`, `BRANCH`, `PLAN_FINDINGS`. `PLUGIN` is the part of `AGENT` before `:` when `AGENT` is a developer agent (`python-developer`, `frontend-developer`, `php-developer`), otherwise `none`.
+Inputs: `N`, `TASK_BLOCK`, `AGENT`, `PLAN_PATH`, `BRANCH`, `PLAN_FINDINGS`. `PLUGIN` is the part of `AGENT` before `:` when `AGENT` is a developer agent (`python-developer`, `frontend-developer`, `php-developer`, `rust-developer`), otherwise `none`.
 
 Every dispatch below is one `task` tool call with one item. Its result arrives on its own; if you have nothing else to do until then, call the `wait` tool. Use this `context` for every item:
 
@@ -287,7 +287,7 @@ Open review findings of the plan. The plan was approved with them open; each nam
 and add this rule after the others:
 
 ```
-- Before you follow the task's steps, apply each open review finding about this task to the task: the finding's fix amends the task's steps, commands, files and signatures, unless the code shows that the finding does not hold. Do not apply a finding whose fix needs files of a stack that this task's files do not belong to (Delivery routes `.py` files to Python, `.php` files to PHP, and TypeScript, JavaScript and CSS files to the frontend when the nearest manifest above them is a `package.json` that depends on React; other files belong to no stack). Leave findings about other tasks alone. In your report, list each finding about this task as applied, or as not applied with the reason; for a finding you did not apply because of its stack, name that stack.
+- Before you follow the task's steps, apply each open review finding about this task to the task: the finding's fix amends the task's steps, commands, files and signatures, unless the code shows that the finding does not hold. Do not apply a finding whose fix needs files of a stack that this task's files do not belong to (Delivery routes `.py` files to Python, `.php` files to PHP, `.rs` files to Rust, and TypeScript, JavaScript and CSS files to the frontend when the nearest manifest above them is a `package.json` that depends on React; other files belong to no stack). Leave findings about other tasks alone. In your report, list each finding about this task as applied, or as not applied with the reason; for a finding you did not apply because of its stack, name that stack.
 ```
 
 ### Regression check

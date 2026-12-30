@@ -15,6 +15,7 @@
 - [Frontend Developer](plugins/frontend-developer.md) — TypeScript + React best practices, TDD, modern tooling patterns
 - [PHP Developer](plugins/php-developer.md) — PHP best practices, TDD, Symfony, Doctrine, DDD patterns
 - [Python Developer](plugins/python-developer.md) — Python best practices, TDD, Django, Celery, FastAPI, async patterns
+- [Rust Developer](plugins/rust-developer.md) — Rust best practices, TDD, Cargo, Tokio, Axum, SQLx, Serde, clap patterns
 - [Plan Review](plugins/plan-review.md) — Oh My Pi only; a second model reviews every plan-mode plan before approval
 - [QA](plugins/qa.md) — Automated QA testing: code-change analysis, FE/BE plans, configured users, tester registration and cleanup, Playwright + API/store execution, code-review-compatible reports
 - [QA configuration](plugins/qa/configuration.md) — Policy, users, registered accounts, cleanup, State Checks and examples

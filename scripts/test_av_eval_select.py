@@ -83,6 +83,7 @@ class RuleSelectionTests(unittest.TestCase):
             ("delivery-handoff", "plugins-omp/delivery/scripts/route_task.py", (L0, DELIVERY, FLOW)),
             ("delivery-other", "plugins-omp/python-developer/skills/tdd-workflow/SKILL.md", (DELIVERY,)),
             ("commit-text", "plugins-omp/commit/commands/commit.md", ()),
+            ("rust-text", "plugins-omp/rust-developer/skills/tokio-patterns/SKILL.md", ()),
             ("omp-code", "plugins-omp/qa/skills/engine/scripts/qa.py", (L0,)),
             ("commit-code", "plugins-omp/commit/extensions/claude-hooks.ts", ()),
             ("omp-source", "omp/claude-hooks/claude-hooks.ts", (L0,)),
@@ -103,6 +104,17 @@ class RuleSelectionTests(unittest.TestCase):
                 self.assertEqual(result["paths"][0]["targets"], sorted(expected))
                 self.assertEqual(targets(result), set(expected))
                 self.assert_l0_is_subset([path], result)
+
+    def test_rust_developer_sources_need_l0_and_its_text_has_no_evaluator(self) -> None:
+        source = "plugins/rust-developer/agents/developer.md"
+        result = select([Change(source, None, None)])
+        self.assertEqual(result["paths"][0]["rule"], "omp-source")
+        self.assertEqual(targets(result), {L0})
+
+        generated = "plugins-omp/rust-developer/agents/developer.md"
+        result = select([Change(generated, None, None)])
+        self.assertEqual(result["uncovered"], [{"path": generated, "why": "No evaluator runs this text."}])
+        self.assertEqual(result["unknown"], [])
 
     def test_mixed_change_combines_requirements_with_sorted_attribution(self) -> None:
         qa = "plugins-omp/qa/commands/run.md"
@@ -328,6 +340,7 @@ class RuntimeIdentityTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIsNotNone(inputs.fullmatch(path))
         self.assertIsNone(inputs.fullmatch("plugins-omp/qa/commands/run.md"))
+        self.assertIsNone(inputs.fullmatch("plugins-omp/rust-developer/agents/developer.md"))
 
     def test_debug_tracks_every_installed_plugin_and_catalog_but_not_uninstalled_source(self) -> None:
         inputs = TRIALS["debug-scenario"].inputs

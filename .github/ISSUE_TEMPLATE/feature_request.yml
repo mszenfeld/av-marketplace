@@ -13,6 +13,7 @@ body:
         - frontend-developer
         - php-developer
         - python-developer
+        - rust-developer
         - security-pipeline
         - web-auditor
         - sequentialthinking

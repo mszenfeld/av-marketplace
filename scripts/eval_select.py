@@ -81,6 +81,7 @@ _REVIEW = ("code-review-omp", "code-review")
 _MANIFEST_FILE = r"(?:\.omp-plugin/plugin|package)\.json"
 _OMP_MANIFEST = re.compile(rf"plugins-omp/[^/]+/{_MANIFEST_FILE}")
 _REVIEW_FILES = re.compile(rf"plugins-omp/code-review/(?!{_MANIFEST_FILE}$).+")
+# The plugins the maintainer's Delivery scenario installs; rust-developer joins when the scenario installs it.
 _DELIVERY_PLUGINS = ("delivery", "code-review", "commit", "python-developer", "frontend-developer", "php-developer")
 _COMPARE = "compare PASS: blocking rule, every case with its runs and current judgments, no metric past its A/A threshold"
 _ACCEPTANCE = "every required case passes its independent acceptance check in every repetition"
@@ -259,6 +260,10 @@ RULES: tuple[Rule, ...] = (
         "No candidate trial directly exercises the commit instructions.", covered=False,
     ),
     Rule(
+        "rust-text", re.compile(r"plugins-omp/rust-developer/.+\.md"),
+        "The Delivery scenario does not install the Rust developer, so no candidate trial exercises its instructions.", covered=False,
+    ),
+    Rule(
         "omp-code", re.compile(r"plugins-omp/(?:code-review|qa|delivery)/.+"),
         "L0 controls check this generated support code.", l0=True,
     ),
@@ -268,7 +273,8 @@ RULES: tuple[Rule, ...] = (
     ),
     Rule(
         "omp-source", re.compile(r"omp/(?:overlay/[^/]+\.json|preamble\.md|remote-plugins\.json|claude-hooks/[^/]+|native/delivery/.+)"
-                                 r"|scripts/build_omp_edition\.py|plugins/(?:qa|commit|python-developer|frontend-developer|php-developer)/.+"),
+                                 r"|scripts/build_omp_edition\.py"
+                                 r"|plugins/(?:qa|commit|python-developer|frontend-developer|php-developer|rust-developer)/.+"),
         "L0 checks this OMP source and the generated files select any candidate trials.", l0=True,
     ),
     Rule(

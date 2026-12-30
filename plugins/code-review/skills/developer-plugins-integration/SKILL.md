@@ -1,12 +1,12 @@
 ---
 name: developer-plugins-integration
-description: Detects installed developer plugins (python-developer, frontend-developer, php-developer) and project stack, then provides a list of relevant skills to load for code review and fix workflows. Supports Python (FastAPI, SQLAlchemy, Pydantic, Django, Celery, asyncio, uv), Frontend (React, Tailwind, Zustand, TanStack, pnpm), and PHP (Symfony, Doctrine, DDD).
+description: Detects installed developer plugins (python-developer, frontend-developer, php-developer, rust-developer) and project stack, then provides a list of relevant skills to load for code review and fix workflows. Supports Python (FastAPI, SQLAlchemy, Pydantic, Django, Celery, asyncio, uv), Frontend (React, Tailwind, Zustand, TanStack, pnpm), PHP (Symfony, Doctrine, DDD), and Rust (Tokio, Axum, SQLx, Serde, clap).
 allowed-tools: Read, Grep, Glob, Bash(grep:*), Bash(cat:*), Bash(head:*), Bash(find:*), Bash(test:*), Bash(echo:*)
 ---
 
 # Developer Plugins Integration - Detection & Skill Loading
 
-Detects installed developer plugins and project stack, then provides a list of relevant skills to load for code review and fix workflows. Acts as the bridge between the code-review plugin and specialized developer plugins (python-developer, frontend-developer, php-developer).
+Detects installed developer plugins and project stack, then provides a list of relevant skills to load for code review and fix workflows. Acts as the bridge between the code-review plugin and specialized developer plugins (python-developer, frontend-developer, php-developer, rust-developer).
 
 ---
 
@@ -14,7 +14,7 @@ Detects installed developer plugins and project stack, then provides a list of r
 
 This skill is the detection and integration layer between the code-review plugin and developer plugins. It performs three tasks:
 
-1. **Stack Detection** - Identifies which technology stacks are present in the project (Python, Frontend/React, PHP)
+1. **Stack Detection** - Identifies which technology stacks are present in the project (Python, Frontend/React, PHP, Rust)
 2. **Plugin Detection** - Checks which developer plugins are installed and available in the current session
 3. **Skill Resolution** - Produces a list of skills to load, based on detected stack and available plugins
 
@@ -284,6 +284,55 @@ done
 echo "pnpm: $PNPM"
 ```
 
+### Step 7: Detect Rust Stack
+
+In Claude Code, run the `find` command below on its own. If it prints any paths, the Rust stack is detected.
+
+```bash
+echo "=== Rust Stack Detection ==="
+CARGO_MANIFESTS=$(find . \( -name target -o -name node_modules -o -name vendor -o -name '.?*' \) -prune -o -name Cargo.toml -print)
+if [ -n "$CARGO_MANIFESTS" ]; then
+    printf '%s\n' "$CARGO_MANIFESTS"
+    echo "Rust stack detected: true"
+else
+    echo "Rust stack detected: false"
+fi
+```
+
+Any `Cargo.toml` in the project counts, including in a deeply nested crate with no root manifest. Skip `target`, `node_modules`, `vendor`, and hidden directories.
+
+### Step 8: Detect Rust Libraries
+
+**Only run if Rust stack is detected.**
+
+In Claude Code, use Read or Grep to inspect the dependency tables in the manifests from Step 7. Do not use `find -exec`. For a shell scan, use this block:
+
+```bash
+echo "=== Rust Library Detection ==="
+Q="[\"']?"
+# Keep dependency-table lines; replace inline aliases with their package key.
+RUST_DEPENDENCIES=$(find . \( -name target -o -name node_modules -o -name vendor -o -name '.?*' \) -prune -o -name Cargo.toml -print |
+    while read -r manifest; do
+        table=""
+        while read -r line || [ -n "$line" ]; do
+            case "$line" in ("["*) table=$line ;; esac
+            case "$table" in
+                (*metadata*) ;;
+                (*dependencies*"]"*) printf '%s\n' "$line" ;;
+            esac
+        done < "$manifest"
+    done | sed -E "s/^${Q}[[:alnum:]_-]+${Q}[[:space:]]*=[[:space:]]*\{([^#}]*,)?[[:space:]]*${Q}package${Q}[[:space:]]*=/package =/")
+for crate in tokio axum sqlx serde clap; do
+    if printf '%s\n' "$RUST_DEPENDENCIES" | grep -qE "^${Q}${crate}${Q}[[:space:]]*[=.]|^\[.*dependencies\.${Q}${crate}${Q}\]|^[^#]*package[[:space:]]*=[[:space:]]*[\"']${crate}[\"']"; then
+        echo "$crate: true"
+    else
+        echo "$crate: false"
+    fi
+done
+```
+
+Only entries in dependency tables count (normal, dev, build, target-specific, and workspace). A renamed dependency counts through its `package` key. Crate names in features, metadata, and comments do not count. The scan is line-based, so unusual formatting can load one skill too many or too few.
+
 ---
 
 ## Plugin Detection
@@ -295,6 +344,7 @@ Check if developer plugins are installed by verifying their skills are available
 - `python-developer:coding-standards` - Indicates the python-developer plugin is installed
 - `frontend-developer:coding-standards` - Indicates the frontend-developer plugin is installed
 - `php-developer:coding-standards` - Indicates the php-developer plugin is installed
+- `rust-developer:coding-standards` - Indicates the rust-developer plugin is installed
 
 If a skill is present in the session's skill list, the corresponding plugin is installed and its skills can be loaded.
 
@@ -304,7 +354,8 @@ If a skill is present in the session's skill list, the corresponding plugin is i
 2. If `python-developer:coding-standards` is available, mark python-developer as INSTALLED
 3. If `frontend-developer:coding-standards` is available, mark frontend-developer as INSTALLED
 4. If `php-developer:coding-standards` is available, mark php-developer as INSTALLED
-5. Only attempt to load skills from plugins that are confirmed INSTALLED
+5. If `rust-developer:coding-standards` is available, mark rust-developer as INSTALLED
+6. Only attempt to load skills from plugins that are confirmed INSTALLED
 
 ---
 
@@ -348,12 +399,24 @@ After running detection, produce the following structured report:
         "doctrine": false,
         "ddd": false
       }
+    },
+    "rust": {
+      "detected": false,
+      "indicators": [],
+      "frameworks": {
+        "tokio": false,
+        "axum": false,
+        "sqlx": false,
+        "serde": false,
+        "clap": false
+      }
     }
   },
   "plugin_detection": {
     "python_developer": "INSTALLED",
     "frontend_developer": "NOT INSTALLED",
-    "php_developer": "NOT INSTALLED"
+    "php_developer": "NOT INSTALLED",
+    "rust_developer": "NOT INSTALLED"
   },
   "skills_to_load": [
     "python-developer:coding-standards",
@@ -408,6 +471,19 @@ After running detection, produce the following structured report:
 | `php-developer:ddd-patterns` | DDD structure detected |
 | `php-developer:composer` | Always (base skill) |
 
+**Rust Skills** (load if rust-developer INSTALLED AND Rust stack detected):
+
+| Skill | Condition |
+|-------|-----------|
+| `rust-developer:coding-standards` | Always (base skill) |
+| `rust-developer:tdd-workflow` | Always (base skill) |
+| `rust-developer:cargo` | Always (base skill) |
+| `rust-developer:tokio-patterns` | Tokio detected |
+| `rust-developer:axum-patterns` | Axum detected |
+| `rust-developer:sqlx-patterns` | SQLx detected |
+| `rust-developer:serde-patterns` | Serde detected |
+| `rust-developer:clap-patterns` | clap detected |
+
 ---
 
 ## Usage in Code Review
@@ -420,7 +496,7 @@ Load this skill at the **START** of the review workflow, **BEFORE** launching au
 1. Run developer-plugins-integration (this skill)
 2. Collect skills_to_load list
 3. Pass list to auditors when spawning them
-4. Auditors load relevant skills alongside their standard skills
+4. The code quality auditor loads relevant skills; the security auditor applies the matching checks in its own instructions
 ```
 
 ### Code Quality Auditor
@@ -433,7 +509,9 @@ Load developer plugin skills **AFTER** standard code quality skills. Apply them 
 
 ### Security Auditor
 
-Load developer plugin skills **AFTER** standard security scans. Check framework-specific security patterns:
+The security auditor has no Skill tool. After standard security scans, it applies only the framework checks in [Step 5 of `agents/security-auditor.md`](../../agents/security-auditor.md#step-5-framework-security-patterns-if-available) that match the skill names in its prompt. Add new stack-specific security checks there.
+
+The following are examples of security patterns; this list does not guarantee auditor coverage:
 
 - FastAPI: authentication middleware, CORS configuration, input validation
 - SQLAlchemy: SQL injection prevention, session management
@@ -469,6 +547,7 @@ This skill is designed to fail safely at every level:
 - If python-developer is installed but no Python stack detected: python skills are NOT loaded
 - If frontend-developer is installed but no Frontend stack detected: frontend skills are NOT loaded
 - If php-developer is installed but no PHP stack detected: php skills are NOT loaded
+- If rust-developer is installed but no Rust stack detected: Rust skills are NOT loaded
 - Only the matching plugin + stack combination activates skills
 
 ### Skill Invocation Fails
@@ -513,9 +592,11 @@ Before completing developer plugins integration, verify:
 - [ ] Checked for Python stack indicators (pyproject.toml, setup.py, requirements.txt, etc.)
 - [ ] Checked for Frontend stack indicators (package.json with react)
 - [ ] Checked for PHP stack indicators (composer.json, composer.lock, symfony.lock)
+- [ ] Checked for `Cargo.toml` files
 - [ ] Detected Python frameworks (FastAPI, SQLAlchemy, Pydantic, Django, Celery, asyncio, uv)
 - [ ] Detected Frontend frameworks (Tailwind, Zustand, TanStack Query/Router, React Hook Form, pnpm)
 - [ ] Detected PHP frameworks (Symfony, Doctrine, DDD structure)
+- [ ] Detected Rust libraries if Rust is present (Tokio, Axum, SQLx, Serde, clap)
 - [ ] Verified plugin availability via session skill list
 - [ ] Produced skills_to_load list with correct conditional logic
 - [ ] Applied graceful degradation (no errors if plugins missing)
