@@ -68,7 +68,10 @@ class PageTests(unittest.TestCase):
         entry, = result["series"]
         for code, reason, action in (
             ("missing_baseline", "Brak zatwierdzonej bazy", "Zatwierdź bazę dla tej roli"),
-            ("superseded_baseline", "Ta baza już nie obowiązuje", "Porównaj z obowiązującą bazą"),
+            (
+                "superseded_baseline", "Ta baza już nie obowiązuje",
+                "Porównaj z obowiązującą bazą dla tej roli, a jeśli jej nie ma, zatwierdź nową",
+            ),
             ("grader_changed", "Zmienił się oceniający lub wersja testów", "Zatwierdź nową bazę dla tego oceniającego"),
             ("metric_profile_changed", "Zmienił się profil metryk", "Użyj profilu metryk z bazy"),
             ("experiment_changed", "Zmienił się profil eksperymentu bazy", "Przywróć ustawienia eksperymentu z bazy"),
@@ -85,6 +88,19 @@ class PageTests(unittest.TestCase):
                 for text in (summary, page):
                     self.assertIn(f"{reason} ({code})", text)
                     self.assertIn(action, text)
+
+    def test_synthetic_series_without_profile_points_to_profile_not_registry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            registry, catalog, profile, plan = registered_comparison()
+            bundle = comparison_bundle(root, freeze(catalog, profile, plan, STAMP))
+            bundle["synthetic"] = True
+            result = build_result(bundle, {"r": root}, registry=registry)
+
+        summary, page = _render(result)
+        for report in (summary, page):
+            self.assertIn("albo podaj jej profil.", report)
+            self.assertNotIn("Zatwierdź bazę dla tej roli", report)
 
     def test_approved_baseline_with_no_attempts_explains_which_runs_are_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -181,6 +197,23 @@ class PageTests(unittest.TestCase):
             self.assertNotIn("Popraw wskazaną rolę lub wtyczkę", report)
         detail = page.split('<section id="s-1">', 1)[1]
         self.assertIn("Wynik dotyczy całej konfiguracji, a nie pojedynczej roli.", detail)
+
+    def test_decision_work_has_a_neutral_label_for_configuration_series(self) -> None:
+        result = _example_result("cheaper-regression", "improvement")
+        configuration, role = result["series"]
+        configuration["plan"]["variable"] = {"kind": "configuration", "name": "roles"}
+        for entry in (configuration, role):
+            entry["plan"]["metric_profile"]["work_unit"] = "decision"
+
+        _, page = _render(result)
+
+        for series_id, label in (
+            ("cheaper-regression", "Pojedyncza decyzja"),
+            ("improvement", "Pojedyncza rola"),
+        ):
+            with self.subTest(series_id=series_id):
+                self.assertIn(f"<h2>{series_id} · {label}</h2>", page)
+                self.assertIn(f"<tr><td>{series_id}</td><td>{label}</td>", page)
 
     def test_terminal_stops_require_a_new_series(self) -> None:
         result = _example_result("interrupted", "stale-sha")

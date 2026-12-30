@@ -489,7 +489,10 @@ def gates(policy: dict, calibrations: list[dict], computed_at: str) -> dict:
     )
     for rows in by_case.values():
         rows.sort(key=lambda row: repetition_order(row["repetition_id"]))
-    result["statistics"]["aa"] = _block_statistics(_blocks(by_case, repetitions), extras)
+    aa = _block_statistics(_blocks(by_case, repetitions), extras)
+    if lost:
+        aa["excluded_exhausted_units"] = lost
+    result["statistics"]["aa"] = aa
     return _stable_numbers(result)
 
 

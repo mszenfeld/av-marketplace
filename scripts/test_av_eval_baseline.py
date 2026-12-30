@@ -104,6 +104,7 @@ def registered_comparison(
 def comparison_bundle(
     root: Path, frozen: dict, *, baseline: str = "success", candidate_outcome: str = "success",
     observed_agent: str | None = None, observed_mode: str | None = None, retry_candidate: bool = False,
+    candidate_timeouts: dict[str, int] | None = None,
 ) -> dict:
     run = frozen["series_id"]
     case = frozen["cases"][0]
@@ -118,8 +119,15 @@ def comparison_bundle(
             work = {"stage": arm, "arm": arm, "repetition_ids": [rep]}
             run_id = f"{run}-{arm}-{rep}"
             attempts = ((run_id, 1, "completed"),)
-            if retry_candidate and arm == "candidate" and index == 0:
-                attempts = ((run_id + "-timeout", 1, "timeout"), (run_id, 4, "completed"))
+            if arm == "candidate":
+                timeouts = candidate_timeouts.get(rep, 0) if candidate_timeouts else 0
+                if timeouts:
+                    attempts = tuple(
+                        (f"{run_id}-timeout-{n + 1}", 1 + n * 3, "timeout")
+                        for n in range(timeouts)
+                    )
+                elif retry_candidate and index == 0:
+                    attempts = ((run_id + "-timeout", 1, "timeout"), (run_id, 4, "completed"))
 
             retry_of = None
             for attempt, start, status in attempts:
@@ -135,7 +143,10 @@ def comparison_bundle(
                     record["evidence"]["input"] = save(root, "training.input", {"file": 2})
                 records.append(record)
                 retry_of = record["attempt_id"]
-    return dict(audit_bundle(root, frozen, records), synthetic=False)
+    bundle = audit_bundle(root, frozen, records, "incomplete" if candidate_timeouts else None)
+    if candidate_timeouts:
+        bundle["series"][0]["ended_at"] = max(record["ended_at"] for record in records)
+    return dict(bundle, synthetic=False)
 
 
 class BaselineRegistryTests(unittest.TestCase):
@@ -181,6 +192,30 @@ class BaselineRegistryTests(unittest.TestCase):
         withdrawn = switch(registry, target=TARGET, variant="manual", to=None,
                            approval_ref="withdraw", reason="replacement pending", at=WITHDRAWN)
         self.assertEqual([p["code"] for p in problems(withdrawn, frozen)], ["superseded_baseline"])
+
+    def test_comparison_rejects_a_profile_other_than_the_one_approved(self) -> None:
+        registry, catalog, profile, plan = registered_comparison()
+        profile["profile_version"] += "-local"
+        frozen = freeze(catalog, profile, plan, STAMP)
+
+        self.assertEqual(
+            problems(registry, frozen),
+            [{"code": "baseline_mismatch", "field": "plan.profile_sha256"}],
+        )
+
+    def test_frontend_comparison_cannot_use_backend_baseline_id(self) -> None:
+        registry, catalog, profile, plan = registered_comparison(target=TARGET)
+        profile["metric_profiles"][FE_TARGET] = profile["metric_profiles"].pop(TARGET)
+        plan["metric_profile_id"] = FE_TARGET
+        plan["execution"]["agent"] = "qa:fe-tester"
+        for rule in plan["rules"]:
+            rule["source"]["metric_profile_id"] = FE_TARGET
+        frozen = freeze(catalog, profile, plan, STAMP)
+
+        self.assertEqual(
+            problems(registry, frozen),
+            [{"code": "missing_baseline", "field": "plan.quality_baseline_id"}],
+        )
 
     def test_approval_replacement_restore_and_withdraw_keep_the_history(self) -> None:
         first = propose(*role_evidence())
@@ -254,6 +289,22 @@ class BaselineRegistryTests(unittest.TestCase):
                 entry = current(updated, TARGET)[0]
                 self.assertEqual(entry["boundary"], ["arm", "grader_version"])
                 self.assertTrue(entry["new_series"])
+
+    def test_manual_approval_uses_newer_any_baseline_after_withdrawal(self) -> None:
+        manual = propose(*role_evidence(variant="manual"))
+        any_variant = propose(*role_evidence(variant="any", grader_version="2"))
+        registry = approve(None, manual, approval_ref="manual", at=APPROVED)
+        registry = switch(registry, target=TARGET, variant="manual", to=None, approval_ref="withdraw manual",
+                          reason="merge variants", at=REPLACED)
+        registry = approve(registry, any_variant, approval_ref="any", at=RESTORED)
+        registry = switch(registry, target=TARGET, variant="any", to=None, approval_ref="withdraw any",
+                          reason="split variants", at=WITHDRAWN)
+
+        revised_manual = dict(manual, arm=dict(manual["arm"], revision="f" * 40))
+        updated = approve(registry, revised_manual, approval_ref="revised manual", at=WITHDRAWN)
+        entry = current(updated, TARGET)[0]
+        self.assertEqual(entry["boundary"], ["arm", "grader_version"])
+        self.assertTrue(entry["new_series"])
 
     def test_any_approval_uses_the_last_conflicting_variant_in_force(self) -> None:
         manual = propose(*role_evidence(variant="manual"))

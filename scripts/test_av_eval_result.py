@@ -174,6 +174,39 @@ class BaselineCandidateTests(unittest.TestCase):
             {"basis": "tariff", "unit": "USD", "amount": 2},
         ])
 
+    def test_calibration_candidate_does_not_treat_exhausted_losses_as_a_stop_gap(self) -> None:
+        catalog, profile, plan = single_arm_inputs()
+        plan["stop"]["max_attempts_per_repetition"] = 1
+        frozen = freeze(catalog, profile, plan, STAMP)
+        record = trial(self.root, frozen)
+        record.update(execution_status="timeout", visible_at=None)
+        for proof in ("output", "judgment"):
+            del record["evidence"][proof]
+
+        bundle = audit_bundle(self.root, frozen, [record], "incomplete")
+        candidate = build_candidate(bundle, self.roots)
+
+        self.assertEqual({gap["code"] for gap in candidate["gaps"]}, {"missing_repetition"})
+        self.assertTrue(candidate["units"][0]["exhausted"])
+
+    def test_candidate_does_not_count_an_open_attempt_at_the_limit_as_exhausted(self) -> None:
+        catalog, profile, plan = single_arm_inputs()
+        plan["stop"]["max_attempts_per_repetition"] = 1
+        frozen = freeze(catalog, profile, plan, STAMP)
+        record = trial(self.root, frozen)
+        record.update(execution_status="interrupted", ended_at=None, visible_at=None)
+        for proof in ("output", "judgment"):
+            del record["evidence"][proof]
+        bundle = audit_bundle(self.root, frozen, [record])
+        bundle["series"][0]["ended_at"] = None
+
+        unit, = build_candidate(bundle, self.roots)["units"]
+
+        self.assertEqual(
+            (unit["attempt_count"], unit["outcome"], unit["unfinished"], unit["exhausted"]),
+            (1, "unknown", True, False),
+        )
+
     def _execution_candidate(
         self, frozen: dict, raw: dict, *, run_id: str = "tester", status: str = "completed",
     ) -> dict:
@@ -337,6 +370,59 @@ class ApprovedComparisonTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.roots = {"r": self.root}
+
+    def test_exhausted_repetitions_above_unfinished_threshold_fail_on_reliability_alone(self) -> None:
+        registry, catalog, profile, plan = registered_comparison()
+        frozen = freeze(catalog, profile, plan, STAMP)
+        bundle = comparison_bundle(self.root, frozen, candidate_timeouts={"1": 1, "2": 1})
+
+        row, = build_result(bundle, self.roots, registry=registry)["series"]
+
+        self.assertEqual((row["verdict"], row["release"], row["completeness"]), ("FAIL", "blocked", "partial"))
+        self.assertEqual(row["execution"]["missing_required"], [
+            ("candidate", "test", "1", "1"), ("candidate", "test", "1", "2"),
+        ])
+        self.assertEqual({reason["code"] for reason in row["reasons"]}, {"missing_repetition", "missing_metric"})
+        self.assertEqual(
+            {rule["metric"]: rule["decision"] for rule in row["rule_results"]},
+            {"success_rate": "unknown", "unfinished_rate": "fail"},
+        )
+
+    def test_exhausted_repetitions_at_or_below_unfinished_threshold_stay_incomplete(self) -> None:
+        for threshold in (0.5, 0.75):
+            with self.subTest(threshold=threshold):
+                registry, catalog, profile, plan = registered_comparison(unfinished_threshold=threshold)
+                frozen = freeze(catalog, profile, plan, STAMP)
+                bundle = comparison_bundle(self.root, frozen, candidate_timeouts={"1": 1})
+
+                row, = build_result(bundle, self.roots, registry=registry)["series"]
+
+                self.assertEqual((row["verdict"], row["release"]), ("INCOMPLETE", "undetermined"))
+                self.assertEqual(
+                    {rule["metric"]: rule["decision"] for rule in row["rule_results"]},
+                    {"success_rate": "unknown", "unfinished_rate": "pass"},
+                )
+
+    def test_timeout_regression_cannot_decide_with_retries_left_or_another_stop_reason(self) -> None:
+        for stop, timeouts in (
+            ("incomplete", {"1": 2, "2": 1}),
+            ("budget", {"1": 2, "2": 2}),
+            (None, {"1": 2, "2": 2}),
+        ):
+            with self.subTest(stop=stop, timeouts=timeouts):
+                registry, catalog, profile, plan = registered_comparison(max_attempts=2)
+                frozen = freeze(catalog, profile, plan, STAMP)
+                bundle = comparison_bundle(self.root, frozen, candidate_timeouts=timeouts)
+                bundle["series"][0]["stop_reason"] = stop
+
+                row, = build_result(bundle, self.roots, registry=registry)["series"]
+
+                self.assertEqual(row["verdict"], "INCOMPLETE")
+                self.assertEqual(
+                    {rule["metric"]: rule["decision"] for rule in row["rule_results"]},
+                    {"success_rate": "unknown", "unfinished_rate": "unknown"},
+                )
+                self.assertEqual("stopped" in {reason["code"] for reason in row["reasons"]}, stop is not None)
 
     def test_real_comparison_requires_current_registry_even_with_an_approved_profile(self) -> None:
         registry, catalog, profile, plan = registered_comparison()

@@ -20,7 +20,9 @@ from eval_scope import validate_scope
 from eval_select import MODEL_DOCS, select
 from l0_replay import export_tree, load_index
 from l0_result import Recordings, Run, finish, prepare, stamp
-from test_av_eval_baseline import APPROVED, FE_TARGET, FIX_AUTO, WITHDRAWN, comparison_bundle, registered_comparison
+from test_av_eval_baseline import (
+    APPROVED, FE_TARGET, FIX_AUTO, REPLACED, WITHDRAWN, comparison_bundle, registered_comparison,
+)
 from test_av_eval_calibration import TARGET
 from test_av_eval_contract import STAMP, inputs
 from test_av_eval_evidence import save, trial
@@ -398,6 +400,33 @@ class ReadyTests(unittest.TestCase):
                 self.assertEqual(state(self.proof_state(TARGET, broken, baselines=registry)), ("error", "evidence_mismatch"))
                 self.assertEqual(state(self.proof_state(TARGET, clean, baselines=registry)), ("checked", None))
 
+    def test_bundle_absolute_failure_survives_baseline_withdrawal_or_replacement(self) -> None:
+        base = self.head
+        self.head = self.commit("QA role", {QA: "new"})
+        registry, catalog, profile, plan = registered_comparison(head=self.head)
+        bad = comparison_bundle(
+            self.root, freeze(catalog, profile, dict(plan, series_id="absolute-failure"), STAMP),
+            candidate_outcome="failure", baseline="failure",
+        )
+        good = comparison_bundle(self.root, freeze(catalog, profile, dict(plan, series_id="passing-run"), STAMP))
+        bundle = dict(good, series=[*good["series"], *bad["series"]])
+        original = registry["baselines"][0]["proposal"]
+        replacement = dict(original, arm=dict(original["arm"], revision=self.base))
+        replaced = approve(registry, replacement, approval_ref="replace", at=REPLACED)
+        withdrawn = switch(registry, target=TARGET, variant="any", to=None,
+                           approval_ref="withdraw", reason="replacement pending", at=WITHDRAWN)
+
+        for lifecycle, baselines in (("withdrawn", withdrawn), ("replaced", replaced)):
+            with self.subTest(lifecycle=lifecycle):
+                entries, ignored = bundle_evidence(bundle, self.roots, baselines)
+                self.assertEqual(ignored, [{"id": "passing-run", "target": TARGET, "reason": "no_trial_contract"}])
+                row = self.proof_state(TARGET, *entries, baselines=baselines)
+                self.assertEqual((state(row), row["basis"]["id"]),
+                                 (("regression", "acceptance_failed"), "absolute-failure"))
+                evidence = Evidence(roots=self.roots, entries=entries, baselines=baselines)
+                result = package(self.repo, self.package_doc(self.head, self.head, base=base), evidence, "release")
+                self.assertEqual(scope_document(result, STAMP, STAMP)["pull_requests"][0]["series"], ["absolute-failure"])
+
     def test_only_holdout_with_multiple_verified_repetitions_counts_as_evidence(self) -> None:
         self.head = self.commit("QA role", {QA: "new"})
         registry, catalog, profile, plan = registered_comparison(head=self.head)
@@ -473,22 +502,64 @@ class ReadyTests(unittest.TestCase):
         self.assertEqual(entry["verdict"], "FAIL")
         self.assertEqual(state(self.proof_state(TARGET, entry, baselines=registry)), ("regression", "blocking_rule"))
 
-    def test_any_baseline_requires_its_exact_active_id(self) -> None:
+    def test_exhausted_timeouts_are_a_blocking_rule_regression(self) -> None:
+        self.head = self.commit("QA role", {QA: "new"})
+        registry, catalog, profile, plan = registered_comparison(head=self.head)
+        frozen = freeze(catalog, profile, plan, STAMP)
+        bundle = comparison_bundle(self.root, frozen, candidate_timeouts={"1": 1, "2": 1})
+
+        entry, = bundle_evidence(bundle, self.roots, registry)[0]
+        self.assertEqual(entry["regressions"], ["unfinished_rate"])
+        self.assertEqual(state(self.proof_state(TARGET, entry, baselines=registry)), ("regression", "blocking_rule"))
+
+    def test_any_baseline_requires_its_exact_active_id_for_comparisons(self) -> None:
         self.head = self.commit("QA role", {QA: "new"})
         registry, _, _, plan = registered_comparison(variant="any", head=self.head)
         entry = self.entry(TARGET, baseline_id=plan["quality_baseline_id"])
         other = dict(entry, id="other-run", baseline_id="older", acceptance={"passed": 0, "required": 2})
 
         self.assertEqual(state(self.proof_state(TARGET, entry, baselines=registry)), ("checked", None))
-        self.assertEqual(self.proof_state(TARGET, other, baselines=registry)["state"], "missing")
-        row = self.proof_state(TARGET, entry, other, baselines=registry)
+        for evidence, comparison in (((other,), "missing"), ((entry, other), "checked")):
+            with self.subTest(comparison=comparison):
+                row = self.proof_state(TARGET, *evidence, baselines=registry)
+                self.assertEqual((state(row), row["basis"]["id"]), (("regression", "acceptance_failed"), "other-run"))
+                self.assertEqual(row["variants"], {"any": comparison})
+                self.assertEqual(row["rejected"], [
+                    {"id": entry["id"], "state": "checked", "reason": None},
+                ] if comparison == "checked" else [])
+
+        comparative_failure = dict(entry, id="old-comparison", baseline_id="older", verdict="FAIL")
+        row = self.proof_state(TARGET, entry, comparative_failure, baselines=registry)
         self.assertEqual(state(row), ("checked", None))
-        self.assertEqual(row["rejected"], [{"id": other["id"], "state": "stale", "reason": "other_baseline"}])
+        self.assertEqual(row["rejected"], [
+            {"id": comparative_failure["id"], "state": "stale", "reason": "other_baseline"},
+        ])
 
         withdrawn = switch(registry, target=TARGET, variant="any", to=None,
                            approval_ref="withdraw", reason="replacement pending", at=WITHDRAWN)
         self.assertEqual(state(self.proof_state(TARGET, entry, baselines=withdrawn)),
                          ("missing", "no_approved_baseline"))
+
+    def test_inactive_absolute_failure_still_requires_matching_inputs_and_proof(self) -> None:
+        self.head = self.commit("QA role", {QA: "new"})
+        registry, _, _, plan = registered_comparison(head=self.head)
+        active = self.entry(TARGET, baseline_id=plan["quality_baseline_id"])
+        fail = dict(active, id="failed", baseline_id="older", acceptance={"passed": 1, "required": 2},
+                    verdict="FAIL", blocking_failed=True)
+        unverified = dict(fail, id="unverified", files=[dict(self.proof, path="missing")])
+        changed = dict(fail, id="changed", candidate_sha=self.base)
+
+        row = self.proof_state(TARGET, active, changed, unverified, baselines=registry)
+        self.assertEqual((state(row), row["basis"]["id"]), (("error", "evidence_missing"), "unverified"))
+        self.assertIn({"id": "changed", "state": "stale", "reason": "other_baseline"}, row["rejected"])
+
+        stale = dict(active, candidate_sha=self.base)
+        row = self.proof_state(TARGET, stale, unverified, fail, baselines=registry)
+        self.assertEqual((state(row), row["basis"]["id"]), (("regression", "acceptance_failed"), "failed"))
+        self.assertNotIn("changed_inputs", row)
+        self.assertIn({"id": stale["id"], "state": "stale", "reason": "inputs_changed", "changed_inputs": [QA]},
+                      row["rejected"])
+        self.assertIn({"id": "unverified", "state": "error", "reason": "evidence_missing"}, row["rejected"])
 
     def test_readiness_requires_both_exact_variant_ids_and_proposes_the_missing_runner(self) -> None:
         self.head = self.commit("QA role", {QA: "new"})

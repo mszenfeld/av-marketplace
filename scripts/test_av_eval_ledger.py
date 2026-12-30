@@ -642,6 +642,51 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(status["states"][base["trial_id"]], "invalid")
         self.assertNotEqual(self.claim(same, identical, 5)["decision"], "reuse")
 
+    def test_baseline_reuse_requires_the_same_execution_mode(self) -> None:
+        self.ledger.set_period(period(), STAMP)
+        agent, target = "qa:be-tester", "qa-scenario:be-tester"
+        catalog, profile, plan = role_comparison_inputs(agent)
+        profile["metric_profiles"][target] = profile["metric_profiles"].pop("quality")
+        plan["metric_profile_id"] = target
+        plan["rules"][0]["source"]["metric_profile_id"] = target
+        _, budget, tariff = documents(judging_per=None)
+        tariff["entries"] = [
+            tariff_entry(role["requested_model"], operator=role["operator"])
+            for arm in (profile["baseline"], plan["candidate"])
+            for role in arm["roles"]
+        ]
+
+        source, same, automated = (
+            (
+                freeze(catalog, profile, dict(
+                    plan, series_id=series_id, execution={"agent": agent, "mode": mode},
+                ), STAMP),
+                budget,
+                tariff,
+            )
+            for series_id, mode in (
+                ("source", "manual"), ("same", "manual"), ("automated", "automated"),
+            )
+        )
+        base, same_base, automated_base = (
+            work(self.approve(parts), "baseline") for parts in (source, same, automated)
+        )
+        grant = self.claim(source, base)
+        experiment = source[0]["experiments"]["baseline"]["profile"]
+        raw = dict(telemetry(experiment, proc("0", agent)), execution_mode="manual")
+        record = audited_record(self.root, source[0], base, grant, raw=raw)
+        reply = self.ledger.settle(
+            settlement(
+                grant, actual_routes(source, base), status="completed",
+                result=file_result(self.root, record),
+            ),
+            stamp(3),
+        )
+
+        self.assertEqual(reply["state"], "completed")
+        self.assertEqual(self.claim(same, same_base, 4)["decision"], "reuse")
+        self.assertEqual(self.claim(automated, automated_base, 4)["decision"], "granted")
+
     def test_single_arm_completion_does_not_transfer_to_another_series(self) -> None:
         catalog, metrics, plan, budget, tariff = single_arm_documents()
         self.ledger.set_period(period(), STAMP)

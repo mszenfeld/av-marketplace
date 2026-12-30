@@ -111,7 +111,7 @@ class ReadinessCliTests(unittest.TestCase):
         readiness = json.loads(first)
         rows = {row["id"]: row for row in readiness["units"][0]["requirements"]}
         self.assertEqual(set(rows), {"l0:rules", CODE_REVIEW})
-        rule_files = ("eval_baseline.py", "eval_experiment.py", "eval_select.py",
+        rule_files = ("eval_baseline.py", "eval_contract.py", "eval_experiment.py", "eval_select.py",
                       "eval_ready.py", "l0_select.py", "l0_recordings/index.json")
         expected_fingerprint = digest({name: hashlib.sha256((SCRIPTS / name).read_bytes()).hexdigest() for name in rule_files})
         self.assertEqual(selection["rules_sha256"], expected_fingerprint)
@@ -286,7 +286,7 @@ class ReadinessCliTests(unittest.TestCase):
         registry_path = self.write_json("baselines.json", registry)
         index = self.index(head, (TARGET, "omp", "FAIL", []))
         doc = json.loads(index.read_bytes())
-        doc["entries"][0]["acceptance"] = {"required": 2, "passed": 0}
+        doc["entries"][0]["acceptance"] = {"required": 2, "passed": 2}
         quotes = (
             ("manual", 5, {"low": 10, "expected": 20, "high": 30}, None, "20 s (10–30 s)", "required"),
             ("automated", 70, {"low": 40, "expected": 50, "high": 60}, "ticket #1", "50 s (40–60 s)", "approved"),

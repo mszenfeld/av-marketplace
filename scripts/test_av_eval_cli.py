@@ -1067,6 +1067,18 @@ class BaselineCliTests(unittest.TestCase):
         for target in (TARGET, FE_TARGET):
             self.assertEqual(len(current(registry, target)), 1)
 
+    def test_switch_refuses_a_symlinked_registry_lock(self) -> None:
+        self.cli(*self.approval_args("initial", TARGET))
+        original = self.registry.read_bytes()
+        lock = self.registry.with_name(self.registry.name + ".lock")
+        lock.unlink()
+        lock.symlink_to(self.registry)
+
+        self.cli("switch", "--registry", self.registry, "--target", TARGET, "--variant", "manual",
+                 "--withdraw", "--approval-ref", "pause", "--reason", "no active trial",
+                 code=2, error="occupied_output: registry")
+        self.assertEqual(self.registry.read_bytes(), original)
+
     def test_registry_update_detects_a_writer_ignoring_the_lock(self) -> None:
         proposal = propose(*role_evidence())
         initial = approve(None, proposal, approval_ref="initial", at=APPROVED)

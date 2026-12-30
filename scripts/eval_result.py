@@ -28,6 +28,7 @@ from eval_metrics import (
     measure,
     summarize,
     unavailable,
+    unit_exhausted,
     unit_unfinished,
     unit_wait,
 )
@@ -170,8 +171,6 @@ def _limits(
 ) -> list[dict]:
     limits = plan["stop"]
     problems = []
-    if series.get("stop_reason"):
-        problems.append({"code": "stopped", "field": "stop_reason"})
     if limits["time"] is not None:
         limit = limits["time"]["amount"]
         if elapsed is None or elapsed > limit:
@@ -270,6 +269,16 @@ def distinct_rows(rows: list[dict]) -> tuple[list[dict], list[dict]]:
             ):
                 issues.append({"code": "source_mismatch", "field": "archive.case_id"})
     return rows, issues
+
+
+def _missing_repetitions_exhausted(rows: list[dict], missing: list[tuple], maximum: int) -> bool:
+    groups: dict[tuple, list[dict]] = {key: [] for key in missing}
+    for row in rows:
+        group = groups.get(unit(row)[1:])
+        if group is not None:
+            group.append(row)
+
+    return all(unit_exhausted(group, maximum) for group in groups.values())
 
 
 def _collect(
@@ -392,6 +401,11 @@ def _collect(
     try:
         elapsed = duration(series.get("started_at"), series.get("ended_at"))
         if plan:
+            if (stop := series.get("stop_reason")) and not (
+                stop == "incomplete" and missing
+                and _missing_repetitions_exhausted(rows, missing, plan["stop"]["max_attempts_per_repetition"])
+            ):
+                issues.append({"code": "stopped", "field": "stop_reason"})
             issues.extend(_limits(plan, series, rows, elapsed))
             if elapsed is None:
                 issues.append({"code": "missing_field", "field": "series.duration"})
@@ -496,6 +510,12 @@ def _compare(entry: dict, summaries: dict) -> None:
         ):
             entry["reasons"].append({"code": "missing_metric", "field": key})
     comparable = not entry["reasons"]
+    execution = entry["execution"]
+    # For an incomplete stop, _collect omits "stopped" only if all missing repetitions are exhausted.
+    reliability_only = (
+        execution["stop_reason"] == "incomplete" and bool(execution["missing_required"])
+        and all(reason["code"] in {"missing_repetition", "missing_metric"} for reason in entry["reasons"])
+    )
     trends = set()
     for key in sorted(specs):
         spec = specs[key]
@@ -520,7 +540,8 @@ def _compare(entry: dict, summaries: dict) -> None:
             "decision": "unknown" if required else "informational",
             "reason": "not_comparable" if required else "not_gated",
         }
-        if comparable and left["state"] == right["state"] == "measured":
+        decidable = comparable or (reliability_only and required and key == "unfinished_rate")
+        if decidable and left["state"] == right["state"] == "measured":
             base = left["value"]
             delta = right["value"] - base
             metric.update(
@@ -549,11 +570,9 @@ def _compare(entry: dict, summaries: dict) -> None:
         entry["change"] = (
             "mixed" if len(trends) > 1 else next(iter(trends), "unchanged")
         )
-        entry["verdict"] = (
-            "FAIL"
-            if any(r["decision"] == "fail" for r in entry["rule_results"])
-            else "PASS"
-        )
+        entry["verdict"] = "PASS"
+    if (comparable or reliability_only) and any(r["decision"] == "fail" for r in entry["rule_results"]):
+        entry["verdict"] = "FAIL"
 
 
 def _decide(entry: dict) -> None:
@@ -632,10 +651,7 @@ def _candidate_units(plan: dict, attempts: list[dict]) -> tuple[list[dict], list
                 "unfinished": unit_unfinished(group),
                 "disqualified": any(row.get("audit_status") == "disqualified" for row in group),
                 "attempt_count": len(group),
-                "exhausted": (
-                    last is not None and len(group) == maximum
-                    and last["execution_status"] != "completed" and last["ended_at"] is not None
-                ),
+                "exhausted": unit_exhausted(group, maximum),
                 "execution": last.get("execution") if last else None,
                 "wait_s": unit_wait(group),
                 "work_cost": [

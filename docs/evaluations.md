@@ -528,9 +528,11 @@ from the trusted checkout. `check` exits `0` for `PASS` or `NOT_REQUIRED` and `1
 `INCOMPLETE`; the JSON is written in either case. Invalid input or an
 execution error returns `2`.
 
-`check --baselines FILE` takes the approved OMP `baseline_registry`. Omit
-it if you have no registry. The Markdown summary shows OMP quality by
-target; the JSON written to `--out` includes:
+`check --baselines FILE` takes the approved OMP `baseline_registry`.
+Omit it only if you have no registry, because
+[that changes which evidence counts](#when-a-baseline-is-required).
+The Markdown summary shows OMP quality by target; the JSON written to
+`--out` includes:
 
 - `units[].omp_quality.targets`: `missing` when a target has no active
   baseline, `unconfirmed` when its required variants lack verified evidence,
@@ -544,13 +546,39 @@ target; the JSON written to `--out` includes:
   If only one baseline is active, the other mode stays `missing` with
   `no_approved_baseline`. Read `variants` for the individual states,
   `variant_reasons` for the reasons and `variant_next` for suggested actions.
-  The overall requirement takes the weakest result.
+  The overall requirement takes the weakest result, and its `basis` is that
+  mode's evidence alone. If a failed absolute acceptance on matching inputs
+  overrides that result, even from an inactive baseline, `basis` is the
+  failure's evidence instead. `variant_basis` holds the evidence chosen for
+  each mode and has no entry for a `missing` mode.
 - `units[].requirements[].rejected`: evidence not chosen as the basis.
-  Evidence for a different baseline is listed as `other_baseline`.
+  Evidence for a different baseline is listed as `other_baseline` unless it
+  records a failed absolute acceptance on matching inputs. That failure keeps
+  its own state and reason if verified or if its proof is missing or changed.
   The Markdown summary shows those entries but omits other `stale` entries
   and unused passing evidence.
 - `units[].unverified`: non-blocking requirements whose state is not
   `checked`, `reused` or `regression`, each with a `why_open` reason.
+
+### When a baseline is required
+
+`check` compares an evidence entry's `baseline_id` only when the registry
+passed with `--baselines` has an entry for its target, active or withdrawn.
+
+- When a baseline is active, evidence must name the active ID for its
+  mode. Other evidence is listed as `other_baseline`.
+- When every baseline for a target is withdrawn, the target is `missing`
+  with `no_approved_baseline`, whatever comparative evidence is supplied,
+  until another baseline is active.
+- When the target has no entry or `--baselines` is omitted, `check` judges
+  index evidence without checking its `baseline_id`. The requirement can
+  be `checked` while `omp_quality` still lists an OMP target as `missing`.
+  Without the registry, evidence against a superseded or withdrawn
+  baseline also counts.
+
+A verified failed absolute acceptance on the same inputs can still decide
+the requirement (`regression`), even if it was recorded against another
+baseline or every baseline is withdrawn.
 
 ### Trials
 
@@ -606,8 +634,8 @@ committed `--head`; a dirty working-tree run does not qualify.
 |---|---|
 | `checked` | Valid passing evidence on the requested revision. |
 | `reused` | Valid passing evidence from another revision with identical trial inputs. |
-| `missing` | No evidence was supplied for the target or, when a baseline is required, against its active baseline (`no_evidence`). A target or mode without a required active baseline is also `missing` (`no_approved_baseline`). |
-| `stale` | Code inputs, Git base or model configuration do not match, or the required configuration was not recorded. Rejected evidence for a different baseline is listed as `other_baseline`. |
+| `missing` | No evidence was supplied for the target or, when [a baseline is required](#when-a-baseline-is-required), against its active baseline (`no_evidence`). It is also `missing` (`no_approved_baseline`) when every baseline of the target is withdrawn, or for a mode without an active baseline while the other mode has one, unless an absolute acceptance failed on the same inputs. |
+| `stale` | Code inputs, Git base or model configuration do not match, or the required configuration was not recorded. Rejected evidence for a different baseline is listed as `other_baseline`, except for failed absolute acceptance on matching inputs with verified, missing or changed proof. |
 | `incomplete` | The scope, verdict or required controls are incomplete. |
 | `regression` | Applicable evidence failed. An allowed metric waiver leaves this state visible but satisfies the requirement. |
 | `error` | The evidence cannot be verified, for example because a file is missing, a checksum differs or the edition is wrong. With the reason `recommendation_conflict`, the problem is in these model recommendation documents instead: they disagree on a role the trial uses, or a `modelRoles` row is unreadable or repeated. Correct `docs/oh-my-pi.md` or `docs/plugins/plan-review.md` and run `check` again before you rerun the trial. |
@@ -654,8 +682,10 @@ a nonempty maintainer reason: record `Eval waiver: <metric>: <reason>` in the PR
 `--waiver 'METRIC=REASON'` for each one to a PR check. In a release package,
 every PR that selects the affected comparison must carry the waiver for
 that metric. No waiver or passing rerun can hide a non-waivable failure on
-the same inputs. If a run on matching inputs records a failure but its
-proof is missing or has changed, the requirement stays in `error` rather
+the same inputs. This includes a failed absolute acceptance recorded against
+another baseline: approving, restoring or withdrawing a baseline does not
+retire it. If a run on matching inputs records a failure but its proof is
+missing or has changed, the requirement stays in `error` rather
 than passing. An unresolved blocking requirement yields `INCOMPLETE`
 unless a verified regression or another failure takes precedence. Readiness
 includes the selected evidence's recorded reasons in both JSON and Markdown.
@@ -707,8 +737,11 @@ or suggested command does not start a run.
 evidence. For targets accepting bundles it uses the active baseline's
 holdout contract: the exact cases, repetitions, stop policy and rules.
 A series without a matching active baseline entry appears under
-**Ignored evidence** as `no_trial_contract`. Calibration comparisons,
-synthetic bundles and Claude Code controls cannot confirm OMP readiness.
+**Ignored evidence** as `no_trial_contract`, unless its only recorded reason
+is `superseded_baseline` and it failed absolute acceptance. That failure is
+checked against the series' original approved holdout contract and does not
+count as an active comparison. Calibration comparisons, synthetic bundles
+and Claude Code controls cannot confirm OMP readiness.
 If a matching holdout series is incomplete but resumable, pass its
 `--estimate FILE` to show the cost and time of missing trials when the
 estimate matches its plan and covers the missing work.
@@ -1112,7 +1145,10 @@ read `gaps` to see why no cutoff was selected.
 The false-alarm and power estimates depend on those rates and the chosen
 cases. They are not guarantees for every deployment. Read the
 `alarm_by_true_rate` sensitivity table and the disjoint calibration A/A
-checks, along with the spread in wait and work cost.
+checks, along with the spread in wait and work cost. The A/A blocks use
+only assessed repetitions. If they exclude exhausted timeouts,
+`statistics.aa.excluded_exhausted_units` gives their count; the overall
+`unfinished_rate` still includes them.
 
 #### Use, restore or withdraw a baseline
 
@@ -1169,7 +1205,10 @@ python3 scripts/av_eval.py baseline switch --registry "$registry" \
 
 Use `--withdraw` instead of `--to "$baseline_id"` to leave that variant
 without an active baseline. Both operations append history; neither
-deletes entries or silently activates the next-oldest approval.
+deletes entries or silently activates the next-oldest approval. After a
+withdrawal, readiness reports the target, or only that mode if the other
+one still has an active baseline, as `missing` until another baseline is
+active, unless an absolute acceptance failed on the same inputs.
 
 | Comparison diagnostic | What to do |
 |---|---|
@@ -1282,8 +1321,9 @@ If any of these reasons applies and the run is still needed, start a new series:
 | `time_limit` | The run cannot fit within the frozen series time limit. Elapsed series time counts from the earliest start among the series' own runs and the runs it reuses, so an old baseline can use up the limit before the first own run. `resume` does not extend it. |
 
 Invalid CLI input or file or ledger errors return 2. Commands return 0
-when they execute successfully, except for a non-granted `claim` or an
-`experiment audit` that records deviations (both return 3). A refused
+when they execute successfully, except for a non-granted `claim`, an
+`experiment audit` that records deviations, and a `baseline gates` or
+`baseline propose` result that is not `ready` (all return 3). A refused
 quote still returns 0 from `estimate`: check `quote.startable` and
 `quote.refusals` before requesting approval. A successful `estimate`,
 `status` or `report`, a report refresh, and a retry are not consent. Every
@@ -1298,7 +1338,7 @@ Submit `settle --settlement FILE` for every exit, including timeouts and interru
 - `status` is `completed`, `error`, `timeout`, `limit` or `interrupted`. `error` is `null`, `payment_required`, `rate_limited`, `context_overflow` or `other`.
 - Each actual `routes` entry has `role`, `model`, `reasoning`, `operator` and `billing_source`. The ledger compares model and reasoning and the billing route against the approved configuration for that role. An empty list means no route is known, not proof that no requests ran. A `completed` settlement with known USD amounts and no audit deviations needs a route for every approved role, including during reconciliation. If a route is missing in that case, the ledger rejects the submission with `unknown_route` and leaves the run state and reservation unchanged.
 - `usage` has `api_usd`, `plan_usd`, `tokens`, `turns`, `calls` and `seconds`. Use `null` for unknown amounts; the ledger counts one attempt itself. Only an unknown `api_usd` or `plan_usd` makes the run `ambiguous`. A `null` in `tokens`, `turns`, `calls` or `seconds` is charged at the full reserved amount. Once a settlement or reconciliation with both USD amounts is recorded, that charge is final: submitting the measured value later fails with `identity_conflict`. Each known amount must be between 0 and 10^15 inclusive. A value above this limit returns `invalid_field` on that usage field and leaves the run and its reservation unchanged.
-- `result` is required for `completed`: supply `attempt_id` and `execution` and `output` references, each with an absolute `path` and `sha256`. If an experiment applies, `completed` also requires `result.audit` with the same reference fields. For other statuses the audit is optional, but the ledger verifies and replays it if supplied. If a required audit is omitted or a supplied audit is unreadable, settlement fails with `missing_audit` and leaves the reservation unchanged. A hash mismatch gives `evidence_mismatch`; an audit for another run, attempt or frozen policy gives `identity_conflict`. Use `null` if there is no result.
+- `result` is required for `completed`: supply `attempt_id` and `execution` and `output` references, each with an absolute `path` and `sha256`. If an experiment applies, `completed` also requires `result.audit` with the same reference fields. For other statuses the audit is optional, but the ledger verifies and replays it if supplied. When the plan has `execution`, still create an audit for every such run and attach it to the attempt in the bundle: the ledger accepts the settlement without it, but `report` and `calibrate` record `missing_audit`, which leaves a comparison `INCOMPLETE` and `baseline gates` at `insufficient_data`. If a required audit is omitted or a supplied audit is unreadable, settlement fails with `missing_audit` and leaves the reservation unchanged. A hash mismatch gives `evidence_mismatch`; an audit for another run, attempt or frozen policy gives `identity_conflict`. Use `null` if there is no result.
 
 A grant starts in `running`. After settlement, `completed` means execution
 completed with verified artifacts, a reported route for every approved role,
@@ -1340,7 +1380,7 @@ After the last settlement, read `status`. In the bundle series entry, copy `star
 - Repeat `approve` with the new exact quoted monetary maxima and the owner's approval reference to change case or series limits, `parallel`, the tariff or `human_s`. An approved period must be active, the series must not be closed, and no run in it may be `running` or `ambiguous`. Once any run exists, `plan_sha256` and the set of trial IDs must stay the same. Reapproval preserves charges and attempt counts. It does not clear a stop or reopen a closed series; use `resume` to clear a stop after reapproval.
 - Use `resume --series ID --reason TEXT` after addressing a stop. It clears the stop without raising limits, restoring attempts or changing approval. A claim can still refuse. Use `close --series ID --reason TEXT` to permanently stop new grants and release unused judging holds. Close refuses while a run is live and does not clear unresolved charges.
 
-Only shared baseline work, started no earlier than either plan's `frozen_at`, can be reused across series. Candidate and calibration work do not qualify. The baseline must match the work trial and `assessment_sha256` (including compatible grading, criterion and judging configuration). For experiment-backed runs it must also match `experiment_sha256` and `uses` and have verified audit evidence. The source run must be a standalone completion on attempt 1, with no other attempt for that trial in its series; the destination must have no run of that trial. With `judging.per: "case"`, reuse all repetitions for that arm and case from one series or none. Reuse an existing completed judgment on those same runs. In the destination's bundle, attach a copy of the original attempt record that carries the destination's `series_id` and `plan_sha256`. Keep its `attempt_id`, execution, audit, judgment, observations, charges and every other recorded fact unchanged. Reuse does not charge the destination or shared period again, but the original cost still counts toward the destination's frozen `stop.cost`.
+Only shared baseline work, started no earlier than either plan's `frozen_at`, can be reused across series. Candidate and calibration work do not qualify. The baseline must match the work trial and `assessment_sha256` (including compatible grading, criterion and judging configuration and, if the plan sets `execution`, the same agent and mode). A series in the other mode needs its own baseline runs, even against the same `any` baseline. For experiment-backed runs it must also match `experiment_sha256` and `uses` and have verified audit evidence. The source run must be a standalone completion on attempt 1, with no other attempt for that trial in its series; the destination must have no run of that trial. With `judging.per: "case"`, reuse all repetitions for that arm and case from one series or none. Reuse an existing completed judgment on those same runs. In the destination's bundle, attach a copy of the original attempt record that carries the destination's `series_id` and `plan_sha256`. Keep its `attempt_id`, execution, audit, judgment, observations, charges and every other recorded fact unchanged. Reuse does not charge the destination or shared period again, but the original cost still counts toward the destination's frozen `stop.cost`.
 
 If a completed trial loses its execution, output or required audit file or
 its hash changes, coverage marks it `invalid`. Its cost stays recorded and
@@ -1382,13 +1422,17 @@ An `attempt` binds `series_id`, `plan_sha256`, `arm` (`baseline` or `candidate`)
 
 `evidence` maps `input`, `execution`, `output`, `judgment` and optional
 `billing` and `audit` to local file references. An `audit` reference is
-required for a completed attempt under an experiment, and uses `root`,
-`path` and `sha256` without a selector. Result collection replays the audit
-against the frozen experiment and the attempt ID; only settlement can
-check the granted run ID against the ledger. An attempt with deviations
-has `audit_status: disqualified` and `experiment_deviations`. It does not
-count toward completed coverage or quality, but stays in the cost and
-reliability records.
+required for a completed attempt under an experiment. When the plan has
+`execution`, every attempt needs one, including timeouts and errors; an
+attempt without it gets `missing_audit`. The reference uses `root`, `path`
+and `sha256` without a selector. Result collection replays the audit against
+the frozen experiment and the attempt ID; only settlement can check the
+granted run ID against the ledger. An attempt with deviations has
+`audit_status: disqualified` and `experiment_deviations`. It does not count
+toward completed coverage or quality, but stays in the cost and reliability
+records. Missing requests or responses do not disqualify an unfinished
+attempt, but any other deviation does, including a missing or wrong
+`execution_mode` (`execution_mismatch`).
 
 Technical failures need no output or judgment. The independent judgment
 contains `attempt_id`, `output_sha256`, `grader_version`, `criterion_id`,
@@ -1407,10 +1451,11 @@ A series uses one metric profile across its work arms: `version`, `work_unit` (s
 | Built-in quality metric | Direction | Measured fraction |
 |---|---|---|
 | `success_rate` | `higher` | Successful repetitions out of assessed repetitions. |
-| `unfinished_rate` | `lower` | Repetitions with at least one attempt not marked `completed`, out of repetitions with recorded attempts. A successful retry still counts in the numerator. |
+| `unfinished_rate` | `lower` | Repetitions with at least one attempt not marked `completed`, out of repetitions with recorded attempts. This includes successful retries and repetitions whose last allowed attempt ended without completing. |
 
 Use `category: quality`, `unit: fraction` and `aggregation: ratio` for
-both. Missing repetitions remain a coverage gap, not a clean measurement.
+both. Exhausted repetitions count toward `unfinished_rate` but remain
+unassessed for `success_rate`.
 
 `wait_s` measures from first start to visible result, including retries. Use `wait_p95_s` for a separate p95 rule. A single observation stands alone; otherwise the primary value is p50. At the planned sample minimum, p95 uses rank `ceil(0.95 × n)` starting at 1. Series duration is end minus start, never summed parallel work. Queue, human waiting and active human time are separate, not additions to wall time.
 
@@ -1424,5 +1469,5 @@ Cost limits use charges known at the end of each attempt. A concurrent start doe
 
 - `plan`, `differences`, `execution`, `completeness`, `comparable`, `reasons`, `variants`, `metrics`, `rule_results`. Measurements distinguish `measured`, `partial`, `missing` and `not_applicable` with reasons for gaps. `execution_status` (completed, error, timeout, limit, interrupted or unobserved), `model_status`, `functional_outcome` and `attempt_verdict` are separate.
 - `baseline`: the active registry entry used by the comparison, with `baseline_id`, `target`, `variant` and `approved_at`, or `null` when no registry entry was selected.
-- `verdict`: INCOMPLETE when required evidence is missing or not comparable, otherwise FAIL for a broken required rule or PASS. `change` describes required trends before tolerance: improved, regressed, mixed, unchanged or unknown. `release` is eligible, blocked or undetermined for OMP confirmation, otherwise not applicable. A simulated result is never release evidence.
+- `verdict`: INCOMPLETE when required evidence is missing or not comparable, otherwise FAIL for a broken required rule or PASS. If `stop_reason` is `incomplete`, every missing required repetition exhausted its attempts, and there are no other issues, only the required `unfinished_rate` rule is evaluated. A regression above its threshold gives FAIL; at or below it the series remains INCOMPLETE. `change` describes required trends before tolerance: improved, regressed, mixed, unchanged or unknown. `release` is eligible, blocked or undetermined for OMP confirmation, otherwise not applicable. A simulated result is never release evidence.
 - For automation, read the structured decision fields rather than inferring them from color, prose or exit status. Reject unknown versions or absent decision fields. `report` returns 0 for a successfully written diagnostic report too. Invalid commands, unreadable manifests and write failures return 2. Before writing, `report` checks all four output paths. Identical files are left untouched and missing files are created. A differing output file returns 2 with `occupied_output` without changing any files. Use a new `--out` directory for changed inputs.

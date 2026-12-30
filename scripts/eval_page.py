@@ -103,7 +103,10 @@ _REASONS = {
 }
 _BASELINE_GAPS = {
     "missing_baseline": ("brak zatwierdzonej bazy", "Zatwierdź bazę dla tej roli lub wskaż jej rejestr.", False),
-    "superseded_baseline": ("ta baza już nie obowiązuje", "Porównaj z obowiązującą bazą dla tej roli.", True),
+    "superseded_baseline": (
+        "ta baza już nie obowiązuje",
+        "Porównaj z obowiązującą bazą dla tej roli, a jeśli jej nie ma, zatwierdź nową.", True,
+    ),
     "grader_changed": (
         "zmienił się oceniający lub wersja testów",
         "Zatwierdź nową bazę dla tego oceniającego i wersji testów.", True,
@@ -245,8 +248,11 @@ def _values(row: dict, *, percent: bool = False, compare: bool = True) -> str:
 
 
 def _work_labels(item: dict) -> tuple[str, str, str]:
-    name, cost, time = _WORK[item["kind"]]
-    if item["kind"] == "unknown" and item["work_unit"]:
+    kind = item["kind"]
+    name, cost, time = _WORK[kind]
+    if kind == "decision" and item["subject"]["type"] == "configuration":
+        name = "Pojedyncza decyzja"
+    elif kind == "unknown" and item["work_unit"]:
         name += f" ({item['work_unit']})"
     return name, f"Koszt {cost}", f"Czas {time}"
 
@@ -652,7 +658,7 @@ def _series_action(series: _Series) -> tuple[str, bool] | None:
         if group == "baseline":
             if gap["field"] == "execution.baseline" and item["baseline"] is not None:
                 return "Uruchom brakujące powtórki wariantu bazowego.", True
-            if gap["field"] != "execution.baseline" and gap["code"] in _BASELINE_GAPS:
+            if gap["field"] not in ("execution.baseline", "profile") and gap["code"] in _BASELINE_GAPS:
                 _, action, requires_run = _BASELINE_GAPS[gap["code"]]
                 return action, requires_run
         return {

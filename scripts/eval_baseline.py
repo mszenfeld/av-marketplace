@@ -109,10 +109,12 @@ class _History:
         prior = self.last_in_force.get(target)
         if prior is None:
             return None
-        previous = prior.get(variant)
-        if previous is not None:
-            return previous
-        return next(reversed(prior.values())) if variant == "any" else prior.get("any")
+
+        covering = VARIANTS if variant == "any" else (variant, "any")
+        for name, entry in reversed(prior.items()):
+            if name in covering:
+                return entry
+        return None
 
     def apply(self, event: dict, path: str) -> None:
         fields(event, path, "action baseline_id at approval_ref", "reason")

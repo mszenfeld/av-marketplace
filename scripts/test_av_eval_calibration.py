@@ -186,8 +186,10 @@ class CalibrationTests(unittest.TestCase):
         result = gates(policy(), [data], COMPUTED)
 
         self.assertEqual(result["status"], "ready")
-        self.assertEqual(result["statistics"]["unfinished_rate"]["total"], 120)
-        self.assertEqual(result["statistics"]["success_rate"]["total"], 119)
+        stats = result["statistics"]
+        self.assertEqual(stats["unfinished_rate"]["total"], 120)
+        self.assertEqual(stats["success_rate"]["total"], 119)
+        self.assertEqual(stats["aa"]["excluded_exhausted_units"], 1)
 
     def test_disqualifications_and_evidence_gaps_are_not_ignored(self) -> None:
         data = candidate()
@@ -351,6 +353,15 @@ class ProposalTests(unittest.TestCase):
                 with self.assertRaisesRegex(Invalid, rf"^second_variable: holdout\.{field}$"):
                     propose(decision, frozen, calibration, holdout, broken)
 
+    def test_real_calibration_rejects_synthetic_holdout_and_control(self) -> None:
+        decision, _, calibration, holdout, broken = proposal_inputs()
+        calibration[0]["synthetic"] = False
+        frozen = gates(decision, calibration, COMPUTED)
+        holdout["baseline_gates_sha256"] = digest(frozen)
+
+        with self.assertRaisesRegex(Invalid, r"^synthetic_mismatch: holdout\.synthetic$"):
+            propose(decision, frozen, calibration, holdout, broken)
+
     def test_holdout_and_control_must_use_the_calibrated_metric_profile(self) -> None:
         for changed in ("holdout", "broken"):
             with self.subTest(changed=changed):
@@ -427,6 +438,15 @@ class ProposalTests(unittest.TestCase):
         result = propose(decision, frozen, calibration, holdout, broken)
 
         self.assertEqual(result["status"], "ready")
+
+    def test_broken_control_must_change_the_selected_plugin(self) -> None:
+        decision, frozen, calibration, holdout, broken = proposal_inputs()
+        plugin = decision["broken_plugin"]
+        broken["candidate"]["plugins"][plugin] = holdout["candidate"]["plugins"][plugin].copy()
+        broken["candidate"].update(revision="a" * 40, instructions_sha256="b" * 64)
+
+        with self.assertRaisesRegex(Invalid, r"^no_change: broken\.candidate\.plugins$"):
+            propose(decision, frozen, calibration, holdout, broken)
 
     def test_control_cannot_change_a_second_plugin_or_replace_a_holdout_case(self) -> None:
         decision, frozen, calibration, holdout, broken = proposal_inputs()

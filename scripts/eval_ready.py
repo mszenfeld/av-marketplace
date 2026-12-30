@@ -41,7 +41,8 @@ _ENTRY_RANK = {state: rank for rank, state in enumerate((
 ))}
 _FILE_KEYS = ("root", "path", "sha256", "selector")
 _RULE_FILES = (
-    "eval_baseline.py", "eval_experiment.py", "eval_select.py", "eval_ready.py", "l0_select.py", "l0_recordings/index.json",
+    "eval_baseline.py", "eval_contract.py", "eval_experiment.py", "eval_select.py",
+    "eval_ready.py", "l0_select.py", "l0_recordings/index.json",
 )
 _VARIANT_RANK = {state: rank for rank, state in enumerate(
     ("regression", "error", "incomplete", "stale", "missing", "reused", "checked"),
@@ -283,7 +284,7 @@ def _artifact_error(reasons: list[dict]) -> str | None:
     return None
 
 
-def _series_entry(result: dict, series: dict, contract: eval_baseline.TrialContract) -> dict:
+def _series_entry(result: dict, series: dict, contract: eval_baseline.TrialContract, *, superseded: bool) -> dict:
     plan, execution = series["plan"], series["execution"]
     sid, target = series["series_id"], plan["metric_profile_id"]
     required = {(case["case_id"], case["case_version"], rep)
@@ -292,16 +293,17 @@ def _series_entry(result: dict, series: dict, contract: eval_baseline.TrialContr
               if row["arm"] == "candidate" and row["functional_outcome"] == "success" and not row["issues"]}
     acceptance = {"required": len(required), "passed": len(required & passed)} if TRIALS[target.partition(":")[0]].absolute else None
     files, verified = _bundle_files(result, execution["attempts"])
-    fits = contract.matches(plan) and not any(
+    fits = contract.matches(plan) and (superseded or not any(
         reason.get("field", "").startswith("plan.") for reason in series["reasons"]
-    )
+    ))
     enough_reps = all(len(case["repetition_ids"]) >= 2 for case in plan["cases"] if case["scope"] == "required")
     complete = (fits and plan["split"] == "holdout" and series["release"] != "not_applicable"
-                and enough_reps and not execution["missing_required"] and verified)
+                and enough_reps and verified
+                and (not execution["missing_required"] or series["verdict"] == "FAIL"))
     regressions = [rule["metric"] for rule in series["rule_results"] if rule["decision"] == "fail"]
     arm = plan["candidate"]
     roles = {role["role"]: f"{role['requested_model']}:{role['reasoning']}" for role in arm["roles"]}
-    return {
+    entry = {
         "id": sid, "series_id": sid, "target": target, "edition": "omp", "candidate_sha": plan["candidate_sha"],
         "baseline_id": plan["quality_baseline_id"], "profile_sha256": plan["profile_sha256"], "plan_sha256": plan["plan_sha256"],
         "configuration": {"roles": roles, "models": sorted({role["requested_model"] for role in arm["roles"]}),
@@ -314,6 +316,9 @@ def _series_entry(result: dict, series: dict, contract: eval_baseline.TrialContr
         "missing_required": execution["missing_required"], "artifact_error": _artifact_error(series["reasons"]),
         "resumable": fits and plan["split"] == "holdout" and enough_reps,
     }
+    if superseded and _acceptance_failed(entry):
+        entry["verdict"] = "FAIL"
+    return entry
 
 
 def bundle_evidence(
@@ -338,12 +343,17 @@ def bundle_evidence(
             reason = "unknown_target"
         elif not trial.bundle:
             reason = "bundle_not_allowed"
-        elif baseline is None:
-            reason = "no_trial_contract"
         else:
-            trusted = eval_baseline.contract(approved[baseline["baseline_id"]], "holdout")
-            entries.append(_series_entry(result, series, trusted))
-            continue
+            reasons = series["reasons"]
+            superseded = (baseline is None and trial.absolute and len(reasons) == 1
+                          and reasons[0]["code"] == "superseded_baseline")
+            if baseline is not None or superseded:
+                trusted = eval_baseline.contract(approved[plan["quality_baseline_id"]], "holdout")
+                entry = _series_entry(result, series, trusted, superseded=superseded)
+                if not superseded or entry["verdict"] == "FAIL":
+                    entries.append(entry)
+                    continue
+            reason = "no_trial_contract"
         ignored.append({"id": series["series_id"], "target": target, "reason": reason})
     return entries, ignored
 
@@ -726,11 +736,33 @@ def judge(requirement: dict, unit: Unit, evidence: Evidence, *, stage: str = "pr
 
     if approved is not None:
         active_ids = approved.values()
-        result["rejected"].extend(
-            {"id": entry["id"], "state": "stale", "reason": "other_baseline"}
-            for entry in evidence.entries
-            if entry["target"] == target and entry["baseline_id"] not in active_ids
-        )
+        rejected = result["rejected"]
+        rank = _VARIANT_RANK[result["state"]]
+        winner = None
+        # An absolute failure can decide the requirement without counting as an active comparison.
+        for entry in evidence.entries:
+            if entry["target"] != target or entry["baseline_id"] in active_ids:
+                continue
+            status, reason = "stale", "other_baseline"
+            if _acceptance_failed(entry):
+                state, why, _ = _entry_state(entry, requirement, unit, evidence, revisions)
+                if state == "regression":
+                    status, reason = state, "acceptance_failed"
+                elif _entry_rank(state, why, entry, waived=False) == _ENTRY_RANK["unverified_failure"]:
+                    status, reason = state, why
+            if status != "stale" and (entry_rank := _VARIANT_RANK[status]) < rank:
+                rank, winner = entry_rank, (len(rejected), entry)
+            rejected.append({"id": entry["id"], "state": status, "reason": reason})
+
+        if winner is not None:
+            index, entry = winner
+            selected = rejected.pop(index)
+            if (basis := result["basis"]) is not None:
+                previous = {"id": basis["id"], "state": result["state"], "reason": result["reason"]}
+                if (changed_inputs := result.pop("changed_inputs", None)) is not None:
+                    previous["changed_inputs"] = changed_inputs
+                rejected.append(previous)
+            result.update(state=selected["state"], reason=selected["reason"], basis=_basis(entry))
     return result
 
 
@@ -976,7 +1008,7 @@ def scope_document(result: dict, started_at: str | None, reported_at: str | None
     for pr in pulls:
         series = sorted({
             basis["series_id"] for row in pr["requirements"]
-            for variant, basis in row.get("variant_basis", {None: row["basis"]}).items()
+            for variant, basis in (*row.get("variant_basis", {}).items(), (None, row["basis"]))
             if row.get("variants", {}).get(variant, row["state"]) in ("checked", "reused", "regression", "incomplete")
             and basis and basis.get("series_id")
         })

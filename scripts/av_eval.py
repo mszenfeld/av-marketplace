@@ -2,6 +2,7 @@
 """Freeze, price and report on evaluations, and manage shared budget reservations."""
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import os
@@ -399,7 +400,15 @@ def _optional_bytes(path: Path) -> bytes | None:
 
 def update_registry(path: Path, change: Callable[[dict | None], dict]) -> None:
     """Hold the sidecar lock across an atomic registry read, change and replacement."""
-    with path.with_name(path.name + ".lock").open("a") as lock:
+    lock_path = path.with_name(path.name + ".lock")
+    try:
+        lock = os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o666)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise Invalid("occupied_output", "registry") from error
+        raise
+
+    try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         require(not path.is_symlink(), "registry", "occupied_output")
         before = _optional_bytes(path)
@@ -422,6 +431,8 @@ def update_registry(path: Path, change: Callable[[dict | None], dict]) -> None:
         updated = change(registry)
         document(updated, "baseline_registry")
         write_document(path, updated, check_current=unchanged)
+    finally:
+        os.close(lock)
 
 
 def _estimate(args: argparse.Namespace) -> None:

@@ -81,6 +81,13 @@ def unit_unfinished(group: list[dict]) -> bool:
     return not group or any(row["execution_status"] != "completed" for row in group)
 
 
+def unit_exhausted(group: list[dict], maximum: int) -> bool:
+    return (
+        bool(group) and len(group) == maximum
+        and group[-1]["execution_status"] != "completed" and group[-1]["ended_at"] is not None
+    )
+
+
 def _bucket(charge: dict) -> tuple:
     return charge["basis"], charge["unit"], charge.get("window", "")
 
