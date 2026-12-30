@@ -39,6 +39,7 @@ AGENT_ROLES = {
     "python-developer:developer": "executor",
     "frontend-developer:developer": "executor",
     "php-developer:developer": "executor",
+    "rust-developer:developer": "executor",
 }
 
 

@@ -92,7 +92,7 @@ repo uses the python-developer plugin: dispatch its `developer` agent and
 its skills." A standing note like this makes whichever flow drives the
 implementation — the superpowers plan flow or a direct request — pick the
 matching developer agent (frontend-developer, php-developer,
-python-developer) instead of a general-purpose one.
+python-developer, rust-developer) instead of a general-purpose one.
 
 With the delivery plugin installed, picking subagent-driven execution for
 a superpowers plan hands the plan to Delivery instead: each task goes to
@@ -192,7 +192,7 @@ with pushes guarded by the plugin; feedback analysis persisted by
 |---|---|---|---|
 | 1. Idea → Spec | superpowers *(external)* | brainstorm with Claude | `docs/superpowers/specs/*.md` |
 | 2. Spec review | superutils | `/superutils:spec-review` | `docs/superpowers/specs/reviews/*` |
-| 3. Plan & implement | delivery or frontend/php/python-developer (or superpowers) | superpowers plan → subagent-driven execution (Delivery), or `CLAUDE.md` note → `developer` agent (or `/develop <task>`) | code on the branch |
+| 3. Plan & implement | delivery or frontend/php/python/rust-developer (or superpowers) | superpowers plan → subagent-driven execution (Delivery), or `CLAUDE.md` note → `developer` agent (or `/develop <task>`) | code on the branch |
 | Debug | delivery | approve a debug plan, or `/delivery:debug <problem>` | `docs/debugging/*.md`, then the Delivery artifacts when you fix |
 | 4. QA | qa | `/qa:run` (or `/qa:create-plan` first); Delivery runs it for testable deliveries | `.av/config.toml`, `docs/testing/plans/*`, `docs/testing/reports/*` |
 | 5. Code review | code-review | `/review`, then `/fix` · `/fix-report` · `/fix-all` · `/overview` | `docs/reviews/*`, `docs/reviews/overviews/*` |

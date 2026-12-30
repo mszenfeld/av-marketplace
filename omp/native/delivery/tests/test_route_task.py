@@ -6,17 +6,30 @@ Run: python3 omp/native/delivery/tests/test_route_task.py
 
 from __future__ import annotations
 
+import ast
 import json
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from textwrap import dedent
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from route_task import check, layout, parse_plan, plan_findings, route, route_text, scan_delivery_log, split_testable  # noqa: E402
+from route_task import (  # noqa: E402
+    AGENTS,
+    check,
+    layout,
+    parse_plan,
+    plan_findings,
+    route,
+    route_text,
+    scan_delivery_log,
+    split_testable,
+)
 
 ROUTER = SCRIPTS / "route_task.py"
 
@@ -25,6 +38,32 @@ def write(root: Path, rel: str, content: str) -> None:
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content)
+
+
+class DecisionModelRoutingTest(unittest.TestCase):
+    def test_skill_criteria_and_agents_match_router(self) -> None:
+        skill = SCRIPTS.parent / "skills" / "orchestration" / "SKILL.md"
+        markdown = skill.read_text(encoding="utf-8")
+        routing = markdown.split("\n## Routing\n", 1)[1].split("\n## ", 1)[0]
+
+        code = routing.split("```python\n", 1)[1].split("```", 1)[0]
+        criteria = next(
+            statement.value
+            for statement in ast.parse(dedent(code)).body
+            if isinstance(statement, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "CRIT" for target in statement.targets)
+        )
+        criteria_keys = set(ast.literal_eval(criteria).keys())
+        self.assertEqual(criteria_keys, AGENTS.keys() - {"generic"}, "CRIT stacks")
+
+        sentence = routing.split("The agent is ", 1)[1].split(". ", 1)[0]
+        entries = []
+        for entry in sentence.split(","):
+            pair = re.fullmatch(r"\s*`([^`]+)`\s*→\s*`([^`]+)`\s*", entry)
+            if pair is None:
+                self.fail(f"Invalid routing agent entry: {entry!r}")
+            entries.append(pair.groups())
+        self.assertCountEqual(entries, AGENTS.items(), "Routing agent mapping")
 
 
 class SplitTestableTest(unittest.TestCase):
@@ -71,6 +110,16 @@ class SplitTestableTest(unittest.TestCase):
         ]
         self.assertEqual(split_testable(paths), (paths, []))
 
+    def test_rust_tooling_and_test_modules_are_not_testable(self) -> None:
+        excluded = [
+            "rustfmt.toml", ".rustfmt.toml", "crates/api/clippy.toml", ".clippy.toml",
+            "crates/api/tests/orders.rs", "src/orders/tests.rs", "src/orders_test.rs",
+        ]
+        testable = [
+            "Cargo.toml", "Cargo.lock", "src/main.rs", "src/commands/test.rs", "src/latests.rs",
+        ]
+        self.assertEqual(split_testable(excluded + testable), (testable, excluded))
+
     def test_rule_boundaries(self) -> None:
         for path, excluded in (
             ("docs/conf.py", True),
@@ -95,6 +144,198 @@ class SplitTestableTest(unittest.TestCase):
         ):
             with self.subTest(paths=paths):
                 self.assertEqual(split_testable(paths), expected)
+
+
+class RustRoutingTest(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        write(self.root, "Cargo.toml", """\
+[workspace]
+members = ["crates/*"]
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+""")
+        write(self.root, "crates/api/Cargo.toml", """\
+[package]
+name = "api"
+
+[dependencies]
+tokio.workspace = true
+axum = "0.8"
+serde_json = "1"
+
+[dependencies.clap]
+version = "4"
+""")
+        write(self.root, "crates/store/Cargo.toml", """\
+[package]
+name = "store"
+
+[dependencies]
+db = { package = "sqlx", version = "0.9" }
+# axum = "0.8"
+
+[features]
+serde = []
+""")
+        write(self.root, "crates/core/Cargo.toml", "[package]\n")
+        write(self.root, "web/package.json", json.dumps({"dependencies": {"react": "^19"}}))
+        write(self.root, "web/wasm/Cargo.toml", "[package]\n")
+        write(self.root, "backend/pyproject.toml", "[project]\n")
+
+    def test_rust_files_route_with_or_without_a_crate_manifest(self) -> None:
+        for path in (
+            "crates/api/src/orders.rs", "crates/api/build.rs", "crates/new/src/lib.rs", "tools/gen.rs",
+        ):
+            with self.subTest(path=path):
+                result = route(self.root, [path])
+                self.assertEqual((result["stack"], result["agent"]), ("rust", "rust-developer:developer"))
+
+    def test_manifest_is_neutral(self) -> None:
+        self.assertEqual(route(self.root, ["Cargo.toml"])["stack"], "generic")
+        self.assertEqual(route(self.root, ["Cargo.toml", "crates/api/src/orders.rs"])["stack"], "rust")
+
+    def test_rust_and_python_must_be_separate_tasks(self) -> None:
+        result = route(self.root, ["crates/api/src/orders.rs", "backend/app/orders.py"])
+        self.assertEqual(result["stack"], "split")
+        self.assertIsNone(result["agent"])
+        self.assertEqual(set(result["groups"]), {"rust", "python"})
+
+        plan = """\
+### Task 1: Orders
+
+**Files:**
+- Modify: `crates/api/src/orders.rs`
+- Modify: `backend/app/orders.py`
+"""
+        problems = check(self.root, plan)["problems"]
+        self.assertEqual(len(problems), 1)
+        self.assertIn("touches several stacks (rust: crates/api/src/orders.rs; python: backend/app/orders.py)", problems[0])
+
+    def test_cargo_manifest_stops_inheriting_react(self) -> None:
+        self.assertEqual(route(self.root, ["web/wasm/pkg/index.ts"])["stack"], "generic")
+        self.assertEqual(route(self.root, ["web/src/App.tsx"])["stack"], "frontend")
+
+    def test_text_routes_rust_fences_and_file_paths(self) -> None:
+        for text in (
+            "```rust\nfn main() {}\n```", "```rs\nfn main() {}\n```",
+            "```rust,no_run\nfn main() {}\n```", "Update crates/api/src/orders.rs.", "Update `main.rs`.",
+            "Update `src/docs.rs`.",
+        ):
+            with self.subTest(text=text):
+                result = route_text(self.root, text, react=True)
+                self.assertEqual((result["stack"], result["source"]), ("rust", "text"))
+
+    def test_bare_rust_filename_and_docs_rs_domain_do_not_vote(self) -> None:
+        for text in (
+            "Update main.rs.",
+            "See `docs.rs/axum`.",
+            "Add a documentation badge that links to `docs.rs` in README.md.",
+            "```text\ndocs.rs\n```",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(route_text(self.root, text, react=True)["source"], "default")
+
+    def test_rust_and_python_text_tie_goes_to_generic_implementer(self) -> None:
+        result = route_text(self.root, "```rs\nfn main() {}\n```\n```python\nprint('hi')\n```", react=True)
+        self.assertEqual(result["agent"], "delivery:implementer")
+
+    def test_layout_reports_rust_dependencies_by_crate(self) -> None:
+        result = layout(self.root)
+        self.assertEqual(result["stacks"], ["python", "frontend", "rust"])
+        for line in (
+            "./: rust (tokio)", "crates/api/: rust (tokio, axum, clap)",
+            "crates/store/: rust (sqlx)", "crates/core/: rust (Cargo.toml)",
+        ):
+            with self.subTest(line=line):
+                self.assertIn(line, result["lines"])
+
+    def test_layout_counts_target_dev_build_and_renamed_dependencies(self) -> None:
+        write(self.root, "crates/tooling/Cargo.toml", """\
+[package]
+name = "tooling"
+
+[build-dependencies]
+db = { version = '0.9', package = 'sqlx' }
+
+[dev-dependencies]
+'serde' = '1'
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+web.package = 'axum'
+web.version = '0.8'
+
+[target."cfg(windows)".build-dependencies.runner]
+version = '1'
+package = "tokio"
+
+[dependencies.clap]
+package = "another-package"
+version = "1"
+""")
+        self.assertIn("crates/tooling/: rust (tokio, axum, sqlx, serde)", layout(self.root)["lines"])
+
+    def test_layout_reports_workspace_rename_at_its_declaration(self) -> None:
+        write(self.root, "Cargo.toml", """\
+[workspace]
+members = ["crates/*"]
+
+[workspace.dependencies]
+database = { package = 'sqlx', version = '0.9' }
+""")
+        write(self.root, "crates/core/Cargo.toml", "[package]\n[dependencies]\ndatabase.workspace = true\n")
+        lines = layout(self.root)["lines"]
+        self.assertIn("./: rust (sqlx)", lines)
+        self.assertIn("crates/core/: rust (Cargo.toml)", lines)
+
+    def test_layout_does_not_count_crate_names_outside_dependencies(self) -> None:
+        write(self.root, "crates/core/Cargo.toml", """\
+[package]
+name = "axum"
+description = '''
+[dependencies]
+serde = "1"
+'''
+
+[package.metadata]
+clap = "help"
+tool = { package = "sqlx" }
+
+[package.metadata.dependencies]
+tokio = "1"
+
+[features]
+serde = []
+""")
+        self.assertIn("crates/core/: rust (Cargo.toml)", layout(self.root)["lines"])
+
+    def test_layout_cli_ignores_deeply_nested_cargo_metadata(self) -> None:
+        depth = sys.getrecursionlimit() + 1
+        metadata = "{ child = " * depth + "true" + " }" * depth
+        write(self.root, "crates/core/Cargo.toml", f"""\
+[package.metadata]
+settings = {metadata}
+
+[target.'cfg(unix)'.dependencies]
+web = {{ package = "axum", version = "0.8" }}
+""")
+        result = subprocess.run(
+            [sys.executable, str(ROUTER), "layout", str(self.root)],
+            check=True, capture_output=True, text=True,
+        )
+        self.assertIn("crates/core/: rust (axum)", json.loads(result.stdout)["lines"])
+
+    def test_plan_without_file_list_uses_rust_text_evidence(self) -> None:
+        write(self.root, "plan.md", "### Task 1: Add a command\n\n```rust\nfn main() {}\n```\n")
+        result = subprocess.run(
+            [sys.executable, str(ROUTER), "plan", str(self.root), "plan.md"],
+            check=True, capture_output=True, text=True,
+        )
+        task, = json.loads(result.stdout)
+        self.assertEqual((task["agent"], task["source"]), ("rust-developer:developer", "text"))
 
 
 class RoutingFixture(unittest.TestCase):

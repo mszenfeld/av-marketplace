@@ -21,7 +21,7 @@ Plan, deliver, test, review and commit, with each stage handing its output to th
 - **QA exercises the running app.** `/qa:run` tests in the browser, through APIs and data stores, and in desktop apps, then can fix the issues you approve and retest within fixed limits.
 - **Findings have IDs.** Code review and QA findings carry IDs like `SEC-001` and `QA-001`; `/fix`, `/fix-report` and `/fix-all` work on both.
 - **You keep the decisions.** You approve the plan, choose which findings get fixed after each review and push the branch yourself. The Commit plugin blocks direct `git commit` and force-pushes.
-- **Experts for your stack.** Python, TypeScript + React and PHP developer agents bring coding standards and TDD.
+- **Experts for your stack.** Python, TypeScript + React, PHP and Rust developer agents bring coding standards and TDD.
 
 ## How it works
 
@@ -34,7 +34,7 @@ Claude Code and Oh My Pi hand the plan to the same Delivery pipeline. They diffe
 | Bugs | Plan mode writes a debug plan for diagnosis-only requests or when the cause is unclear. Approve it or run `/delivery:debug <problem>` directly. Delivery asks before fixing the bug. | Same; Plan Review also reviews debug plans |
 | Delivery starts when you | pick subagent-driven execution for a superpowers plan, approve a plan-mode plan, or run `/delivery:execute <plan>` on a plan in [Delivery's format](docs/plugins/delivery.md#plan-format) | approve a plan-mode plan, or run `/delivery:execute <plan>` on a plan in Delivery's format |
 | Models | Plugin agents run on `opus`; `decision-analyst` uses the session model | Agents ask for model roles; with the [recommended role mapping](docs/oh-my-pi.md#recommended-models), each check runs on a different model family than the work |
-| Task without a file list (`/delivery:execute`) | Routed by its text | In a Python, PHP or React repository, a decision model (`judge` role) routes it when it names one stack with enough confidence; otherwise its text decides |
+| Task without a file list (`/delivery:execute`) | Routed by its text | In a Python, PHP, Rust or React repository, a decision model (`judge` role) routes it when it names one stack with enough confidence; otherwise its text decides |
 | Commands | `/review`, `/fix SEC-001`, `/fix-all`, `/commit` | `/code-review:review`, `/code-review:fix SEC-001`, `/code-review:fix-all`, `/commit:commit` |
 | Only in this tool | Superutils, Security Pipeline, Web Auditor, Simple Language, Sequential Thinking | Plan Review |
 
@@ -70,15 +70,16 @@ omp plugin install <plugin>@av-marketplace
 
 | Plugin | Version | ID | Claude Code | OMP | Description |
 |--------|---------|----|:-----------:|:---:|-------------|
-| [Code Review](docs/plugins/code-review.md) | 2.11.0 | `code-review` | ✓ | ✓ | Security, architecture and code-quality review with an adversarial challenger and cross-domain correlation; fix findings by ID (`/fix SEC-001`) or in bulk (`/fix-report`, `/fix-all`); `/overview` explains a branch to its reviewer: what changes, which rules must hold, which settings change them |
+| [Code Review](docs/plugins/code-review.md) | 2.12.1 | `code-review` | ✓ | ✓ | Security, architecture and code-quality review with an adversarial challenger and cross-domain correlation; fix findings by ID (`/fix SEC-001`) or in bulk (`/fix-report`, `/fix-all`); `/overview` explains a branch to its reviewer: what changes, which rules must hold, which settings change them |
 | [Commit](docs/plugins/commit.md) | 1.4.1 | `commit` | ✓ | ✓ | Conventional Commits messages; blocks direct `git commit`, force-push and protected-branch deletion, and asks before pushes to `main`/`master`, tags and other remotes |
 | [Security Pipeline](docs/plugins/security-pipeline.md) | 1.0.1 | `security-pipeline` | ✓ | — | `/setup` adds Semgrep SAST and TruffleHog secret-scanning steps to your CI; detects GitHub Actions, GitLab CI, Bitbucket and Azure DevOps |
 | [Web Auditor](docs/plugins/web-auditor.md) | 2.1.5 | `web-auditor` | ✓ | — | Audits a running website for security, SEO, performance and compliance; `--verify` adds cross-domain correlation and adversarial review |
 | [Frontend Developer](docs/plugins/frontend-developer.md) | 1.2.2 | `frontend-developer` | ✓ | ✓ | `developer` agent and `/develop` command for TypeScript + React: coding standards, TDD, Tailwind, Zustand, TanStack Query and Router, React Hook Form |
 | [PHP Developer](docs/plugins/php-developer.md) | 1.0.4 | `php-developer` | ✓ | ✓ | `developer` agent and `/develop` command for PHP: coding standards, TDD, Symfony, Doctrine ORM, DDD |
 | [Python Developer](docs/plugins/python-developer.md) | 3.0.5 | `python-developer` | ✓ | ✓ | `developer` agent and `/develop` command for Python: coding standards, TDD, FastAPI, SQLAlchemy, Pydantic, Django, DRF, Celery |
+| [Rust Developer](docs/plugins/rust-developer.md) | 1.0.0 | `rust-developer` | ✓ | ✓ | `developer` agent and `/develop` command for Rust: coding standards, TDD, Cargo, Tokio, Axum, SQLx, Serde, clap |
 | [QA](docs/plugins/qa.md) | 3.4.2 | `qa` | ✓ | ✓ | `/qa:run` tests your change in the browser, through APIs and stores, and in desktop apps, can fix the issues you approve and retests within fixed limits; reports use `QA-001` IDs |
-| [Delivery](docs/plugins/delivery.md) | 0.13.2 | `delivery` | ✓ | ✓ | Runs an approved plan task by task: each task goes to the developer agent that owns its files and is reviewed and committed; then Verification, QA on testable changes, a full code review and a change overview; a bug whose cause is unconfirmed goes through a debug run first, and you decide whether to fix it |
+| [Delivery](docs/plugins/delivery.md) | 0.14.0 | `delivery` | ✓ | ✓ | Runs an approved plan task by task: each task goes to the developer agent that owns its files and is reviewed and committed; then Verification, QA on testable changes, a full code review and a change overview; a bug whose cause is unconfirmed goes through a debug run first, and you decide whether to fix it |
 | [Plan Review](docs/plugins/plan-review.md) | 0.7.3 | `plan-review` | — | ✓ | A second model (`advisor`) reviews plans before approval. Blockers and failed reviews trigger another round, up to 2 rounds. Only the last round's text goes to approval, with open findings, warnings and later edits listed. Esc skips a running review |
 | [Superutils](docs/plugins/superutils.md) | 2.0.0 | `superutils` | ✓ | — | `/superutils:spec-review` runs a bounded triage pipeline on design specs: a lens panel, challengers for criticals and approve-gated fix batches |
 | [Simple Language](docs/plugins/simple-language.md) | 1.0.0 | `simple-language` | ✓ | — | Plain-language, scannable replies and documents, active from session start |

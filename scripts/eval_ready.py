@@ -19,7 +19,7 @@ from eval_evidence import load_evidence
 from eval_result import build_result
 from eval_select import (
     MODEL_DOCS, OMP_BASELINE_REQUIRED, ROLE_TARGETS, RULES, TRIALS, Change,
-    facets, has_probe, is_runtime_manifest, projected_input, recommended_models, select, target_id,
+    facets, has_probe, is_projected, projected_input, recommended_models, select, target_id,
 )
 from l0_replay import git_bytes, git_result, load_index, resolve_revision, revision_blobs, revision_tree_sha256
 
@@ -125,7 +125,7 @@ def identity(trial: str, tree: Revision) -> dict[str, str]:
         for path, entry in tree.entries.items():
             if pattern.fullmatch(path) is None:
                 continue
-            if trial in ("delivery-scenario", "debug-scenario") and is_runtime_manifest(path):
+            if is_projected(trial, path):
                 body = tree.read(path)
                 result[path] = (f"{entry.split()[0]} {sha256(projected_input(trial, path, body)).hexdigest()}"
                                 if body is not None else entry)

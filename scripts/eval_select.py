@@ -63,6 +63,13 @@ _PLAN_REVIEW = "omp/native/plan-review/extensions/plan-review.ts"
 _NATIVE_MANIFEST = "omp/native/plan-review/.omp-plugin/plugin.json"
 _DELIVERY_EXTENSION = "plugins-omp/delivery/extensions/delivery.ts"
 _MARKETPLACE = ".omp-plugin/marketplace.json"
+_REVIEW_MANIFEST = "plugins/code-review/.claude-plugin/plugin.json"
+# The Code Review eval turns the change overview off: its sessions list these instructions but never open them.
+_OVERVIEW_TEXTS = (
+    "plugins/code-review/agents/overview-reader.md",
+    "plugins/code-review/commands/overview.md",
+    "plugins/code-review/skills/overview-format/SKILL.md",
+)
 _MODEL_TRIAL_DISCLOSURE_PATHS = ("omp/overlay/code-review.json", "omp/preamble.md", "scripts/build_omp_edition.py")
 MODEL_DOCS = ("docs/oh-my-pi.md", "docs/plugins/plan-review.md")
 
@@ -81,6 +88,7 @@ _REVIEW = ("code-review-omp", "code-review")
 _MANIFEST_FILE = r"(?:\.omp-plugin/plugin|package)\.json"
 _OMP_MANIFEST = re.compile(rf"plugins-omp/[^/]+/{_MANIFEST_FILE}")
 _REVIEW_FILES = re.compile(rf"plugins-omp/code-review/(?!{_MANIFEST_FILE}$).+")
+# The plugins the maintainer's Delivery scenario installs; rust-developer joins when the scenario installs it.
 _DELIVERY_PLUGINS = ("delivery", "code-review", "commit", "python-developer", "frontend-developer", "php-developer")
 _COMPARE = "compare PASS: blocking rule, every case with its runs and current judgments, no metric past its A/A threshold"
 _ACCEPTANCE = "every required case passes its independent acceptance check in every repetition"
@@ -96,7 +104,7 @@ TRIALS: dict[str, Trial] = {
     ),
     "code-review-eval": Trial(
         "Code Review eval", "pr", True, "review", _COMPARE, "claude", False, False,
-        re.compile(r"plugins/code-review/(?!tests/).+"),
+        re.compile(r"plugins/code-review/(?!tests/|skills/overview-format/(?!SKILL\.md$)).+"),
     ),
     "plan-review-replay": Trial(
         "Plan Review replay", "pr", True, "control", "replay PASS on every recorded segment",
@@ -174,6 +182,14 @@ RULES: tuple[Rule, ...] = (
     Rule(
         "plan-review", re.compile(r"omp/native/plan-review/.+"),
         "The maintainer replays Plan Review changes and compares the reviewer when its inputs change.", (_REPLAY,), l0=True,
+    ),
+    Rule(
+        "overview", re.compile(rf"{'|'.join(map(re.escape, _OVERVIEW_TEXTS))}|plugins/code-review/skills/overview-format/.+"),
+        "The Code Review eval turns the change overview off, so only changed frontmatter selects it.", l0=True, covered=False,
+    ),
+    Rule(
+        "review-manifest", re.compile(re.escape(_REVIEW_MANIFEST)),
+        "A new version alone does not change what the Code Review eval loads.", l0=True,
     ),
     Rule(
         "code-review", re.compile(r"plugins/code-review/.+"),
@@ -264,6 +280,10 @@ RULES: tuple[Rule, ...] = (
         "No candidate trial directly exercises the commit instructions.", covered=False,
     ),
     Rule(
+        "rust-text", re.compile(r"plugins-omp/rust-developer/.+\.md"),
+        "The Delivery scenario does not install the Rust developer, so no candidate trial exercises its instructions.", covered=False,
+    ),
+    Rule(
         "omp-code", re.compile(r"plugins-omp/(?:code-review|qa|delivery)/.+"),
         "L0 controls check this generated support code.", l0=True,
     ),
@@ -273,7 +293,8 @@ RULES: tuple[Rule, ...] = (
     ),
     Rule(
         "omp-source", re.compile(r"omp/(?:overlay/[^/]+\.json|preamble\.md|remote-plugins\.json|claude-hooks/[^/]+|native/delivery/.+)"
-                                 r"|scripts/build_omp_edition\.py|plugins/(?:qa|commit|python-developer|frontend-developer|php-developer)/.+"),
+                                 r"|scripts/build_omp_edition\.py"
+                                 r"|plugins/(?:qa|commit|python-developer|frontend-developer|php-developer|rust-developer)/.+"),
         "L0 checks this OMP source and the generated files select any candidate trials.", l0=True,
     ),
     Rule(
@@ -309,10 +330,23 @@ def is_runtime_manifest(path: str) -> bool:
     return path in (_MARKETPLACE, _NATIVE_MANIFEST) or _OMP_MANIFEST.fullmatch(path) is not None
 
 
+def is_projected(trial: str, path: str) -> bool:
+    """Return whether only part of this file is an input of the trial."""
+    if trial == _CLAUDE_REVIEW[0]:
+        return path == _REVIEW_MANIFEST or path in _OVERVIEW_TEXTS
+    return trial in (_DELIVERY[0], _DEBUG[0]) and is_runtime_manifest(path)
+
+
+_FRONTMATTER = re.compile(rb"---[ \t]*\r?\n.*?^---[ \t]*\r?$", re.M | re.S)
+
+
 def projected_input(trial: str, path: str, data: bytes) -> bytes:
-    """Keep manifest fields that affect what the release runner installs or loads."""
-    if trial not in (_DELIVERY[0], _DEBUG[0]) or not is_runtime_manifest(path):
+    """Keep the frontmatter or manifest fields that affect what the trial's runner installs or loads."""
+    if not is_projected(trial, path):
         return data
+    if path in _OVERVIEW_TEXTS:
+        frontmatter = _FRONTMATTER.match(data)
+        return data if frontmatter is None else frontmatter.group()
 
     try:
         manifest = json.loads(data)
@@ -337,6 +371,8 @@ def projected_input(trial: str, path: str, data: bytes) -> bytes:
                 if trial == _DEBUG[0] or plugin["name"] in _DELIVERY_PLUGINS
             ],
         }
+    elif path == _REVIEW_MANIFEST:
+        manifest.pop("version", None)
     else:
         manifest.pop("description", None)
         if path.endswith("/plugin.json"):
@@ -503,7 +539,8 @@ def recommended_models(data: bytes | None) -> dict[str, str]:
 
 def has_probe(path: str) -> bool:
     """Return whether trial selection needs the before and after contents."""
-    return path in (_PLAN_REVIEW, _DELIVERY_EXTENSION, *MODEL_DOCS) or is_runtime_manifest(path)
+    return (path in (_PLAN_REVIEW, _DELIVERY_EXTENSION, *MODEL_DOCS) or is_runtime_manifest(path)
+            or is_projected(_CLAUDE_REVIEW[0], path))
 
 
 def target_id(target: Target) -> str:
@@ -538,10 +575,10 @@ def _model_targets(change: Change) -> set[Target]:
     return selected
 
 
-def _manifest_targets(change: Change) -> Iterator[Target]:
-    for target in (_DELIVERY, _DEBUG):
+def _projected_targets(change: Change) -> Iterator[Target]:
+    for target in (_CLAUDE_REVIEW, _DELIVERY, _DEBUG):
         inputs = TRIALS[target[0]].inputs
-        if inputs is None or inputs.fullmatch(change.path) is None:
+        if inputs is None or inputs.fullmatch(change.path) is None or not is_projected(target[0], change.path):
             continue
         before = None if change.before is None else projected_input(target[0], change.path, change.before)
         after = None if change.after is None else projected_input(target[0], change.path, change.after)
@@ -557,9 +594,8 @@ def _rule_targets(change: Change, rule: Rule, match: re.Match[str]) -> set[Targe
     if change.before == change.after:
         return selected
 
-    if is_runtime_manifest(change.path):
-        selected.update(_manifest_targets(change))
-    elif change.path in (_PLAN_REVIEW, _DELIVERY_EXTENSION):
+    selected.update(_projected_targets(change))
+    if change.path in (_PLAN_REVIEW, _DELIVERY_EXTENSION):
         before, after = facets(change.path, change.before), facets(change.path, change.after)
         if before.get("reviewer") != after.get("reviewer"):
             selected.add(_REVIEWERS)
@@ -659,7 +695,7 @@ def select(changes: list[Change]) -> dict:
     }
 
 
-CLAUDE_RULES_SHA256 = "6f918c0c44a11b4be88ea41128558e6130b5907653a7ed5554786a35a6b879a8"
+CLAUDE_RULES_SHA256 = "17694affb8547bac0ac0cacf8c7a8600c6e306ccac6cc887f04447efeb233f40"
 
 
 def claude_rules_sha256(text: str) -> str:

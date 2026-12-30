@@ -46,3 +46,13 @@ jobs:
 
       - name: Run the overview render tests
         run: python3 plugins/code-review/tests/test_overview_render.py
+
+      - name: Install zsh for the Rust detection tests
+        run: |
+          if ! command -v zsh >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y zsh
+          fi
+
+      - name: Run the Rust detection tests
+        run: bash plugins/code-review/tests/test_rust_detection.sh

@@ -141,8 +141,12 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
 .lane-label, .t-label { font-size: 11px; fill: var(--t3); }
 .lane-label { text-transform: uppercase; letter-spacing: .08em; }
 .box { fill: var(--card); stroke: var(--l3); }
-.box.new { fill: var(--ok-soft); stroke: var(--ok); }
-.box.changed { fill: var(--warn-soft); stroke: var(--warn); }
+/* New and changed must differ for a reader who cannot tell green from amber: blue against amber, and stripes. */
+.box.new { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 2; }
+.box.changed { fill: url(#overview-changed-stripes); stroke: var(--warn); }
+.changed-fill { fill: var(--warn); fill-opacity: .03; }
+.changed-stripe { fill: var(--warn); fill-opacity: .12; }
+.patterns { position: absolute; width: 0; height: 0; }
 .box.removed { fill: var(--bad-soft); stroke: var(--bad); stroke-dasharray: 4 3; }
 .box.ext { fill: none; stroke: var(--t4); stroke-dasharray: 4 3; }
 .group { fill: none; stroke: var(--l3); stroke-dasharray: 4 3; }
@@ -169,5 +173,6 @@ figcaption { margin-top: 4px; color: var(--t3); font-size: 11px; }
 </head>
 <body>
 {{BODY}}
+<svg class="patterns" aria-hidden="true"><defs><pattern id="overview-changed-stripes" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect class="changed-fill" width="8" height="8"/><rect class="changed-stripe" width="3" height="8"/></pattern></defs></svg>
 </body>
 </html>

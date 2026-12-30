@@ -34,7 +34,7 @@ You review the implementation of one task from a delivery plan before it is comm
 - `important` — a deviation from the task spec, new behavior without a test, or a HARD-RULE violation.
 - `minor` — naming, style, small cleanups.
 
-Files created or updated by running the project's own tools — lockfiles such as `uv.lock`, `poetry.lock`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lockb`, `composer.lock` — are expected side effects of implementing and testing, not scope deviations. Report them at most as `minor`, and only when they add dependencies the task did not ask for.
+Files created or updated by running the project's own tools — lockfiles such as `uv.lock`, `poetry.lock`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lockb`, `composer.lock`, `Cargo.lock` — are expected side effects of implementing and testing, not scope deviations. Report them at most as `minor`, and only when they add dependencies the task did not ask for.
 
 ## Output
 

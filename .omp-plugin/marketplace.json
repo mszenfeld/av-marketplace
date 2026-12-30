@@ -12,7 +12,7 @@
       "name": "code-review",
       "source": "./code-review",
       "description": "Perform comprehensive code review for security, performance, and architecture. Save reviews to file, fix issues via /fix-report (paginated) or /fix-all (bulk, then offers to resolve needs-decision findings, optional severity floor). Persist PR review feedback via /analyze-feedback. Optional verification phase for cross-analysis and adversarial review. Composite findings group symptoms with one cause and are fixed as one unit. Explain a branch to its reviewer with /overview: what changes, which rules must hold and which settings change them, as a self-contained HTML file and a PR description section.",
-      "version": "2.11.0",
+      "version": "2.12.1",
       "category": "development"
     },
     {
@@ -26,7 +26,7 @@
       "name": "delivery",
       "source": "./delivery",
       "description": "Delivers approved plan-mode plans: each task goes to the developer agent that owns its files, is reviewed and committed, then the plan's verification, QA when the change is testable, the full code review run and a change overview for the reviewer. A bug whose cause is not yet confirmed goes through a debug run first: evidence, a reproduction and tested hypotheses, then a fix only if you choose it.",
-      "version": "0.13.2",
+      "version": "0.14.0",
       "category": "development"
     },
     {
@@ -63,6 +63,13 @@
       "description": "Automated QA testing plugin — /qa:run bootstraps project config with stores and users, reuses or generates a reviewed plan, and runs a bounded FE/BE test→fix→retest loop with batch fix approval by default. Testers register accounts; a configured cleanup recipe removes them at teardown. /qa:create-plan supports plan review before execution. Reports compatible with code-review. DESKTOP scenarios test desktop apps headless in the background through separately installed desktop driver plugins.",
       "version": "3.4.2",
       "category": "testing"
+    },
+    {
+      "name": "rust-developer",
+      "source": "./rust-developer",
+      "description": "Enforces Rust best practices, coding standards, TDD workflow, and modern tooling for backend services and command-line tools (Tokio, Axum, SQLx, Serde, clap)",
+      "version": "1.0.0",
+      "category": "development"
     }
   ]
 }
