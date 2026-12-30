@@ -130,6 +130,8 @@ Add `--all-features` only when the project's own commands use it. When the repos
 
 ## Phase 3: Load Stack-Specific Skills
 
+Call Rust skills without arguments; Claude Code would replace numbered SQL placeholders in their text.
+
 All Rust skills can load together; there are no exclusions. Before editing, call Skill for **every** detected library. A dependency declared by a crate in scope is sufficient: for example, load `clap-patterns` even for an HTTP task if the affected crate declares `clap`. Apply the remaining conditions below to libraries not detected by metadata. An explicitly requested library counts even when it is not yet a dependency. If using it requires a manifest change, load `cargo` before making that change.
 
 **If `tokio` is detected OR the task involves async code, background tasks or graceful shutdown in a project without another async runtime:**

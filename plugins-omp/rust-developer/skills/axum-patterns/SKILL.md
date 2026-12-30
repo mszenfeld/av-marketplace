@@ -19,7 +19,7 @@ These rules are NON-NEGOTIABLE. Violating any of them is a bug.
 - NEVER return a database row or domain type as the response body when it has fields the client must not see — use a response struct
 - ALWAYS build the application in a function that returns `Router`, so tests can call it without a socket
 - NEVER use `CorsLayer::permissive()` or `very_permissive()` in production, and ALWAYS read allowed origins from configuration
-- ALWAYS serve with graceful shutdown and a request timeout
+- ALWAYS set a request timeout, a header read timeout for untrusted clients, and a deadline for graceful shutdown
 - NEVER raise or disable the 2 MB default body limit for the whole application — change it on the route that needs it
 </HARD-RULES>
 
@@ -172,9 +172,16 @@ impl IntoResponse for AppError {
 
 ## Serving and Shutdown
 
-Bind a configured address and drain connections on Ctrl+C or SIGTERM.
-`TimeoutLayer::with_status_code` (`tower-http` feature `timeout`) returns an
-HTTP response with the configured status on timeout, not a Tower error.
+Bind a configured address and drain connections on Ctrl+C or SIGTERM, up
+to a configured deadline. `TimeoutLayer::with_status_code` (`tower-http`
+feature `timeout`) returns an HTTP response with the configured status on
+timeout, not a Tower error. It runs only after the request headers have
+been parsed, so it cannot enforce a header read timeout.
+
+For untrusted traffic, use the `axum::serve` example behind a reverse
+proxy that enforces a header read timeout and cannot be bypassed. To serve
+that traffic directly, use a `hyper-util` server loop and configure its
+HTTP/1 builder with `http1().timer(TokioTimer::new()).header_read_timeout(...)`.
 
 ```rust
 use axum::{Router, http::StatusCode};
@@ -182,7 +189,12 @@ use std::{io, net::SocketAddr, time::Duration};
 use tokio::{net::TcpListener, signal};
 use tower_http::timeout::TimeoutLayer;
 
-async fn serve(app: Router, address: SocketAddr, request_timeout: Duration) -> io::Result<()> {
+async fn serve(
+    app: Router,
+    address: SocketAddr,
+    request_timeout: Duration,
+    drain_timeout: Duration,
+) -> io::Result<()> {
     #[cfg(unix)]
     let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
     let ctrl_c = async {
@@ -205,11 +217,29 @@ async fn serve(app: Router, address: SocketAddr, request_timeout: Duration) -> i
         StatusCode::REQUEST_TIMEOUT,
         request_timeout,
     ));
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await
+    let (draining, drain_started) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        shutdown.await;
+        // The receiver is gone only when we are no longer waiting for the server.
+        let _ = draining.send(());
+    });
+    let drain_deadline = async move {
+        // If the signal task exits without sending, Axum also begins shutdown.
+        let _ = drain_started.await;
+        tokio::time::sleep(drain_timeout).await;
+    };
+    tokio::select! {
+        result = std::future::IntoFuture::into_future(server) => result,
+        () = drain_deadline => {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "connections did not drain"))
+        }
+    }
 }
 ```
+
+If the drain deadline expires, let the `TimedOut` error reach the process
+entry point so the runtime shuts down. Dropping the server future alone
+does not stop Axum's spawned connection tasks.
 
 A request timeout does not stop detached work or bound an already returned
 streaming body. Give downstream calls and background workers their own

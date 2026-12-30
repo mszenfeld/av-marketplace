@@ -13,7 +13,7 @@ These rules are NON-NEGOTIABLE. Violating any of them is a bug.
 - ALWAYS keep `main` thin: parse, call a `run` function that returns a `Result`, map the error to an exit code
 - NEVER call `std::process::exit` outside `main` — it skips destructors
 - ALWAYS let clap validate values with typed fields, `ValueEnum` and `value_parser` — NEVER accept a `String` and parse it later
-- NEVER accept a secret as a command-line argument — read it from an environment variable (with `hide_env_values = true`), a file or standard input
+- NEVER accept a secret as a command-line argument — read it outside clap from an environment variable, or from a file or standard input
 - ALWAYS express relations between arguments with `conflicts_with`, `requires` or an `ArgGroup`, not with checks after parsing
 - NEVER give a `bool` flag a default of `true` — name the flag after the non-default behavior
 - ALWAYS write results to stdout and diagnostics to stderr

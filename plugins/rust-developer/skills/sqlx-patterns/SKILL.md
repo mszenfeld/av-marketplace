@@ -1,7 +1,7 @@
 ---
 name: sqlx-patterns
 description: Enforces SQLx patterns for checked queries, bind parameters, transactions, connection pools, migrations and database tests. Activates when working with SQLx queries, repositories, or migrations.
-allowed-tools: Read, Grep, Glob, Bash(cargo:*), Bash(sqlx:*), Bash(make:*), Bash(just:*)
+allowed-tools: Read, Grep, Glob, Bash(cargo:*), Bash(sqlx migrate add:*), Bash(sqlx migrate info:*), Bash(sqlx migrate run:*), Bash(make:*), Bash(just:*)
 ---
 
 # SQLx Patterns
@@ -32,10 +32,20 @@ Select features by purpose, rather than enabling every backend:
 | Feature | Use it for |
 | --- | --- |
 | `runtime-tokio` | Running SQLx on Tokio |
-| One `tls-*`, such as `tls-rustls-ring-native-roots` | TLS for a network database; SQLite does not need it |
+| One `tls-*`, such as `tls-rustls-ring-native-roots` | Enables TLS support; SQLite does not need it |
 | `postgres`, `mysql`, or `sqlite` | The database driver the application uses |
 | `macros` | Checked query macros and `#[sqlx::test]` |
 | `migrate` | Running migrations and provisioning test databases |
+
+A `tls-*` feature makes TLS available but does not enforce it. The default
+modes (`Prefer` for PostgreSQL and `Preferred` for MySQL) can fall back to
+plaintext. For connections over the network, require TLS and verify the
+server certificate and hostname in the database URL or connect options:
+
+- PostgreSQL: `sslmode=verify-full` or `ssl_mode(PgSslMode::VerifyFull)`.
+  For a private CA, supply its certificate with `sslrootcert` or `ssl_root_cert`.
+- MySQL: `ssl-mode=VERIFY_IDENTITY` or `ssl_mode(MySqlSslMode::VerifyIdentity)`.
+  For a private CA, supply its certificate with `ssl-ca` or `ssl_ca`.
 
 Use the project's existing dependencies and TLS policy. Read the database URL
 from configuration without dumping it in logs. A checked query needs either a

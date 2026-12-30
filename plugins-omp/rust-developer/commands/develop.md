@@ -83,6 +83,8 @@ Rust code can only use crates its manifest declares, so no import scan is needed
 
 ## Step 3: Load Context-Specific Skills
 
+Call Rust skills without arguments; Claude Code would replace numbered SQL placeholders in their text.
+
 **First load TDD for every task, before loading any library skills:**
 
 ```

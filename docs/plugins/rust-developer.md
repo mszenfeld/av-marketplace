@@ -44,7 +44,7 @@ Implements features, fixes bugs, and refactors Rust code. Use this agent when de
 | `serde-patterns` | `serde` dependency or serialization task | Data formats, configuration, and validation |
 | `clap-patterns` | `clap` dependency or clap task | Argument parsing, validation, and CLI tests |
 
-In a workspace, library skills load for the crates the task changes, not for every crate.
+In a workspace, library skills load for the crates the task changes, not for every crate. When the task names no crate, they load for the dependencies of every crate found.
 The library skills are checked against Tokio 1.55, Axum 0.8, SQLx 0.9, Serde 1.0 and clap 4.6; for other versions the agent follows the version in Cargo.lock.
 
 ## Workflow

@@ -1,5 +1,5 @@
 ---
-allowed-tools: Read, Grep, Glob, Bash(cargo:*), Bash(rustc:*), Bash(rustfmt:*), Bash(sqlx:*), Bash(make:*), Bash(just:*), Bash(git:*)
+allowed-tools: Read, Grep, Glob, Bash(cargo:*), Bash(rustc:*), Bash(rustfmt:*), Bash(sqlx migrate add:*), Bash(sqlx migrate info:*), Bash(sqlx migrate run:*), Bash(make:*), Bash(just:*), Bash(git:*)
 description: Rust development workflow enforcing coding standards, TDD, and stack-specific patterns. Loads the right skills automatically (Tokio, Axum, SQLx, Serde, clap).
 argument-hint: <task description>
 ---
@@ -67,6 +67,8 @@ Rust code can only use crates its manifest declares, so no import scan is needed
 ---
 
 ## Step 3: Load Context-Specific Skills
+
+Call Rust skills without arguments; Claude Code would replace numbered SQL placeholders in their text.
 
 **First load TDD for every task, before loading any library skills:**
 
