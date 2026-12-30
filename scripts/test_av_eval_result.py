@@ -273,6 +273,47 @@ class BaselineCandidateTests(unittest.TestCase):
         self.assertEqual((unit["outcome"], unit["exhausted"], unit["disqualified"]), ("unknown", True, False))
         self.assertEqual(unit["execution"], plan["execution"])
 
+    def _retried_candidate(self, *, answered: bool = False, status: str = "error") -> dict:
+        """A first attempt recorded without an answer from its role, then a completed retry."""
+        catalog, profile, plan = tester_execution_inputs()
+        settings = plan["experiments"]["candidate"]["profile"]
+        frozen = freeze(catalog, profile, plan, STAMP)
+        records = []
+        for run_id, start, silent in (("first", 1, not answered), ("second", 4, False)):
+            raw = telemetry(settings, proc(agent="tester"))
+            raw["processes"][0]["agent"] = "qa:fe-tester"
+            raw["execution_mode"] = "automated"
+            if silent:
+                raw["responses"].clear()
+            records.append(audited_record(
+                self.root, frozen, {"stage": "candidate", "arm": "candidate", "repetition_ids": ["1"]},
+                {"run_id": run_id}, start=start, raw=raw,
+            ))
+        first, second = records
+        first.update(execution_status=status, visible_at=None)
+        first["observed"]["roles"][0]["actual_models"] = []
+        for proof in ("output", "judgment"):
+            del first["evidence"][proof]
+        second["retry_of"] = first["attempt_id"]
+        return build_candidate(audit_bundle(self.root, frozen, records), self.roots)
+
+    def test_an_attempt_that_ended_before_any_answer_leaves_no_gap_after_a_retry(self) -> None:
+        for status in ("error", "timeout", "limit"):
+            with self.subTest(status=status):
+                candidate = self._retried_candidate(status=status)
+                unit, = candidate["units"]
+                self.assertEqual(candidate["gaps"], [])
+                self.assertEqual(
+                    (unit["outcome"], unit["unfinished"], unit["attempt_count"], unit["disqualified"]),
+                    ("success", True, 2, False),
+                )
+
+    def test_an_audited_answer_missing_from_the_model_history_stays_a_gap(self) -> None:
+        candidate = self._retried_candidate(answered=True)
+        self.assertEqual(
+            [(gap["code"], gap["field"]) for gap in candidate["gaps"]], [("missing_field", "actual_models")]
+        )
+
     def test_single_arm_requires_consent_and_a_limit_before_any_grant(self) -> None:
         catalog, metrics, plan, budget, tariff = single_arm_documents()
         frozen = freeze(catalog, metrics, plan, STAMP)

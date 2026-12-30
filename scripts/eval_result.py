@@ -46,6 +46,18 @@ def _matrix(plan: dict) -> dict:
     }
 
 
+_NO_MODEL_HISTORY = {"code": "missing_field", "field": "actual_models"}
+
+
+def _nobody_answered(row: dict, checked: dict) -> bool:
+    """Whether the audit confirms that every role without a model history gave no answer."""
+    unanswered = {d["field"] for d in checked["deviations"] if d["code"] == "missing_response"}
+    return _NO_MODEL_HISTORY in row["issues"] and all(
+        role["actual_models"] or f"uses.{role['role']}" in unanswered
+        for role in row["observed"]["roles"]
+    )
+
+
 def _check_audit(
     row: dict, experiment: dict, roots: dict[str, Path], execution: dict | None,
 ) -> None:
@@ -84,6 +96,8 @@ def _check_audit(
         row["experiment_deviations"] = deviations
         row["attempt_verdict"] = "disqualified"
         row["issues"].append({"code": "experiment_deviation", "field": "evidence.audit"})
+    elif not completed and _nobody_answered(row, checked):
+        row["issues"].remove(_NO_MODEL_HISTORY)
 
 
 def _check_attempt(
