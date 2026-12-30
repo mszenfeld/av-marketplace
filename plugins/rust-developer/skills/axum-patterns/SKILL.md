@@ -60,7 +60,7 @@ application's existing verifier rather than trusting a client-supplied identity.
 ```rust
 use axum::{
     extract::FromRequestParts,
-    http::{header, request::Parts, StatusCode},
+    http::{StatusCode, header, request::Parts},
 };
 
 #[derive(Clone)]
@@ -81,12 +81,17 @@ impl FromRequestParts<AppState> for CurrentUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        parts.headers.get(header::AUTHORIZATION)
+        parts
+            .headers
+            .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok()) // Malformed headers are invalid credentials.
             .and_then(|value| value.split_once(' '))
             .filter(|(scheme, token)| scheme.eq_ignore_ascii_case("bearer") && !token.is_empty())
             .and_then(|(_, token)| (state.verify_bearer)(token))
-            .ok_or((StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")]))
+            .ok_or((
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Bearer")],
+            ))
     }
 }
 ```
@@ -117,7 +122,11 @@ SQL values, and error source chains out of responses. With `anyhow::Error`,
 `%error` logs only the outermost context; `{error:#}` includes the causes.
 
 ```rust
-use axum::{http::StatusCode, response::{IntoResponse, Response}, Json};
+use axum::{
+    Json,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use serde::Serialize;
 
 #[derive(Debug)]
@@ -168,8 +177,8 @@ Bind a configured address and drain connections on Ctrl+C or SIGTERM.
 HTTP response with the configured status on timeout, not a Tower error.
 
 ```rust
+use axum::{Router, http::StatusCode};
 use std::{io, net::SocketAddr, time::Duration};
-use axum::{http::StatusCode, Router};
 use tokio::{net::TcpListener, signal};
 use tower_http::timeout::TimeoutLayer;
 
@@ -192,8 +201,13 @@ async fn serve(app: Router, address: SocketAddr, request_timeout: Duration) -> i
     let shutdown = ctrl_c;
 
     let listener = TcpListener::bind(address).await?;
-    let app = app.layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, request_timeout));
-    axum::serve(listener, app).with_graceful_shutdown(shutdown).await
+    let app = app.layer(TimeoutLayer::with_status_code(
+        StatusCode::REQUEST_TIMEOUT,
+        request_timeout,
+    ));
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
 }
 ```
 
@@ -208,12 +222,15 @@ Collect the body with `http_body_util::BodyExt`; assert status and public
 fields. Use the real database in separate tests for SQL behavior.
 
 ```rust
-use std::sync::{Arc, Mutex};
 use axum::{
-    extract::State, http::StatusCode, response::{IntoResponse, Response},
-    routing::post, Json, Router,
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::post,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct Orders(Mutex<Vec<u32>>);
@@ -233,12 +250,19 @@ impl Orders {
 struct AppState(Arc<Orders>);
 
 #[derive(Deserialize)]
-struct CreateOrder { quantity: u32 }
+struct CreateOrder {
+    quantity: u32,
+}
 
 #[derive(Serialize)]
-struct CreatedOrder { id: usize }
+struct CreatedOrder {
+    id: usize,
+}
 
-enum OrderError { InvalidQuantity, Unavailable }
+enum OrderError {
+    InvalidQuantity,
+    Unavailable,
+}
 struct AppError(OrderError);
 
 impl IntoResponse for AppError {
@@ -262,12 +286,17 @@ async fn create_order(
 }
 
 fn app(state: AppState) -> Router {
-    Router::new().route("/orders", post(create_order)).with_state(state)
+    Router::new()
+        .route("/orders", post(create_order))
+        .with_state(state)
 }
 
 #[tokio::test]
 async fn returns_created_order() -> anyhow::Result<()> {
-    use axum::{body::Body, http::{header, Request}};
+    use axum::{
+        body::Body,
+        http::{Request, header},
+    };
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
@@ -277,7 +306,10 @@ async fn returns_created_order() -> anyhow::Result<()> {
     let response = app(AppState::default()).oneshot(request).await?;
     assert_eq!(response.status(), StatusCode::CREATED);
     let bytes = response.into_body().collect().await?.to_bytes();
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes)?, serde_json::json!({"id": 1}));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes)?,
+        serde_json::json!({"id": 1})
+    );
     Ok(())
 }
 ```

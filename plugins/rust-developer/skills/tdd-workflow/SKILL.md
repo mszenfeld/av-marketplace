@@ -84,20 +84,30 @@ mod tests {
 
     impl FakeOrders {
         fn insert(&self, order: Order) {
-            self.0.lock().expect("test orders lock poisoned").insert(order.id, order);
+            self.0
+                .lock()
+                .expect("test orders lock poisoned")
+                .insert(order.id, order);
         }
     }
 
     impl OrderRepository for FakeOrders {
         fn find(&self, id: u64) -> Option<Order> {
-            self.0.lock().expect("test orders lock poisoned").get(&id).copied()
+            self.0
+                .lock()
+                .expect("test orders lock poisoned")
+                .get(&id)
+                .copied()
         }
     }
 
     #[test]
     fn finds_saved_order() {
         let repo = FakeOrders::default();
-        let order = Order { id: 17, total_cents: 2_500 };
+        let order = Order {
+            id: 17,
+            total_cents: 2_500,
+        };
         repo.insert(order);
         assert_eq!(find_order(&repo, 17), Ok(order));
     }
@@ -105,7 +115,10 @@ mod tests {
     #[test]
     fn reports_missing_order() {
         let repo = FakeOrders::default();
-        repo.insert(Order { id: 17, total_cents: 2_500 });
+        repo.insert(Order {
+            id: 17,
+            total_cents: 2_500,
+        });
         assert_eq!(find_order(&repo, 18), Err(OrderError::NotFound(18)));
     }
 }
@@ -132,7 +145,10 @@ Tokio tests using `start_paused = true` need its `test-util` feature as well as 
 ```rust
 use std::time::Duration;
 use thiserror::Error;
-use tokio::{sync::oneshot, time::{error::Elapsed, timeout}};
+use tokio::{
+    sync::oneshot,
+    time::{error::Elapsed, timeout},
+};
 
 #[derive(Debug, Error)]
 pub enum ReceiveError {

@@ -118,7 +118,8 @@ async fn list_order_ids(pool: &PgPool, account_id: i64, sort: Sort) -> Result<Ve
         Sort::Title => "title",
     };
     let mut query = QueryBuilder::<Postgres>::new("SELECT id FROM orders WHERE account_id = ");
-    query.push_bind(account_id)
+    query
+        .push_bind(account_id)
         .push(" ORDER BY ")
         .push(column)
         .push(", id LIMIT ")
