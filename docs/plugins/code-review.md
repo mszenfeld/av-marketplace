@@ -2,7 +2,7 @@
 
 Security, architecture, and code quality analysis for your codebase.
 
-**Version:** 2.11.1
+**Version:** 2.12.1
 
 ## Commands
 
@@ -491,12 +491,12 @@ The skill ships `overview.py`: `scope` gathers the changes and evidence, `paths`
 
 **Skill:** `developer-plugins-integration`
 
-Automatically detects installed developer plugins (python-developer, frontend-developer, php-developer) and the project's tech stack, then loads relevant skills for enhanced code review and fix workflows.
+Automatically detects installed developer plugins (python-developer, frontend-developer, php-developer, rust-developer) and the project's tech stack, then loads relevant skills for enhanced code review and fix workflows.
 
 **How it works:**
-1. Detects if python-developer, frontend-developer, and/or php-developer plugins are installed
-2. Scans project config files (pyproject.toml, package.json, composer.json, etc.) to identify the tech stack
-3. Maps detected stack to relevant developer skills (coding standards, framework patterns — including Django, Celery, Symfony, Doctrine, etc.)
+1. Checks which developer plugins are installed: python-developer, frontend-developer, php-developer, and rust-developer
+2. Scans project config files (`pyproject.toml`, `package.json`, `composer.json`, `Cargo.toml`, etc.) to identify the tech stack
+3. Maps the detected stack to relevant developer skills, including coding standards and patterns for Django, Celery, Symfony, Doctrine, Tokio, Axum, SQLx, Serde, and clap
 4. Passes skills to review auditors and fix commands for stack-aware analysis
 
 **Used by:**
@@ -661,7 +661,7 @@ Each auto-accepted finding is listed under **Auto-accepted** in the run summary,
 <a id="upgrade-notes"></a>
 ## Upgrade Notes
 
-**`code-review` 2.11.1 makes new and changed parts of overview diagrams distinguishable without telling green from amber.** New parts are now blue with a thicker outline instead of green. Changed parts stay amber and get diagonal stripes. An overview written earlier keeps its old colors; run `/overview` again to redraw it.
+**`code-review` 2.12.1 makes new and changed parts of overview diagrams distinguishable without telling green from amber.** New parts are now blue with a thicker outline instead of green. Changed parts stay amber and get diagonal stripes. An overview written earlier keeps its old colors; run `/overview` again to redraw it.
 
 **`code-review` 2.11.0 writes the change overview once as Overview JSON v1 and renders the HTML and the PR section from it.** `pullRequest` supplies English prose when the overview is in another language, and `terms` supplies inline definitions. Use `figure` to copy a screenshot into the set. The five report lines are unchanged. Two changes can stop an overview that 2.10.0 wrote, and each ends with `Overview: not created (<reason>)`. The helper now refuses a `docs/reviews/overviews/.gitignore` that differs from the generated catch-all, with the reason `docs/reviews/overviews/.gitignore must match the generated catch-all ignore file`, where 2.10.0 left an existing file alone; delete a custom one and the helper recreates it. A scope that Overview JSON v1 cannot represent, for example with the reason `only review artifacts changed` or `more than 1000 uncommitted paths`, now stops before anything is written, where 2.10.0 went on to write the overview. `overview_render.py check` replaces `overview.py check`. Its credential screen covers the HTML, the PR Markdown and the SVG figures, with candidates from added lines of the cited revision and from nonignored untracked text files, plans, review reports and QA reports included, and none from `docs/reviews/overviews/`.
 

@@ -332,6 +332,7 @@ The code-review plugin automatically integrates with installed developer plugins
 - **python-developer** — Python coding standards, TDD patterns, FastAPI/SQLAlchemy/Pydantic conventions
 - **frontend-developer** — TypeScript/React standards, TDD patterns, Tailwind/Zustand/TanStack conventions
 - **php-developer** — PHP coding standards, TDD patterns, Symfony/Doctrine/DDD conventions
+- **rust-developer** — Rust coding standards, TDD patterns, Cargo, Tokio/Axum/SQLx/Serde/clap conventions
 
 ### How it works
 
@@ -350,7 +351,7 @@ To integrate a new developer plugin (e.g., `go-developer`):
    - Add detection logic for the new stack (e.g., `go.mod` for Go)
    - Add framework sub-detection (e.g., Gin, Echo)
    - Add skill mapping table for the new plugin
-2. No changes needed to review.md, fix.md, or agent files — they already delegate to the skill
+2. Add the stack's checks to `plugins/code-review/agents/code-quality-auditor.md` (Step 6) and `plugins/code-review/agents/security-auditor.md` (Step 5). The security auditor has no Skill tool, so it applies only the checks in its own text. No changes needed to `review.md` or `fix.md`.
 
 ## External Plugins (MCP Servers)
 

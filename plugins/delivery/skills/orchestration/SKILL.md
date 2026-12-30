@@ -187,7 +187,7 @@ Mark `Change overview` completed. When `REVIEW_FIXES` is `uncommitted`, end with
 
 ## Task loop
 
-Inputs: `N`, `TASK_BLOCK`, `AGENT`, `PLAN_PATH`, `BRANCH`. `PLUGIN` is the part of `AGENT` before `:` when `AGENT` is a developer agent (`python-developer`, `frontend-developer`, `php-developer`), otherwise `none`.
+Inputs: `N`, `TASK_BLOCK`, `AGENT`, `PLAN_PATH`, `BRANCH`. `PLUGIN` is the part of `AGENT` before `:` when `AGENT` is a developer agent (`python-developer`, `frontend-developer`, `php-developer`, `rust-developer`), otherwise `none`.
 
 Every dispatch below is one Agent tool call in the foreground: `subagent_type` is the agent, `description` is `Task <N>: implement`, `Task <N>: review` or `Task <N>: fix`, and `prompt` is this line, a blank line, then the template:
 

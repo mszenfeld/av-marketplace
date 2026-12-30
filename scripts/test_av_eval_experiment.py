@@ -421,6 +421,7 @@ class AuditTest(unittest.TestCase):
             ("code_review", "code_review", False),
             ("plan", "plan", True),
             ("executor", "python-developer:developer", True),
+            ("executor", "rust-developer:developer", True),
         ):
             with self.subTest(agent=agent, resumed=resumed):
                 data = telemetry(settings, proc(agent=binding, resumed=resumed))

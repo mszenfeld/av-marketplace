@@ -79,6 +79,7 @@ _AGENT_ROLES = {
     "python-developer:developer": "executor",
     "frontend-developer:developer": "executor",
     "php-developer:developer": "executor",
+    "rust-developer:developer": "executor",
 }
 _KNOWN_ROLES = {
     "default", "smol", "slow", "commit", "judge", *_AGENT_ROLES, *_AGENT_ROLES.values(),

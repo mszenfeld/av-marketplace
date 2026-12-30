@@ -553,7 +553,7 @@ block at their stage.
 | `code-review-eval` | Merge and release | `plugins/code-review/` except `tests/`. The maintainer's Claude Code comparison must pass. |
 | `plan-review-replay` | Merge and release | `omp/native/plan-review/` except `tests/`, or a changed `advisor` recommendation. Replay must pass on every recorded segment. |
 | `plan-review-reviewers` | Merge and release | Changed reviewer prompt, arguments, timeout or reviewer invocation, or a changed `advisor` recommendation. The OMP reviewer comparison must pass. |
-| `delivery-scenario` | Release | Changes to Delivery and developer instructions, orchestration, runtime manifests or the relevant model recommendations. Every required case and repetition must pass its independent acceptance check. |
+| `delivery-scenario` | Release | Changes to Delivery and developer instructions, orchestration, runtime manifests or the relevant model recommendations. Every required case and repetition must pass its independent acceptance check. The scenario installs the Python, Frontend and PHP Developers. Rust Developer instructions select only `l0`, and their generated text appears under **No evaluator**. |
 | `debug-scenario` | Release | Changes to debug instructions, Delivery's plan format, runtime manifests or the relevant model recommendations. Every required case and repetition must pass its independent acceptance check. |
 | `qa-scenario` | Never | QA instructions or model recommendations for the affected QA roles. Every required case and repetition must pass its independent acceptance check. |
 | `planning-scenario` | Never | Changed planning prompts or `plan` recommendation. Every required case and repetition must pass its independent acceptance check. |

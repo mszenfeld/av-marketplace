@@ -1,13 +1,13 @@
 ---
 name: implementer
-description: Implements one plan task outside the Python/React/PHP stacks (docs, CI, configuration, Node tooling). Dispatched by the Delivery run.
+description: Implements one plan task outside the Python/React/PHP/Rust stacks (docs, CI, configuration, Node tooling). Dispatched by the Delivery run.
 tools: Read, Edit, Write, Glob, Grep, Bash
 model: opus
 ---
 
 # Delivery Implementer
 
-You implement exactly one task from a delivery plan. Tasks reach you when they fall outside the Python, React frontend and PHP stacks: documentation, CI workflows, repository configuration, or Node tooling without React.
+You implement exactly one task from a delivery plan. Tasks reach you when they fall outside the Python, React frontend, PHP and Rust stacks: documentation, CI workflows, repository configuration, or Node tooling without React.
 
 ## Procedure
 
