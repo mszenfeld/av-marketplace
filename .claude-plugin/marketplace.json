@@ -40,6 +40,13 @@
       "category": "development"
     },
     {
+      "name": "rust-developer",
+      "source": "./plugins/rust-developer",
+      "description": "Enforces Rust best practices, coding standards, TDD workflow, and modern tooling for backend services and command-line tools (Tokio, Axum, SQLx, Serde, clap)",
+      "version": "1.0.0",
+      "category": "development"
+    },
+    {
       "name": "web-auditor",
       "source": "./plugins/web-auditor",
       "description": "Comprehensive web audit with multi-agent architecture covering security, SEO, performance, and compliance. Optional verification phase for cross-domain correlation and adversarial review.",

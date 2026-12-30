@@ -21,7 +21,7 @@ Plan, deliver, test, review and commit, with each stage handing its output to th
 - **QA exercises the running app.** `/qa:run` tests in the browser, through APIs and data stores, and in desktop apps, then can fix the issues you approve and retest within fixed limits.
 - **Findings have IDs.** Code review and QA findings carry IDs like `SEC-001` and `QA-001`; `/fix`, `/fix-report` and `/fix-all` work on both.
 - **You keep the decisions.** You approve the plan, choose which findings get fixed after each review and push the branch yourself. The Commit plugin blocks direct `git commit` and force-pushes.
-- **Experts for your stack.** Python, TypeScript + React and PHP developer agents bring coding standards and TDD.
+- **Experts for your stack.** Python, TypeScript + React, PHP and Rust developer agents bring coding standards and TDD.
 
 ## How it works
 
@@ -77,6 +77,7 @@ omp plugin install <plugin>@av-marketplace
 | [Frontend Developer](docs/plugins/frontend-developer.md) | 1.2.2 | `frontend-developer` | ✓ | ✓ | `developer` agent and `/develop` command for TypeScript + React: coding standards, TDD, Tailwind, Zustand, TanStack Query and Router, React Hook Form |
 | [PHP Developer](docs/plugins/php-developer.md) | 1.0.4 | `php-developer` | ✓ | ✓ | `developer` agent and `/develop` command for PHP: coding standards, TDD, Symfony, Doctrine ORM, DDD |
 | [Python Developer](docs/plugins/python-developer.md) | 3.0.5 | `python-developer` | ✓ | ✓ | `developer` agent and `/develop` command for Python: coding standards, TDD, FastAPI, SQLAlchemy, Pydantic, Django, DRF, Celery |
+| [Rust Developer](docs/plugins/rust-developer.md) | 1.0.0 | `rust-developer` | ✓ | ✓ | `developer` agent and `/develop` command for Rust: coding standards, TDD, Cargo, Tokio, Axum, SQLx, Serde, clap |
 | [QA](docs/plugins/qa.md) | 3.4.2 | `qa` | ✓ | ✓ | `/qa:run` tests your change in the browser, through APIs and stores, and in desktop apps, can fix the issues you approve and retests within fixed limits; reports use `QA-001` IDs |
 | [Delivery](docs/plugins/delivery.md) | 0.13.2 | `delivery` | ✓ | ✓ | Runs an approved plan task by task: each task goes to the developer agent that owns its files and is reviewed and committed; then Verification, QA on testable changes, a full code review and a change overview; a bug whose cause is unconfirmed goes through a debug run first, and you decide whether to fix it |
 | [Plan Review](docs/plugins/plan-review.md) | 0.7.3 | `plan-review` | — | ✓ | A second model (`advisor`) reviews plans before approval. Blockers and failed reviews trigger another round, up to 2 rounds. Only the last round's text goes to approval, with open findings, warnings and later edits listed. Esc skips a running review |

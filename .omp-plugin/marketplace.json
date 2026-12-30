@@ -63,6 +63,13 @@
       "description": "Automated QA testing plugin — /qa:run bootstraps project config with stores and users, reuses or generates a reviewed plan, and runs a bounded FE/BE test→fix→retest loop with batch fix approval by default. Testers register accounts; a configured cleanup recipe removes them at teardown. /qa:create-plan supports plan review before execution. Reports compatible with code-review. DESKTOP scenarios test desktop apps headless in the background through separately installed desktop driver plugins.",
       "version": "3.4.2",
       "category": "testing"
+    },
+    {
+      "name": "rust-developer",
+      "source": "./rust-developer",
+      "description": "Enforces Rust best practices, coding standards, TDD workflow, and modern tooling for backend services and command-line tools (Tokio, Axum, SQLx, Serde, clap)",
+      "version": "1.0.0",
+      "category": "development"
     }
   ]
 }
