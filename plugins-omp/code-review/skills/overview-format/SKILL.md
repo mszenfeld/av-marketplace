@@ -155,7 +155,7 @@ A new internal step that only changes a value is not a new step for people. When
 
 Use `kind: diagram`. Show before and after in two labeled lanes, with at most seven boxes per lane and new or changed steps highlighted. Keep labels in plain language; use `.t-mono` for secondary code captions.
 
-- Use `.lane` and `.lane-label` for lanes, `.box` for an unchanged step, and `.box.new`, `.box.changed`, `.box.removed` or `.box.ext` for the other states. Use `.group` for a group outline.
+- Use `.lane` and `.lane-label` for lanes, `.box` for an unchanged step, and `.box.new`, `.box.changed`, `.box.removed` or `.box.ext` for the other states. Use `.group` for a group outline. In a legend, draw each swatch with the classes of its state. In captions and labels, name the state, not its color.
 - Use `.edge` and `.arrow-head` for ordinary connections and add `.hot` for emphasis. Give every marker a unique document-wide `id`.
 - Use `.t-title` for the main label, `.t-sub` for context and `.t-label` for edge labels.
 

@@ -541,6 +541,15 @@ class OverviewRenderingTests(unittest.TestCase):
             if node.tag in ("details", "h1", "h2", "h3"):
                 self.assertFalse(node.has(css_class="term"), node.text())
 
+    def test_every_paint_reference_resolves_to_one_element(self) -> None:
+        document = fixture_document("full")
+        diagram = SVG.replace('class="box"', 'class="box changed"')
+        html = overview_render.render_html(document, self.context(document, {"F1": diagram}))
+        references = set(re.findall(r"url\(#([^)]+)\)", html))
+        self.assertTrue(references)
+        for identifier in references:
+            self.assertEqual(html.count(f'id="{identifier}"'), 1, identifier)
+
     def test_example_document_is_valid_and_renders_cleanly(self) -> None:
         document = json.loads((ASSETS / "example.json").read_bytes())
         schema = json.loads(overview_json.SCHEMA_PATH.read_bytes())
