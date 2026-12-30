@@ -18,7 +18,8 @@ These rules are NON-NEGOTIABLE. Violating any of them is a bug.
 - ALWAYS set `#[serde(deny_unknown_fields)]` on configuration files, where a typo must fail; NEVER combine it with `flatten`
 - NEVER use `#[serde(default)]` to hide a missing required field
 - NEVER serialize a secret — use `#[serde(skip_serializing)]` or a secret type
-- NEVER send money or an integer above 2^53 to a JavaScript client as a JSON number — use a string
+- NEVER send a JavaScript client an integer that can go beyond ±(2^53 − 1) as a JSON number — use a string
+- NEVER send money as a floating-point number — use integer minor units within that range, or a decimal string
 </HARD-RULES>
 
 Checked against Serde 1.0.230. When the project's Cargo.lock has another incompatible version, follow that version's API and keep the rules.
@@ -186,8 +187,10 @@ Use `#[serde(with = "module")]` for a field with paired `serialize` and
 `deserialize` functions. Use `#[serde(serialize_with = "module::serialize")]`
 only when the customization is for output alone, or pair it with
 `deserialize_with` when input must use the same encoding. Put the conversion
-at the wire boundary. For example, encode money as a decimal string with a
-documented scale and large integer IDs as decimal strings for JavaScript clients.
+at the wire boundary. For example, encode 64-bit IDs as decimal strings for
+JavaScript clients, and money in the form the API already uses: integer minor
+units, or a decimal string with a documented scale. Decide by the range of the
+field, not by the current value, so that its wire type never changes.
 
 ## Borrowed Data
 

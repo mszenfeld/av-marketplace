@@ -121,6 +121,11 @@ a stable code and status. Log the full error chain without secrets; keep paths,
 SQL values, and error source chains out of responses. With `anyhow::Error`,
 `%error` logs only the outermost context; `{error:#}` includes the causes.
 
+A cause can quote the input it rejected: a `serde_json` type error prints the
+value. Log the full chain only for errors whose causes are safe to log. When the
+failed operation handled credentials or request data, give the error its own
+variant and log only the operation and safe details, as `PaymentReply` does here.
+
 ```rust
 use axum::{
     Json,
@@ -129,10 +134,13 @@ use axum::{
 };
 use serde::Serialize;
 
-#[derive(Debug)]
+// No `Debug`: the text of a `PaymentReply` error can hold the rejected input.
 enum AppError {
     InvalidOrder,
     OrderNotFound,
+    /// The payment service sent an unreadable body, which this error can quote.
+    PaymentReply(serde_json::Error),
+    /// Every cause must be safe to log.
     Internal(anyhow::Error),
 }
 
@@ -146,6 +154,15 @@ impl IntoResponse for AppError {
         let (status, code) = match self {
             Self::InvalidOrder => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_order"),
             Self::OrderNotFound => (StatusCode::NOT_FOUND, "order_not_found"),
+            Self::PaymentReply(error) => {
+                tracing::error!(
+                    kind = ?error.classify(),
+                    line = error.line(),
+                    column = error.column(),
+                    "could not read the payment reply"
+                );
+                (StatusCode::BAD_GATEWAY, "payment_unavailable")
+            }
             Self::Internal(error) => {
                 tracing::error!(error = %format_args!("{error:#}"), "order request failed");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
@@ -154,6 +171,20 @@ impl IntoResponse for AppError {
         (status, Json(ErrorBody { code })).into_response()
     }
 }
+```
+
+When `Json` cannot serialize its value, it answers `500` with the serializer's
+message. In `(StatusCode::CREATED, Json(value))` the tuple's status replaces that
+`500`, so the client gets a `201` with an error text. Use the tuple for response
+structs that always serialize. For a value that can fail, such as a map with
+non-string keys or a custom `Serialize`, call `serde_json::to_vec` first and map
+its error to a variant that logs only safe details, like `PaymentReply` above,
+and answers a generic `500`. Then return the bytes with their content type,
+because plain bytes are sent as `application/octet-stream`:
+
+```rust,ignore
+let body = serde_json::to_vec(&totals).map_err(AppError::ResponseEncoding)?;
+Ok((StatusCode::CREATED, [(header::CONTENT_TYPE, "application/json")], body))
 ```
 
 ## Middleware
@@ -358,3 +389,4 @@ held across an await.
 | Apply authorization to the whole router | Protect matched routes with `route_layer` |
 | Return raw database errors or records | Map errors and serialize an explicit response type |
 | Add a huge global upload limit | Set a limit on the upload route only |
+| Pair a success status with a `Json` value that may not serialize | Serialize first and map the failure to `AppError` |

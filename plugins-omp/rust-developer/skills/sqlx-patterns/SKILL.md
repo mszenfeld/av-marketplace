@@ -98,6 +98,12 @@ but writes SQL `NULL` and may fail at runtime for a `NOT NULL` column. Use a
 non-optional Rust input type when missing values are invalid, and test the
 schema constraint against the database.
 
+In a filter, `owner_id = $1` with `None` matches no rows, not even those where
+`owner_id` is `NULL`, and reports no error. Decide what `None` means in each
+query: match the null rows (`IS NULL`, or a null-safe comparison such as
+`IS NOT DISTINCT FROM` in Postgres, `IS` in SQLite or `<=>` in MySQL), leave the
+filter out, or reject the input. Test the query with a value and with `None`.
+
 ## Dynamic Queries
 
 Prefer static checked queries for a small, fixed number of query shapes.
@@ -291,4 +297,5 @@ async fn rolls_back_dropped_transaction(pool: sqlx::SqlitePool) -> sqlx::Result<
 | Put a search term or sort string directly into SQL | Bind values; select identifiers from a fixed enum |
 | Run the second write through the pool during a transaction | Use the same transaction connection for both writes |
 | Check `fetch_one` as a uniqueness guarantee | Enforce the constraint in the schema |
+| Compare a nullable column with `=` and an optional bind | Use a null-safe comparison or a separate query for `None` |
 | Fix an applied migration or hand-edit `.sqlx` | Add a migration and regenerate metadata against the updated schema |

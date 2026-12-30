@@ -12,16 +12,21 @@ These rules are NON-NEGOTIABLE. Violating any of them is a bug.
 - NEVER use `unwrap()`, `expect()`, `panic!`, `todo!`, `unimplemented!` or indexing that can go out of bounds (`items[i]`, `&text[a..b]`) where input, I/O, configuration or another service can cause the failure — return a `Result` or an `Option`
 - Use `expect("...")` only when a failure would be a bug in this code, and state the invariant in the message. Tests may use `unwrap()` and `expect()`
 - NEVER drop an error silently — no `let _ = fallible();`, `.ok()` or `unwrap_or_default()` on a `Result` without a comment that says why ignoring it is safe
+- ALWAYS finish a buffered writer you own with `flush()` (`flush().await`) and propagate its error before reporting success — dropping it loses the data or hides the failure
 - ALWAYS give a library crate, and any module whose callers branch on the failure, a typed error enum (`thiserror`, or the error crate the project already uses); `anyhow` and `eyre` belong in binaries and top-level glue
 - ALWAYS keep the source error (`#[from]`, `#[source]`, `.context(...)`) — NEVER flatten it into a `String`
-- NEVER write `unsafe` unless the task needs it; every `unsafe` block has a `// SAFETY:` comment and every `unsafe fn` a `# Safety` doc section
+- NEVER write `unsafe` unless the task needs it; every `unsafe` block and `unsafe impl` has a `// SAFETY:` comment, and every `unsafe fn` and `unsafe trait` a `# Safety` doc section
+- NEVER add `unsafe impl Send` or `unsafe impl Sync` to satisfy a compiler bound — make the type thread-safe through ownership or synchronization
 - NEVER silence a lint to get a green check — fix the cause. For a false positive put `#[expect(clippy::lint_name, reason = "...")]` on the smallest item (`#[allow]` with a comment when `rust-version` is below 1.81), never `#![allow(...)]` on the crate
 - NEVER add a `.clone()` only to quiet the borrow checker — borrow, move or restructure first; cloning an `Arc` or a channel sender is fine
 - ALWAYS take borrowed parameters in their general form: `&str`, `&[T]`, `&Path`, not `&String`, `&Vec<T>`, `&PathBuf`
 - NEVER use `as` for a numeric conversion that can truncate, wrap or lose the sign — use `From` or `TryFrom`
+- NEVER let integer arithmetic on input overflow, underflow or divide by zero — establish the bounds first or use `checked_*` and handle `None`; `saturating_*` and `wrapping_*` only when that result is the intended one
 - ALWAYS match the enums you own exhaustively — no `_ =>` arm that would hide a new variant
 - NEVER change `edition`, `rust-version` or the toolchain channel unless the task asks for it, and NEVER use a language or std feature newer than the crate's `rust-version`
 - NEVER log secrets or derive `Debug` on a type that holds one
+- NEVER add mutable global state (`static mut`, or a `static` lock or atomic that carries data between functions) — pass dependencies and configuration in
+- NEVER make a breaking change to a published API, feature names included, unless the task asks for it
 - ALWAYS run the project's check, test and lint commands after a code change
 </HARD-RULES>
 
@@ -33,6 +38,25 @@ Follow the project's documented standards and commands first. Use this skill whe
 - Read `rust-toolchain.toml` (or `rust-toolchain`) for the pinned channel, components and targets. Check the CI matrix if it also tests an older toolchain.
 - Read the member's `[lints]` and the root's `[workspace.lints]` when the member inherits them with `workspace = true`. Use the project's Clippy command and feature set.
 - Follow `rustfmt.toml` (or `.rustfmt.toml`). Run `cargo fmt --all` only if `cargo fmt --all --check` reports no files outside the change. Otherwise format only the changed sources with the project's configuration and edition, without following child modules into untouched files.
+
+## Checking These Rules with Clippy
+
+Clippy's default lints do not report most of the rules above, so a passing lint gate does not show that the code follows them. After the lint gate, run the extra lints on each crate you changed:
+
+```bash
+cargo clippy -p <crate> --no-deps -- -W clippy::unwrap_used -W clippy::expect_used -W clippy::panic -W clippy::todo -W clippy::unimplemented -W clippy::indexing_slicing -W clippy::string_slice -W clippy::arithmetic_side_effects -W clippy::cast_possible_truncation -W clippy::cast_possible_wrap -W clippy::cast_sign_loss -W clippy::let_underscore_must_use -W clippy::unused_result_ok -W clippy::wildcard_enum_match_arm -W clippy::undocumented_unsafe_blocks
+```
+
+- The command covers the library and the binaries. Add the feature flags of the project's own lint command, and run it again with `--examples` or `--benches` when you changed such a target. Leave out test targets: they may use `unwrap()` and `expect()`. Report a changed target you did not check.
+- This is a list to read, not a gate. Look only at the lines you changed. Fix each violation of a rule. Keep code the rules allow, such as an `expect` that states its invariant or arithmetic on values bounded a few lines above, and do not add an `#[expect]` for a lint the project does not enable.
+- Do not add these lints to the project's `[lints]` unless the task asks for it.
+- Skip this check only when the caller rules out other checks, for example "run only `cargo test`" or "the checks are limited to". A caller who names the commands to run has not ruled it out. When you skip it, compare your diff with the rules yourself and report that the extra lints were left out.
+
+## Design
+
+- Keep decisions in functions without I/O: read the inputs, compute the result, then write it. Such functions need no fake in a test.
+- Pass dependencies, configuration and the clock in as parameters or fields, so that a signature shows what the code uses. An immutable `static` or `LazyLock`, such as a compiled regex, is fine.
+- Keep functions small and single-purpose. Do not add a wrapper that only delegates to one method.
 
 ## Ownership and Borrowing
 
@@ -77,13 +101,16 @@ In a binary, add context at the point where you know which operation failed. Pre
 
 ```rust
 use anyhow::{Context, Result};
-use std::{fs, num::NonZeroU16};
+use std::{
+    fs,
+    io::{self, Write},
+    num::NonZeroU16,
+};
 
 fn main() -> Result<()> {
     let input = fs::read_to_string("workers.conf").context("reading worker count")?;
     let count: NonZeroU16 = input.trim().parse().context("parsing worker count")?;
-    println!("{count}");
-    Ok(())
+    writeln!(io::stdout(), "{count}").context("writing worker count")
 }
 ```
 
@@ -110,6 +137,8 @@ impl FixedPort {
 }
 ```
 
+- Derive `Debug` on every public type. When the type holds a secret, write `Debug` by hand and redact the value. Add `Clone`, `PartialEq`, `Eq`, `Hash` and `Default` where they make sense for the value: another crate cannot add them later. Derive `Copy` only on small plain values, because removing it breaks callers.
+- Implement `Display` for types that people read, `From` (not `Into`) for conversions that cannot fail, and `TryFrom` or `FromStr` for those that can.
 - Replace booleans or optional fields that encode one mutually exclusive state with an enum. Put data on the variant to which it belongs, such as a failure reason on `Failed`. Keep independent facts independent.
 - Use `#[must_use]` when ignoring the result is probably a mistake, for example on a method that returns a modified value without mutating its input.
 - Reserve `#[non_exhaustive]` for public library API when clients must tolerate future variants or fields. Inside the crate, still match your own enums exhaustively.
@@ -128,6 +157,18 @@ fn is_ready(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
 
 Start private. Use `pub(crate)` for cross-module crate internals; use `pub` for the supported API. Re-export intentionally at that boundary rather than exposing every internal module. Import specific names, not `*`, except when importing a prelude or bringing the parent module into a test. Keep the project's `foo.rs` or `foo/mod.rs` layout.
 
+## Public API Compatibility
+
+Code in other repositories depends on the public API of a published library. These changes break it:
+
+- Removing or renaming a public item, changing its signature incompatibly, or tightening a trait bound that callers must meet. Loosening such a bound is usually compatible.
+- Adding a variant to a public enum, or a public field to a struct whose fields are all public, without `#[non_exhaustive]`.
+- Adding a required method to a public trait that others can implement.
+- Removing a Cargo feature, or behavior an existing one provides. Adding to a feature is compatible only when existing behavior and the supported feature combinations keep working.
+- Moving to an incompatible version of a dependency whose types appear in public signatures. Keep such types out of the API where you can.
+
+Prefer adding a new item and marking the old one `#[deprecated]`. When the task does require a breaking change, name it in the report. Run `cargo semver-checks` only when the project uses it.
+
 ## Naming
 
 Use `snake_case` for modules, fields and functions, `UpperCamelCase` for types, traits and enum variants, and `SCREAMING_SNAKE_CASE` for constants and statics. Name getters after what they return (`name()`, not `get_name()`).
@@ -144,13 +185,34 @@ Represent a time instant with an explicit UTC or offset-aware type from the proj
 
 Use integer minor units with an explicit currency, or the project's decimal type, for money. Do not use `f64` for money. Widen losslessly with `From`; use `TryFrom` and handle failure for narrowing and signed-to-unsigned conversions.
 
+With Cargo's default profiles, `+`, `-` and `*` panic on overflow in a debug build and wrap silently in a release build. Division or remainder by zero, and `MIN / -1` on a signed type, panic in both. Check arithmetic on values that come from input, and test the boundary:
+
+```rust
+/// Returns whether `requested` more bytes fit in the quota.
+pub fn fits_quota(used: u64, requested: u64, limit: u64) -> bool {
+    used.checked_add(requested)
+        .is_some_and(|total| total <= limit)
+}
+
+#[test]
+fn rejects_request_that_overflows() {
+    assert!(fits_quota(1, 9, 10));
+    assert!(!fits_quota(1, 10, 10));
+    assert!(!fits_quota(1, u64::MAX, 10));
+}
+```
+
 ## Logging
 
-Use the project's `tracing` or `log` setup in libraries and services. Emit fields that help diagnose the event, not tokens, credentials or raw configuration. Log failures at the boundary that handles or reports them to avoid repeating the same error at every layer. Reserve `println!` for deliberate CLI output.
+Use the project's `tracing` or `log` setup in libraries and services. Emit fields that help diagnose the event, not tokens, credentials or raw configuration. Log failures at the boundary that handles or reports them to avoid repeating the same error at every layer. An error's text can quote the input it rejected; when that input may be secret, log the operation and the kind of error instead.
+
+Do not use `println!`, `eprintln!` or `dbg!` for diagnostics. For the results of a command-line tool use `writeln!` on stdout and handle the error: `println!` panics when the reader closes the pipe.
 
 ## Documentation
 
-Use `///` for public API. Explain the contract and add `# Errors` and `# Panics` when those outcomes are possible. Use `# Safety` on an `unsafe fn` to state what callers must uphold. A `// SAFETY:` comment on an unsafe block states which invariants make this particular operation valid and where they come from. Regular comments explain constraints or intent that the code cannot express.
+Use `///` for public API. Explain the contract and add `# Errors` and `# Panics` when those outcomes are possible. Use `# Safety` on an `unsafe fn` to state what callers must uphold. A `// SAFETY:` comment on an unsafe block states which invariants make this particular operation valid and where they come from; on an `unsafe impl` it states why the type upholds the trait's contract. Regular comments explain constraints or intent that the code cannot express.
+
+Update the README, API docs and comments that your change makes wrong. Leave other comments, docs and log messages as they are.
 
 ## Testing
 
@@ -174,6 +236,7 @@ Propagate a write failure instead of discarding it:
 let _ = writer.write_all(bytes);
 // Good
 writer.write_all(bytes)?;
+writer.flush()?; // A BufWriter ignores errors when it is dropped.
 ```
 
 Take a borrowed path when the function only reads it:

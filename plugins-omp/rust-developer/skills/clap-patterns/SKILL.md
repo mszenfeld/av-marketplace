@@ -14,7 +14,7 @@ These rules are NON-NEGOTIABLE. Violating any of them is a bug.
 - NEVER call `std::process::exit` outside `main` — it skips destructors
 - ALWAYS let clap validate values with typed fields, `ValueEnum` and `value_parser` — NEVER accept a `String` and parse it later
 - NEVER accept a secret as a command-line argument — read it outside clap from an environment variable, or from a file or standard input
-- ALWAYS express relations between arguments with `conflicts_with`, `requires` or an `ArgGroup`, not with checks after parsing
+- ALWAYS express relations between arguments with `conflicts_with`, `requires` or an `ArgGroup`; check after parsing only what these cannot express, such as `start <= end`, and report it as a clap usage error
 - NEVER give a `bool` flag a default of `true` — name the flag after the non-default behavior
 - ALWAYS write results to stdout and diagnostics to stderr
 - NEVER rename or remove an option, subcommand or exit code of a released tool without an alias or a note in the change
@@ -147,6 +147,52 @@ For a finite set such as `text` or `json`, derive `clap::ValueEnum` on the
 format enum and use `#[arg(value_enum)]` on the field. Let clap reject invalid
 values and show help. Validate conditions that require the filesystem or
 other run-time state in `run` instead.
+
+Attributes cannot compare two values. Check such a condition right after
+parsing, before any side effect, and return the error through `Command::error`:
+
+```rust
+use clap::{CommandFactory, Parser, error::ErrorKind};
+
+/// Print a range of lines.
+#[derive(Debug, Parser)]
+struct PrintArgs {
+    /// First line to print.
+    #[arg(long)]
+    start: u32,
+
+    /// Last line to print.
+    #[arg(long)]
+    end: u32,
+}
+
+impl PrintArgs {
+    fn validate(self) -> Result<Self, clap::Error> {
+        if self.start <= self.end {
+            return Ok(self);
+        }
+        Err(Self::command().error(
+            ErrorKind::ValueValidation,
+            "--start must not be greater than --end",
+        ))
+    }
+}
+
+#[test]
+fn rejects_reversed_range() -> Result<(), clap::Error> {
+    let parse = |start, end| {
+        PrintArgs::try_parse_from(["print", "--start", start, "--end", end])
+            .and_then(PrintArgs::validate)
+    };
+    parse("3", "3")?;
+    let error = parse("4", "3").expect_err("the range is reversed");
+    assert_eq!(error.kind(), ErrorKind::ValueValidation);
+    Ok(())
+}
+```
+
+In `main`, call `error.exit()` on the returned error, as `parse()` does: it
+prints the usage to stderr and exits with code 2.
 
 ## Configuration Precedence
 

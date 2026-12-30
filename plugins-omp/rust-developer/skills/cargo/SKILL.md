@@ -49,7 +49,7 @@ cargo remove insta -p app --dev
 cargo remove cc -p app --build
 ```
 
-`cargo remove` also removes the shared `[workspace.dependencies]` entry if no member still uses it. It drops `dep:<crate>` from the member's feature lists; remove or rework any feature left empty. Review the root and member manifest diffs alongside the lockfile diff, and run the project's checks for the affected members.
+`cargo remove` also removes the shared `[workspace.dependencies]` entry if no member still uses it. It drops `dep:<crate>` from the member's feature lists. When that leaves a feature empty in a published library, keep the name (`fast = []`): a consumer that enables a missing feature no longer builds. Remove the feature only in an unpublished crate or when the task allows a breaking change. Review the root and member manifest diffs alongside the lockfile diff, and run the project's checks for the affected members.
 
 ## Workspaces
 
@@ -114,7 +114,7 @@ cli = ["dep:clap"]
 json = ["dep:serde_json"]
 ```
 
-Use `--all-features` only when the project uses that combination. Otherwise test its supported feature sets, including a minimal build when the project supports one. Avoid changing default features as a by-product of adding an optional capability.
+Use `--all-features` only when the project uses that combination. Otherwise test its supported feature sets, including a minimal build when the project supports one. Avoid changing default features as a by-product of adding an optional capability. Feature names of a published library are public API, including the ones Cargo creates for optional dependencies without `dep:`.
 
 ## Updating
 
@@ -152,4 +152,5 @@ Run `cargo audit` or `cargo deny check` only when the project uses it. Follow th
 | Repeating a workspace dependency version in a member | Inherit the shared entry with `workspace = true` |
 | Assuming `cargo test` at any root tests every member | Select `--workspace` or name the intended member with `-p` |
 | Turning on `--all-features` to make a check pass | Use the project's supported feature combination |
+| Deleting a published feature that became empty | Keep the name until a breaking release |
 | Following a Git branch | Pin the dependency to a revision |

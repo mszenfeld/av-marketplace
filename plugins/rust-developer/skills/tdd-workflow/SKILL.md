@@ -20,7 +20,7 @@ These rules are NON-NEGOTIABLE. Violating any of them is a bug.
 - ALWAYS assert the exact value or error variant (`assert_eq!`, `assert!(matches!(result, Err(OrderError::NotFound(_))))`) — `is_ok()` or `is_err()` alone is not enough
 - NEVER make a test pass with `#[ignore]`, a retry, a longer timeout or a weaker assertion
 - ALWAYS run the full suite before finishing. When the task or the caller limits the scope (one crate, no database), run that scope instead and report what was left out
-- `cargo nextest` and `cargo test --all-targets` skip doctests: run `cargo test --doc` as well when the project uses either
+- `cargo nextest` and `cargo test --all-targets` skip doctests: run `cargo test --doc` as well when the project uses either and a selected package has a library target with `"doctest": true` in `cargo metadata`. Otherwise report doctests as not applicable: the command fails for a package without a library that supports them
 - ALWAYS follow the project's test tools (`rstest`, `nextest`, `insta`, `proptest`) and NEVER add a new test dependency when the standard harness is enough
 - ALWAYS cover at least 80% of the changed code
 </HARD-RULES>
@@ -45,7 +45,7 @@ Put testable application logic in `lib.rs` or its modules and keep `main.rs` for
 1. **Red (feature or bug fix):** Write a test for a new outcome or a concrete regression. Run `cargo test -p <crate> <filter>` and verify it executed and failed for the expected reason, not because of broken setup. A temporary `todo!()` is only for a missing signature; remove it in the green step.
 2. **Green:** Implement the behavior, rerun the same test and keep the assertion unchanged.
 3. **Refactor:** With the test passing, clarify the implementation and run it again. For a behavior-preserving task, start here: run existing characterization tests or add ones for behavior not yet covered, and establish that they pass against unchanged production code. Keep the same tests green after the refactor.
-4. **Before finishing:** Run the configured suite. In a workspace without another command, use `cargo test --workspace`, or the task's narrower scope. If the runner skips doctests, run `cargo test --doc` with the same applicable package selection and features (for example `cargo test --workspace --doc`).
+4. **Before finishing:** Run the configured suite. In a workspace without another command, use `cargo test --workspace`, or the task's narrower scope. If the runner skips doctests, run `cargo test --doc` with the same features for the selected packages whose library supports doctests (for example `cargo test --workspace --doc`). A package with only a binary or a `cdylib` has none.
 
 ## Unit Test with a Fake
 

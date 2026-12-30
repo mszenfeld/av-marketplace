@@ -35,7 +35,7 @@ Implements features, fixes bugs, and refactors Rust code. Use this agent when de
 
 | Skill | When loaded | Purpose |
 |-------|-------------|---------|
-| `coding-standards` | Always | Ownership, typed errors, panic-free fallible paths, and documented unsafe code |
+| `coding-standards` | Always | Ownership, typed errors, checked arithmetic, documented unsafe code, and API compatibility |
 | `tdd-workflow` | Always | Tests first, hand-written fakes, and changed-line coverage |
 | `cargo` | Dependencies, features, or workspace changes | Manifests, lockfiles, and workspace configuration |
 | `tokio-patterns` | `tokio` dependency or Tokio task | Async code, worker tasks, and graceful shutdown |
@@ -64,6 +64,8 @@ The library skills are checked against Tokio 1.55, Axum 0.8, SQLx 0.9, Serde 1.0
 | Typecheck | `cargo check --workspace --all-targets` | Check workspace targets |
 | Tests | `cargo test --workspace` | Run workspace tests |
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` | Run Clippy and treat warnings as errors |
+
+Clippy's default lints do not cover most of the coding standards, so after the lint gate the workflow also runs a set of stricter Clippy lints on the crates it changed. It fixes the violations in its own lines, leaves existing code alone, and does not change the project's lint configuration. It skips these lints only when you rule out other checks, and says so in the report.
 
 Project commands override these defaults. In the absence of a formatter command, the workflow uses `cargo fmt --all --check` when the caller's scope allows it. A standalone Rust file without a `Cargo.toml` is checked and tested with `rustc`; the Cargo lint gate is not applicable.
 

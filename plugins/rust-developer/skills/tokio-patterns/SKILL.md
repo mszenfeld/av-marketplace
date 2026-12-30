@@ -11,6 +11,8 @@ These rules are NON-NEGOTIABLE. Violating any of them is a bug.
 
 - NEVER block a runtime worker: no `std::thread::sleep`, blocking file or network I/O, or long CPU loops in async code — use Tokio's API, `spawn_blocking`, or a dedicated thread for long-running work
 - NEVER hold a `std::sync` or `parking_lot` guard across an `.await` — narrow its scope first; use `tokio::sync::Mutex` only when the guard must live across an `.await`
+- NEVER hold the guard of a `tracing` span (`Span::enter()`, `entered()`) across an `.await` — it can compile, but other tasks' events land in the wrong span; use `.instrument(span)` or `#[instrument]`
+- ALWAYS call `flush().await` after the last write to a `tokio::io::BufWriter` or `tokio::fs::File` and propagate its error — on drop the first discards its buffer, and the second may still be writing and hides a failure
 - NEVER detach a task whose failure matters — await its `JoinHandle` or drain its `JoinSet` and handle the `JoinError`; with `TaskTracker`, retain and await the handles returned by `spawn` or explicitly propagate task failures another way
 - ALWAYS give a long-running task a stop signal (`CancellationToken` or a watch channel) and wait for it to finish at shutdown
 - ALWAYS put a timeout on calls to other services
@@ -217,6 +219,37 @@ By default, branch polling starts in a randomized order. `biased;` polls in
 source order. If you choose it, put shutdown before a continuously ready
 stream and handle closed inputs so they do not spin or starve other branches.
 
+## Tracing Across Tasks
+
+Attach a span to the future rather than entering it. The span is then entered
+at every poll and left at every yield. `Span::in_scope` is for synchronous
+code only.
+
+```rust
+use tracing::{Instrument, info, info_span};
+
+async fn load_order(request_id: u64) {
+    let span = info_span!("load_order", request_id);
+    async {
+        info!("loading");
+        tokio::task::yield_now().await;
+        info!("loaded");
+    }
+    .instrument(span)
+    .await;
+}
+```
+
+A spawned task does not inherit the current span. Attach it explicitly when
+the task belongs to the request:
+
+```rust,ignore
+let worker = tokio::spawn(send_receipt(order).in_current_span());
+```
+
+`#[instrument]` records every argument by default. Use `skip_all` and name the
+safe fields, such as `#[instrument(skip_all, fields(order_id = %order.id))]`.
+
 ## Timeouts and Retries
 
 Set a timeout on each remote call and keep attempts within the caller's total
@@ -239,6 +272,11 @@ owned by the closure so it is held until the blocking work really ends. Put
 long-running loops on a dedicated thread with a stop signal and join it from
 outside the async worker pool. Do not assume a timeout stops a running closure.
 
+A successful `write_all` does not mean that the bytes were delivered: a
+`BufWriter` may still hold them, and a `tokio::fs::File` may still be writing in
+the background. `flush().await` finishes the write and returns its error. Call
+`File::sync_all` as well when the data must survive a crash.
+
 ## Testing
 
 - Use `#[tokio::test]` for ordinary async tests and the `test-util` feature with
@@ -257,3 +295,4 @@ outside the async worker pool. Do not assume a timeout stops a running closure.
 | Treat `TaskTracker::wait()` as success | Inspect worker results or receive explicit failure reports |
 | Restart `write_all` on each unrelated event | Retain the future or move writing to an owned task |
 | Time out a write and automatically repeat it | Retry only with known idempotency and a bounded budget |
+| Enter a span at the top of an async function | Attach it with `.instrument(span)` or `#[instrument]` |

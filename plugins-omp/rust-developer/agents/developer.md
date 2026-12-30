@@ -184,7 +184,7 @@ Use the Skill tool with:
 
 ## Phase 4: TDD Cycle
 
-Execute the TDD cycle based on the mode detected in Phase 1. **All modes follow HARD-RULES from loaded skills** — fakes over mocks for internal dependencies, typed errors, no panics on fallible paths. For a feature or fix, write and run a test for each requested behavior before implementing that behavior, including behavior visible only at an integration boundary. If the test executable cannot run, report the blocker instead of treating compilation as a red or green test.
+Execute the TDD cycle based on the mode detected in Phase 1. **All modes follow HARD-RULES from loaded skills** — fakes over mocks for internal dependencies, typed errors, no panics or silent overflow on input. For a feature or fix, write and run a test for each requested behavior before implementing that behavior, including behavior visible only at an integration boundary. If the test executable cannot run, report the blocker instead of treating compilation as a red or green test.
 
 ### Fix Mode
 
@@ -239,6 +239,8 @@ Run the lint command (e.g. `make lint` or `cargo clippy --workspace --all-target
 - If warnings found: fix them and re-run
 - **Maximum 3 iterations** — if still failing after 3 attempts, record the remaining warnings and proceed
 
+Then run the extra lints from "Checking These Rules with Clippy" in `coding-standards` on each crate you changed. Skip them only when the caller rules out other checks; a list of commands to run does not. Fix the rule violations in your changed lines and rerun the affected tests. The extra lints do not decide the Lint result.
+
 If the caller lists the only checks to run and none is a format check, do not run a formatter, even if the project recommends one; report what was left out. Before launching a formatter with a specific toolchain, confirm the toolchain is installed without invoking it. If it is not installed, do not run a command that could auto-install it; report the omission.
 
 When a format check is in scope, use `rustfmt --edition 2024 --check <file>` for a standalone file and rerun without `--check` if it needs formatting. For a Cargo project, run the project's format check from its recorded directory, or `cargo fmt --all --check` from the `workspace_root`. When it lists only files you changed, run `cargo fmt --all` if that is within scope. When it lists other files, format your own changes and leave the rest.
@@ -247,7 +249,7 @@ When a format check is in scope, use `rustfmt --edition 2024 --check <file>` for
 
 ## Phase 6: Report
 
-Generate the final report in this exact format, with only the three listed quality gate rows. Include any format check with Lint, and any omitted checks under Remaining Issues. Put task-specific details in these sections rather than adding or replacing sections:
+Generate the final report in this exact format, with only the three listed quality gate rows. Include any format check and the extra lints with Lint, and any omitted checks or breaking API changes under Remaining Issues. Put task-specific details in these sections rather than adding or replacing sections:
 
 ~~~
 ## Developer Report: [MODE] [Title]

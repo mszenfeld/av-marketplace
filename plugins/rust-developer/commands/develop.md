@@ -184,6 +184,8 @@ Run the test command (e.g. `make test` or `cargo test --workspace`) within the s
 
 Run the lint command (e.g. `make lint` or `cargo clippy --workspace --all-targets -- -D warnings`) unless there is no Cargo project. Fix warnings and errors in scope.
 
+Then run the extra lints from "Checking These Rules with Clippy" in `coding-standards` on each crate you changed. Skip them only when the caller rules out other checks; a list of commands to run does not. Fix the rule violations in your changed lines and rerun the affected tests. The extra lints do not decide the Lint result.
+
 If the caller lists the only checks to run and none is a format check, do not run a formatter, even if the project recommends one; report what was left out. Before launching a formatter with a specific toolchain, confirm the toolchain is installed without invoking it. If it is not installed, do not run a command that could auto-install it; report the omission.
 
 When a format check is in scope, use `rustfmt --edition 2024 --check <file>` for a standalone file and rerun without `--check` if it needs formatting. For a Cargo project, run the project's format check from its recorded directory, or `cargo fmt --all --check` from the `workspace_root`. When it lists only files you changed, run `cargo fmt --all` if that is within scope. When it lists other files, format your own changes and leave the rest.
@@ -199,7 +201,10 @@ When a format check is in scope, use `rustfmt --edition 2024 --check <file>` for
 - [ ] Fallible paths propagate errors or return an appropriate `Option`; no input-dependent panics.
 - [ ] Errors are typed where callers branch on them, and source errors are preserved.
 - [ ] Borrow inputs when ownership is not needed; no unnecessary clones or unchecked narrowing conversions.
-- [ ] Any required `unsafe` has a documented safety contract.
+- [ ] Arithmetic on input cannot overflow, and owned buffered writers are flushed with the error handled.
+- [ ] Any required `unsafe`, including `unsafe impl`, has a documented safety contract.
+- [ ] No mutable global state was added, and any breaking change to a published API is requested and reported.
+- [ ] Docs and comments that the change made wrong are updated.
 
 ### TDD
 
@@ -212,11 +217,12 @@ When a format check is in scope, use `rustfmt --edition 2024 --check <file>` for
 
 - [ ] Typecheck and tests passed in scope.
 - [ ] Lint passed in scope, or is Skipped (N/A) for a standalone source without a Cargo project.
+- [ ] The extra lints show no rule violation in the changed lines; any changed target they did not cover is reported.
 - [ ] Report the gate commands and results, with omitted checks under Remaining Issues.
 
 ### Stack-Specific (check only if relevant skill was loaded)
 
-- [ ] Tokio: async code does not block the runtime, and spawned task failures are observed where they matter.
+- [ ] Tokio: async code does not block the runtime, no synchronous lock guard or span guard is held across an await, and spawned task failures are observed where they matter.
 - [ ] Axum: handlers use appropriate extractors and status codes, and do not expose internal errors.
 - [ ] SQLx: queries bind user input, and database behavior is tested with isolated state.
 - [ ] Serde: verify the serialized or deserialized contract, including invalid input where applicable.
