@@ -167,6 +167,19 @@ class ReadyTests(unittest.TestCase):
         self.assertEqual(state(self.proof_state(COMPARE, self.entry(candidate_sha=broken, verdict="FAIL"), base=broken, head=fixed)),
                          ("stale", "inputs_changed"))
 
+    def test_overview_releases_keep_review_evidence(self) -> None:
+        manifest = "plugins/code-review/.claude-plugin/plugin.json"
+        overview = "plugins/code-review/skills/overview-format"
+        skill = "---\nname: overview-format\n---\n\nBody\n"
+        self.head = self.commit("release", {manifest: '{"version":"1"}', f"{overview}/SKILL.md": skill, f"{overview}/template.html": "a"})
+        old = self.entry()
+        self.head = self.commit("overview release", {
+            manifest: '{"version":"2"}', f"{overview}/SKILL.md": skill.replace("Body", "New body"), f"{overview}/template.html": "b",
+        })
+        self.assertEqual(state(self.proof_state(COMPARE, old)), ("reused", None))
+        self.head = self.commit("listing", {f"{overview}/SKILL.md": skill.replace("overview-format", "overview")})
+        self.assertEqual(state(self.proof_state(COMPARE, old)), ("stale", "inputs_changed"))
+
     def test_base_movement_and_merge_base_command(self) -> None:
         self.head = self.commit("Plan Review", {PLAN: "after"})
         git(self.repo, "checkout", "-q", "--detach", self.base)

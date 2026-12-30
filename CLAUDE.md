@@ -156,8 +156,13 @@ hooks are written for each harness separately.
 
 A pull request that changes a file the eval loads passes the maintainer's
 code-review eval before it merges: any file under `plugins/code-review/`
-except `tests/`, an agent's `tools:` and `model:` included. The eval loads
-only this plugin's Claude Code edition, so nothing else is covered: not
+except `tests/`, an agent's `tools:` and `model:` included. The files that
+only `/code-review:overview` uses are excepted too, because the eval turns
+the change overview off: `skills/overview-format/`, `commands/overview.md`
+and `agents/overview-reader.md`. Their frontmatter still counts, because
+every review session lists the plugin's skills, commands and agents. In
+`.claude-plugin/plugin.json`, a new `version` alone does not count. The eval
+loads only this plugin's Claude Code edition, so nothing else is covered: not
 another plugin's skills that `/code-review:review` loads when installed, and
 not the OMP edition's sources `omp/overlay/code-review.json`,
 `omp/preamble.md` and `scripts/build_omp_edition.py`. A pull request that
