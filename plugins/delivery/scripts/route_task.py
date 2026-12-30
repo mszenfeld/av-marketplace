@@ -85,7 +85,8 @@ OPEN_FINDINGS_HEADING = "## Open review findings"
 FINDINGS_SECTION_END = re.compile(r"#{1,2}\s")
 LIST_ITEM = re.compile(r"[-*+][ \t]+\S")
 CODE_PATH = re.compile(
-    r"(?<![\w./:~-])((?:[\w.-]+/)*[\w-][\w.-]*\.(?:py|php|tsx|ts|jsx|js|mjs|cjs|scss|css|rs(?!/)))\b",
+    r"(?<![\w./:~-])(?!docs\.rs\b)"
+    r"((?:[\w.-]+/)*[\w-][\w.-]*\.(?:py|php|tsx|ts|jsx|js|mjs|cjs|scss|css|rs(?!/)))\b",
     re.IGNORECASE,
 )
 FENCE_STACKS = {
@@ -450,7 +451,8 @@ def _toml_assignments(
     path = table + _toml_path(tokens, 0, equals)
     value = tokens[equals + 1]
     yield path, value
-    if value == "{":
+    # The longest dependency path is target.<cfg>.<table>.<name>.<key>.
+    if value == "{" and len(path) < 5:
         for fields in _toml_fields(islice(tokens, equals + 2, len(tokens) - 1), ","):
             yield from _toml_assignments(path, fields)
 

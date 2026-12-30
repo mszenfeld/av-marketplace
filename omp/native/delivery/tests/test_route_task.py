@@ -6,17 +6,30 @@ Run: python3 omp/native/delivery/tests/test_route_task.py
 
 from __future__ import annotations
 
+import ast
 import json
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from textwrap import dedent
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from route_task import check, layout, parse_plan, plan_findings, route, route_text, scan_delivery_log, split_testable  # noqa: E402
+from route_task import (  # noqa: E402
+    AGENTS,
+    check,
+    layout,
+    parse_plan,
+    plan_findings,
+    route,
+    route_text,
+    scan_delivery_log,
+    split_testable,
+)
 
 ROUTER = SCRIPTS / "route_task.py"
 
@@ -25,6 +38,32 @@ def write(root: Path, rel: str, content: str) -> None:
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content)
+
+
+class DecisionModelRoutingTest(unittest.TestCase):
+    def test_skill_criteria_and_agents_match_router(self) -> None:
+        skill = SCRIPTS.parent / "skills" / "orchestration" / "SKILL.md"
+        markdown = skill.read_text(encoding="utf-8")
+        routing = markdown.split("\n## Routing\n", 1)[1].split("\n## ", 1)[0]
+
+        code = routing.split("```python\n", 1)[1].split("```", 1)[0]
+        criteria = next(
+            statement.value
+            for statement in ast.parse(dedent(code)).body
+            if isinstance(statement, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "CRIT" for target in statement.targets)
+        )
+        criteria_keys = set(ast.literal_eval(criteria).keys())
+        self.assertEqual(criteria_keys, AGENTS.keys() - {"generic"}, "CRIT stacks")
+
+        sentence = routing.split("The agent is ", 1)[1].split(". ", 1)[0]
+        entries = []
+        for entry in sentence.split(","):
+            pair = re.fullmatch(r"\s*`([^`]+)`\s*→\s*`([^`]+)`\s*", entry)
+            if pair is None:
+                self.fail(f"Invalid routing agent entry: {entry!r}")
+            entries.append(pair.groups())
+        self.assertCountEqual(entries, AGENTS.items(), "Routing agent mapping")
 
 
 class SplitTestableTest(unittest.TestCase):
@@ -184,13 +223,19 @@ serde = []
         for text in (
             "```rust\nfn main() {}\n```", "```rs\nfn main() {}\n```",
             "```rust,no_run\nfn main() {}\n```", "Update crates/api/src/orders.rs.", "Update `main.rs`.",
+            "Update `src/docs.rs`.",
         ):
             with self.subTest(text=text):
                 result = route_text(self.root, text, react=True)
                 self.assertEqual((result["stack"], result["source"]), ("rust", "text"))
 
     def test_bare_rust_filename_and_docs_rs_domain_do_not_vote(self) -> None:
-        for text in ("Update main.rs.", "See `docs.rs/axum`."):
+        for text in (
+            "Update main.rs.",
+            "See `docs.rs/axum`.",
+            "Add a documentation badge that links to `docs.rs` in README.md.",
+            "```text\ndocs.rs\n```",
+        ):
             with self.subTest(text=text):
                 self.assertEqual(route_text(self.root, text, react=True)["source"], "default")
 
@@ -266,6 +311,22 @@ tokio = "1"
 serde = []
 """)
         self.assertIn("crates/core/: rust (Cargo.toml)", layout(self.root)["lines"])
+
+    def test_layout_cli_ignores_deeply_nested_cargo_metadata(self) -> None:
+        depth = sys.getrecursionlimit() + 1
+        metadata = "{ child = " * depth + "true" + " }" * depth
+        write(self.root, "crates/core/Cargo.toml", f"""\
+[package.metadata]
+settings = {metadata}
+
+[target.'cfg(unix)'.dependencies]
+web = {{ package = "axum", version = "0.8" }}
+""")
+        result = subprocess.run(
+            [sys.executable, str(ROUTER), "layout", str(self.root)],
+            check=True, capture_output=True, text=True,
+        )
+        self.assertIn("crates/core/: rust (axum)", json.loads(result.stdout)["lines"])
 
     def test_plan_without_file_list_uses_rust_text_evidence(self) -> None:
         write(self.root, "plan.md", "### Task 1: Add a command\n\n```rust\nfn main() {}\n```\n")
