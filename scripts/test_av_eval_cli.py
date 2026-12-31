@@ -10,10 +10,16 @@ from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
-from av_eval import _history_skip_name
-from eval_contract import digest, encode, freeze, loads
+from av_eval import _history_skip_name, update_registry
+from eval_baseline import approve, current
+from eval_calibration import propose
+from eval_contract import Invalid, digest, encode, freeze, loads
 from test_av_eval_adapters import judge_records, save_jsonl
+from test_av_eval_baseline import (
+    APPROVED, FE_TARGET, REPLACED, comparison_bundle, registered_comparison, role_evidence,
+)
 from test_av_eval_budget import single_arm_documents
+from test_av_eval_calibration import END, TARGET
 from test_av_eval_contract import CLI, STAMP, inputs, single_arm_inputs
 from test_av_eval_evidence import save, trial
 from test_av_eval_experiment import KIMI, proc, telemetry
@@ -197,6 +203,43 @@ class ConsumerTests(unittest.TestCase):
                     ref["sha256"],
                 )
 
+    def test_report_uses_and_protects_the_registry_and_displays_approval(self) -> None:
+        self.out = self.root / "registry-report"
+        registry, catalog, profile, plan = registered_comparison()
+        frozen = freeze(catalog, profile, plan, STAMP)
+        self.bundle.write_bytes(encode(comparison_bundle(self.root, frozen)))
+        path = self.root / "baselines.json"
+        path.write_bytes(encode(registry))
+        self.report("--root", f"r={self.root}", "--baselines", path)
+
+        result = loads((self.out / "result.json").read_bytes())
+        row, = result["series"]
+        self.assertEqual(row["verdict"], "PASS")
+        baseline = row["baseline"]
+        self.assertEqual(baseline["approved_at"], APPROVED)
+        label = f"baza {baseline['baseline_id']} zatwierdzona 2026-01-07"
+        summary = (self.out / "summary.txt").read_text()
+        quality = summary.split("Czy jest lepiej niż w bazie OMP?\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn(f"{label} →", quality)
+        page = (self.out / "report.html").read_text()
+        header = page.split("<h2>Czy jest lepiej niż w bazie OMP?</h2>", 1)[1].split("</article>", 1)[0]
+        self.assertIn(f"{label} →", header)
+
+        self.out = self.root / "protected"
+        self.out.mkdir()
+        protected = self.out / "result.json"
+        protected.write_bytes(path.read_bytes())
+        self.report("--root", f"r={self.root}", "--baselines", protected, code=2, error="protected_input")
+        self.assertEqual(protected.read_bytes(), path.read_bytes())
+        self.out = self.root / "invalid"
+        for body in (b"{}", b"{broken"):
+            with self.subTest(body=body):
+                path.write_bytes(body)
+                self.report("--root", f"r={self.root}", "--baselines", path, code=2)
+                self.assertFalse(self.out.exists())
+        self.report("--root", f"r={self.root}", "--baselines", self.root / "absent", code=2)
+        self.assertFalse(self.out.exists())
+
     def test_missing_profile_and_non_destructive_error(self) -> None:
         self.out = self.root / "report-no-profile"
         self.report("--profile", self.root / "absent")
@@ -346,7 +389,7 @@ class ConsumerTests(unittest.TestCase):
                 "git_base_sha": lock["git_base_sha"], "frozen_plan": save(self.root, sid, lock),
                 "started_at": STAMP, "ended_at": "2026-01-01T00:26:00Z", "sources": sources,
             })
-        self.bundle.write_bytes(encode({"kind": "bundle", "schema_version": 1, "series": series}))
+        self.bundle.write_bytes(encode({"kind": "bundle", "schema_version": 1, "series": series, "synthetic": True}))
         profile_path = self.root / "package-profile.json"
         profile_path.write_bytes(encode(profile))
         scope = self.scope(["pr-62"], plan["candidate_sha"])
@@ -873,6 +916,183 @@ class ExperimentCliTests(unittest.TestCase):
         self.assertEqual(occupied.read_bytes(), b"keep this")
         self.assertEqual(link.readlink(), target)
         self.assertFalse(target.exists())
+
+
+class BaselineCliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.registry = self.root / "registry.json"
+
+    def cli(self, *args: str | Path, code: int = 0, error: str | None = None) -> str:
+        proc = subprocess.run(
+            [sys.executable, CLI, "baseline", *args], capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, code, proc.stderr)
+        if error is not None:
+            self.assertIn(error, proc.stderr)
+        return proc.stdout
+
+    def files(
+        self, name: str, evidence: tuple[dict, dict, list[dict], dict, dict],
+    ) -> list[str | Path]:
+        decision, frozen, calibrations, holdout, broken = evidence
+        documents = [("policy", decision), ("gates", frozen)]
+        documents.extend(("calibration", calibration) for calibration in calibrations)
+        documents.extend((("holdout", holdout), ("broken", broken)))
+        args: list[str | Path] = []
+        for i, (flag, doc) in enumerate(documents):
+            path = self.root / f"{name}-{i}-{flag}.json"
+            path.write_bytes(encode(doc))
+            args.extend(("--" + flag, path))
+        return args
+
+    def approval_args(self, name: str, target: str) -> list[str | Path]:
+        evidence = role_evidence(target=target)
+        path = self.root / f"{name}-proposal.json"
+        path.write_bytes(encode(propose(*evidence)))
+        return [
+            "approve", *self.files(name, evidence), "--proposal", path,
+            "--registry", self.registry, "--approval-ref", name,
+        ]
+
+    def test_gates_and_propose_write_results_without_replacing_files(self) -> None:
+        for name, evidence, status, code in (
+            ("ready", role_evidence(), "ready", 0),
+            ("short", role_evidence(repetitions=12), "insufficient_data", 3),
+            ("undetected", role_evidence(broken_fails=False), "not_confirmed", 3),
+        ):
+            with self.subTest(status=status):
+                args = self.files(name, evidence)
+                proposal_path = self.root / f"{name}-proposal.json"
+                self.cli("propose", *args, "--out", proposal_path, code=code)
+                original = proposal_path.read_bytes()
+                self.assertEqual(loads(original)["status"], status)
+                self.cli("propose", *args, "--out", proposal_path, code=2)
+                self.assertEqual(proposal_path.read_bytes(), original)
+                if name == "undetected":
+                    continue
+                gates_path = self.root / f"{name}-gates.json"
+                policy_and_calibration = args[:2] + args[4:6]
+                self.cli("gates", *policy_and_calibration, "--out", gates_path, code=code)
+                original = gates_path.read_bytes()
+                self.assertEqual(loads(original)["status"], status)
+                self.cli("gates", *policy_and_calibration, "--out", gates_path, code=2)
+                self.assertEqual(gates_path.read_bytes(), original)
+        invalid_path = self.root / "invalid.json"
+        invalid_path.write_bytes(b"not JSON")
+        absent = self.root / "not written.json"
+        self.cli("gates", "--policy", invalid_path, "--calibration", invalid_path,
+                 "--out", absent, code=2, error="invalid_json")
+        self.assertFalse(absent.exists())
+
+    def test_unapproved_proposal_does_not_replace_the_current_baseline(self) -> None:
+        self.cli(*self.approval_args("initial", TARGET))
+        first = loads(self.cli("show", "--registry", self.registry))["current"][0]["baseline_id"]
+
+        evidence = role_evidence(grader_version="2")
+        proposal_path = self.root / "new.json"
+        args = self.files("new", evidence)
+        self.cli("propose", *args, "--out", proposal_path)
+        profile = self.root / "profile.json"
+        shown = loads(self.cli("show", "--registry", self.registry, "--target", TARGET,
+                               "--variant", "manual", "--out", profile))
+        self.assertEqual([entry["baseline_id"] for entry in shown["current"]], [first])
+        self.assertEqual(loads(profile.read_bytes())["quality_baseline_id"], first)
+        self.cli("show", "--registry", self.registry, "--out", profile, code=2)
+
+        self.cli("approve", *args, "--proposal", proposal_path, "--registry", self.registry,
+                 "--approval-ref", "reviewed")
+        self.cli("switch", "--registry", self.registry, "--target", TARGET, "--variant", "manual",
+                 "--to", first, "--approval-ref", "rollback", "--reason", "use known baseline")
+        shown = loads(self.cli("show", "--registry", self.registry))
+        self.assertEqual([entry["baseline_id"] for entry in shown["current"]], [first])
+        self.assertEqual(shown["history"][0]["proposal"]["arm"]["grader_version"], "2")
+        self.cli("switch", "--registry", self.registry, "--target", TARGET, "--variant", "manual",
+                 "--withdraw", "--approval-ref", "pause", "--reason", "no active trial")
+        shown = loads(self.cli("show", "--registry", self.registry))
+        self.assertEqual(shown["current"], [])
+        self.assertEqual([entry["approved_at"] for entry in shown["history"]],
+                         [event["at"] for event in shown["events"][:2]])
+
+    def test_approval_recomputes_status_and_evidence_bindings(self) -> None:
+        not_confirmed = role_evidence(broken_fails=False)
+        correct = propose(*not_confirmed)
+        ready = role_evidence()
+        verified = propose(*ready)
+        calibration = ready[2][0]
+        relabeled_agent = dict(
+            calibration, metric_profile_id=FE_TARGET,
+            execution=dict(calibration["execution"], agent="qa:fe-tester"),
+        )
+        relabeled_mode = dict(calibration, execution=dict(calibration["execution"], mode="automated"))
+        proposal_path = self.root / "proposal.json"
+        changed_inputs = (
+            ("not-ready", not_confirmed, correct, "proposal_not_ready"),
+            ("forged", not_confirmed, dict(correct, status="ready"), "proposal_mismatch"),
+            ("backdated", (ready[0], dict(ready[1], computed_at="2026-01-02T00:00:00Z"), *ready[2:]),
+             verified, "gates_before_calibration_end"),
+            ("replaced-gates", (ready[0], dict(ready[1], computed_at=END), *ready[2:]),
+             verified, "gates_mismatch"),
+            ("relabeled-agent", (dict(ready[0], target=FE_TARGET), ready[1], [relabeled_agent], *ready[3:]),
+             verified, "execution_mismatch"),
+            ("relabeled-mode", (dict(ready[0], variant="automated"), ready[1], [relabeled_mode], *ready[3:]),
+             verified, "execution_mismatch"),
+            ("changed-stop", (*ready[:4],
+                             dict(ready[4], stop=dict(ready[4]["stop"], max_attempts_per_repetition=3))),
+             verified, "second_variable"),
+        )
+        for name, evidence, supplied, error in changed_inputs:
+            with self.subTest(name=name):
+                proposal_path.write_bytes(encode(supplied))
+                self.cli("approve", *self.files(name, evidence), "--proposal", proposal_path,
+                         "--registry", self.registry, "--approval-ref", "ticket",
+                         code=2, error=error)
+                self.assertFalse(self.registry.exists())
+
+    def test_concurrent_processes_approve_two_roles_without_losing_an_event(self) -> None:
+        commands = ([sys.executable, CLI, "baseline", *self.approval_args(name, target)]
+                    for name, target in (("be", TARGET), ("fe", FE_TARGET)))
+        with (
+            subprocess.Popen(next(commands), stdout=subprocess.PIPE, stderr=subprocess.PIPE) as be,
+            subprocess.Popen(next(commands), stdout=subprocess.PIPE, stderr=subprocess.PIPE) as fe,
+        ):
+            for proc in (be, fe):
+                _, stderr = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 0, stderr.decode())
+        registry = loads(self.registry.read_bytes())
+        self.assertEqual({entry["target"] for entry in registry["baselines"]}, {TARGET, FE_TARGET})
+        self.assertEqual(len(registry["events"]), 2)
+        for target in (TARGET, FE_TARGET):
+            self.assertEqual(len(current(registry, target)), 1)
+
+    def test_switch_refuses_a_symlinked_registry_lock(self) -> None:
+        self.cli(*self.approval_args("initial", TARGET))
+        original = self.registry.read_bytes()
+        lock = self.registry.with_name(self.registry.name + ".lock")
+        lock.unlink()
+        lock.symlink_to(self.registry)
+
+        self.cli("switch", "--registry", self.registry, "--target", TARGET, "--variant", "manual",
+                 "--withdraw", "--approval-ref", "pause", "--reason", "no active trial",
+                 code=2, error="occupied_output: registry")
+        self.assertEqual(self.registry.read_bytes(), original)
+
+    def test_registry_update_detects_a_writer_ignoring_the_lock(self) -> None:
+        proposal = propose(*role_evidence())
+        initial = approve(None, proposal, approval_ref="initial", at=APPROVED)
+        external = encode(initial) + b"\n"
+        self.registry.write_bytes(encode(initial))
+        replacement = propose(*role_evidence(grader_version="2"))
+
+        def bypass_lock(previous: dict | None) -> dict:
+            self.registry.write_bytes(external)
+            return approve(previous, replacement, approval_ref="replacement", at=REPLACED)
+
+        with self.assertRaisesRegex(Invalid, "stale_registry"):
+            update_registry(self.registry, bypass_lock)
+        self.assertEqual(self.registry.read_bytes(), external)
 
 
 class BudgetCliTests(unittest.TestCase):

@@ -5,21 +5,33 @@ from decimal import Decimal
 from pathlib import Path
 
 from eval_adapters import read_source
+from eval_baseline import ComparisonBaselines
 from eval_contract import (
     ARMS,
     Invalid,
     arms,
+    case_sha256,
     digest,
     document,
     loads,
+    repetition_order,
     require,
     timestamp,
     validate_bundle,
     validate_frozen,
 )
 from eval_evidence import attempt_facts, load_evidence, proof_key, reconcile, unit
-from eval_experiment import experiment_sha256, replay_audit, validate_plan
-from eval_metrics import cost_totals, duration, measure, summarize, unavailable
+from eval_experiment import audited_execution, experiment_sha256, replay_audit, validate_plan
+from eval_metrics import (
+    cost_totals,
+    duration,
+    measure,
+    summarize,
+    unavailable,
+    unit_exhausted,
+    unit_unfinished,
+    unit_wait,
+)
 
 
 def _matrix(plan: dict) -> dict:
@@ -34,7 +46,21 @@ def _matrix(plan: dict) -> dict:
     }
 
 
-def _check_audit(row: dict, experiment: dict, roots: dict[str, Path]) -> None:
+_NO_MODEL_HISTORY = {"code": "missing_field", "field": "actual_models"}
+
+
+def _nobody_answered(row: dict, checked: dict) -> bool:
+    """Whether the audit confirms that every role without a model history gave no answer."""
+    unanswered = {d["field"] for d in checked["deviations"] if d["code"] == "missing_response"}
+    return _NO_MODEL_HISTORY in row["issues"] and all(
+        role["actual_models"] or f"uses.{role['role']}" in unanswered
+        for role in row["observed"]["roles"]
+    )
+
+
+def _check_audit(
+    row: dict, experiment: dict, roots: dict[str, Path], execution: dict | None,
+) -> None:
     try:
         ref = row["evidence"].get("audit")
         require(ref is not None, "evidence.audit", "missing_audit")
@@ -52,11 +78,26 @@ def _check_audit(row: dict, experiment: dict, roots: dict[str, Path]) -> None:
         row["issues"].append(dict(error.issue, proof="audit"))
         return
 
-    row["audit_status"] = checked["quality"]
-    if checked["deviations"]:
-        row["experiment_deviations"] = checked["deviations"]
+    completed = row["execution_status"] == "completed"
+    deviations = checked["deviations"]
+    if not completed:
+        # A timed-out process is not expected to return every requested response.
+        deviations = [d for d in deviations if d["code"] not in ("missing_request", "missing_response")]
+    if execution is not None:
+        try:
+            row["execution"] = audited_execution(
+                experiment["profile"], checked, execution, completed=completed,
+            )
+        except Invalid as error:
+            deviations = [*deviations, error.issue]
+
+    row["audit_status"] = "disqualified" if deviations else "accepted"
+    if deviations:
+        row["experiment_deviations"] = deviations
         row["attempt_verdict"] = "disqualified"
         row["issues"].append({"code": "experiment_deviation", "field": "evidence.audit"})
+    elif not completed and _nobody_answered(row, checked):
+        row["issues"].remove(_NO_MODEL_HISTORY)
 
 
 def _check_attempt(
@@ -78,8 +119,9 @@ def _check_attempt(
         "plan_mismatch",
     )
     experiment = plan.get("experiments", {}).get(row["arm"])
-    if row["execution_status"] == "completed" and experiment is not None:
-        _check_audit(row, experiment, roots)
+    execution = plan.get("execution")
+    if experiment is not None and (row["execution_status"] == "completed" or execution is not None):
+        _check_audit(row, experiment, roots, execution)
         if row["issues"]:
             row["functional_outcome"] = "unknown"
 
@@ -143,8 +185,6 @@ def _limits(
 ) -> list[dict]:
     limits = plan["stop"]
     problems = []
-    if series.get("stop_reason"):
-        problems.append({"code": "stopped", "field": "stop_reason"})
     if limits["time"] is not None:
         limit = limits["time"]["amount"]
         if elapsed is None or elapsed > limit:
@@ -245,6 +285,16 @@ def distinct_rows(rows: list[dict]) -> tuple[list[dict], list[dict]]:
     return rows, issues
 
 
+def _missing_repetitions_exhausted(rows: list[dict], missing: list[tuple], maximum: int) -> bool:
+    groups: dict[tuple, list[dict]] = {key: [] for key in missing}
+    for row in rows:
+        group = groups.get(unit(row)[1:])
+        if group is not None:
+            group.append(row)
+
+    return all(unit_exhausted(group, maximum) for group in groups.values())
+
+
 def _collect(
     series: dict,
     roots: dict[str, Path],
@@ -252,6 +302,7 @@ def _collect(
     control_profile: dict | None,
     *,
     calibration: bool = False,
+    baselines: ComparisonBaselines | None = None,
 ) -> dict:
     sid = series["series_id"]
     issues, rows = [], []
@@ -269,6 +320,8 @@ def _collect(
     else:
         require(not calibration, "series.frozen_plan", "missing_field")
         issues.append({"code": "missing_field", "field": "series.frozen_plan"})
+    baseline = None
+    checked_registry = False
     if calibration:
         require(plan["purpose"] == "single_arm", "plan.purpose", "not_single_arm")
         profile = plan["profile"]
@@ -276,19 +329,26 @@ def _collect(
         require(plan["purpose"] != "single_arm", "plan.purpose", "single_arm")
         if plan["purpose"] == "claude_control":
             profile = control_profile
+        elif baselines is not None and plan["candidate"]["uses_model"]:
+            checked_registry = True
+            approved, problems = baselines.check(plan)
+            issues.extend(problems)
+            if approved is not None:
+                baseline = {key: approved[key] for key in ("baseline_id", "target", "variant", "approved_at")}
 
-    if profile is None:
-        issues.append({"code": "missing_baseline", "field": "profile"})
-    elif plan:
-        try:
-            document(profile, "profile")
-            require(
-                digest(profile) == plan["profile_sha256"],
-                "profile_sha256",
-                "baseline_mismatch",
-            )
-        except Invalid as error:
-            issues.append(error.issue)
+    if not checked_registry:
+        if profile is None:
+            issues.append({"code": "missing_baseline", "field": "profile"})
+        elif plan:
+            try:
+                document(profile, "profile")
+                require(
+                    digest(profile) == plan["profile_sha256"],
+                    "profile_sha256",
+                    "baseline_mismatch",
+                )
+            except Invalid as error:
+                issues.append(error.issue)
     if plan:
         try:
             require(
@@ -355,6 +415,11 @@ def _collect(
     try:
         elapsed = duration(series.get("started_at"), series.get("ended_at"))
         if plan:
+            if (stop := series.get("stop_reason")) and not (
+                stop == "incomplete" and missing
+                and _missing_repetitions_exhausted(rows, missing, plan["stop"]["max_attempts_per_repetition"])
+            ):
+                issues.append({"code": "stopped", "field": "stop_reason"})
             issues.extend(_limits(plan, series, rows, elapsed))
             if elapsed is None:
                 issues.append({"code": "missing_field", "field": "series.duration"})
@@ -373,6 +438,7 @@ def _collect(
     return {
         "series_id": sid,
         "plan": plan,
+        "baseline": baseline,
         "differences": plan["differences"] if plan else [],
         "execution": execution,
         "reasons": issues,
@@ -458,6 +524,12 @@ def _compare(entry: dict, summaries: dict) -> None:
         ):
             entry["reasons"].append({"code": "missing_metric", "field": key})
     comparable = not entry["reasons"]
+    execution = entry["execution"]
+    # For an incomplete stop, _collect omits "stopped" only if all missing repetitions are exhausted.
+    reliability_only = (
+        execution["stop_reason"] == "incomplete" and bool(execution["missing_required"])
+        and all(reason["code"] in {"missing_repetition", "missing_metric"} for reason in entry["reasons"])
+    )
     trends = set()
     for key in sorted(specs):
         spec = specs[key]
@@ -482,7 +554,8 @@ def _compare(entry: dict, summaries: dict) -> None:
             "decision": "unknown" if required else "informational",
             "reason": "not_comparable" if required else "not_gated",
         }
-        if comparable and left["state"] == right["state"] == "measured":
+        decidable = comparable or (reliability_only and required and key == "unfinished_rate")
+        if decidable and left["state"] == right["state"] == "measured":
             base = left["value"]
             delta = right["value"] - base
             metric.update(
@@ -511,11 +584,9 @@ def _compare(entry: dict, summaries: dict) -> None:
         entry["change"] = (
             "mixed" if len(trends) > 1 else next(iter(trends), "unchanged")
         )
-        entry["verdict"] = (
-            "FAIL"
-            if any(r["decision"] == "fail" for r in entry["rule_results"])
-            else "PASS"
-        )
+        entry["verdict"] = "PASS"
+    if (comparable or reliability_only) and any(r["decision"] == "fail" for r in entry["rule_results"]):
+        entry["verdict"] = "FAIL"
 
 
 def _decide(entry: dict) -> None:
@@ -574,8 +645,43 @@ def _decide(entry: dict) -> None:
                 )
 
 
+def _candidate_units(plan: dict, attempts: list[dict]) -> tuple[list[dict], list[dict]]:
+    groups = defaultdict(list)
+    for row in attempts:
+        groups[unit(row)[2:]].append(row)
+    cases, units = [], []
+    maximum = plan["stop"]["max_attempts_per_repetition"]
+    for case in plan["cases"]:
+        ids = sorted(case["repetition_ids"], key=repetition_order)
+        public = {key: case[key] for key in ("case_id", "case_version", "family_id", "input_sha256")}
+        cases.append(dict(public, case_sha256=case_sha256(case), repetition_ids=ids))
+        for rep in ids:
+            group = groups.get((case["case_id"], case["case_version"], rep), [])
+            last = group[-1] if group else None
+            units.append({
+                "case_id": case["case_id"], "case_version": case["case_version"],
+                "repetition_id": rep,
+                "outcome": last["functional_outcome"] if last else "unknown",
+                "unfinished": unit_unfinished(group),
+                "disqualified": any(row.get("audit_status") == "disqualified" for row in group),
+                "attempt_count": len(group),
+                "exhausted": unit_exhausted(group, maximum),
+                "execution": last.get("execution") if last else None,
+                "wait_s": unit_wait(group),
+                "work_cost": [
+                    {
+                        "basis": cost["basis"], "unit": cost["unit"], "amount": cost["scopes"]["work"],
+                        **({"window": cost["window"]} if cost["window"] else {}),
+                    }
+                    for cost in cost_totals(group) if "work" in cost["scopes"]
+                ],
+            })
+
+    return cases, units
+
+
 def build_candidate(bundle: dict, roots: dict[str, Path]) -> dict:
-    """Summarize one calibration series without approving it as a baseline."""
+    """Summarize one single-arm series without approving it as a baseline."""
     validate_bundle(bundle)
     require(len(bundle["series"]) == 1, "bundle.series")
     entry = _collect(bundle["series"][0], roots, None, None, calibration=True)
@@ -585,15 +691,12 @@ def build_candidate(bundle: dict, roots: dict[str, Path]) -> dict:
     planned = [row for row in rows if row["scope"] == "required"]
     summary = summarize(planned, profile)
     reliability = summary["counts"]
-    disqualified = [
-        unit(row) for row in planned if row.get("audit_status") == "disqualified"
-    ]
+    disqualified = {unit(row) for row in planned if row.get("audit_status") == "disqualified"}
     reliability["disqualified"] = len(disqualified)
     quality = summary
     if disqualified:
         # Exclude the whole unit, including any earlier retries, from the quality sample.
-        excluded = set(disqualified)
-        accepted = [row for row in planned if unit(row) not in excluded]
+        accepted = [row for row in planned if unit(row) not in disqualified]
         quality = summarize(accepted, profile)
 
     expected = _required_repetitions(plan)
@@ -605,6 +708,7 @@ def build_candidate(bundle: dict, roots: dict[str, Path]) -> dict:
         metrics[key] = metric
 
     missing = execution["missing_required"]
+    cases, units = _candidate_units(plan, planned)
     candidate = {
         "kind": "baseline_candidate",
         "schema_version": 1,
@@ -615,6 +719,17 @@ def build_candidate(bundle: dict, roots: dict[str, Path]) -> dict:
         "plan_sha256": plan["plan_sha256"],
         "profile": plan["profile"],
         "candidate": plan["candidate"],
+        "metric_profile_id": plan["metric_profile_id"],
+        "metric_profile": profile,
+        "split": plan["split"],
+        "stop": plan["stop"],
+        "execution": plan.get("execution"),
+        "frozen_at": plan["frozen_at"],
+        "started_at": execution["started_at"],
+        "ended_at": execution["ended_at"],
+        "baseline_gates_sha256": plan.get("baseline_gates_sha256"),
+        "cases": cases,
+        "units": units,
         "metrics": metrics,
         "attempts": len(rows),
         "reliability": reliability,
@@ -637,18 +752,23 @@ def build_candidate(bundle: dict, roots: dict[str, Path]) -> dict:
 def build_result(
     bundle: dict,
     roots: dict[str, Path],
-    profile: dict | None,
+    profile: dict | None = None,
     control_profile: dict | None = None,
+    *,
+    registry: dict | None = None,
 ) -> dict:
-    """Build decisions against the approved profile for each series purpose."""
+    """Build decisions against active role baselines or an exempt series' profile."""
 
     validate_bundle(bundle)
+    checked_registry = ComparisonBaselines(registry)
+    baselines = None if bundle.get("synthetic") else checked_registry
+
     series = [
-        _collect(item, roots, profile, control_profile)
+        _collect(item, roots, profile, control_profile, baselines=baselines)
         for item in sorted(bundle["series"], key=lambda s: s["series_id"])
     ]
     _cross_checks(series)
-    registry, rows = {}, []
+    evidence_index, rows = {}, []
     for entry in series:
         _decide(entry)
         for row in entry["execution"]["attempts"]:
@@ -665,7 +785,7 @@ def build_result(
                 }
                 evidence["verified"] = key not in invalid
                 identity = digest(evidence)
-                registry[identity] = evidence
+                evidence_index[identity] = evidence
                 links[key] = identity
             row["evidence"] = links
     return {
@@ -674,5 +794,5 @@ def build_result(
         "synthetic": bundle.get("synthetic", False),
         "series": series,
         "totals": cost_totals(rows),
-        "evidence": registry,
+        "evidence": evidence_index,
     }

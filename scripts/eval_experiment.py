@@ -6,6 +6,10 @@ from collections.abc import Callable
 from datetime import date
 
 from eval_contract import (
+    AGENT_ROLES,
+    EXECUTION_MODES,
+    QA_PLANNER,
+    QA_REVIEWER,
     Invalid,
     arms,
     digest,
@@ -55,34 +59,8 @@ _ALIASES = {
     "claude-opus-5.6": "claude-opus-5-6",
     "claude-sonnet-5.6": "claude-sonnet-5-6",
 }
-_QA_PLANNER = "qa:test-planner"
-_QA_REVIEWER = "qa:test-plan-reviewer"
-_AGENT_ROLES = {
-    _QA_PLANNER: "plan",
-    _QA_REVIEWER: "advisor",
-    "qa:config-author": "plan",
-    "qa:be-tester": "tester",
-    "qa:fe-tester": "tester",
-    "qa:desktop-tester": "tester",
-    "code-review:security-auditor": "code_review",
-    "code-review:code-quality-auditor": "code_review",
-    "code-review:documentation-auditor": "code_review",
-    "code-review:challenger": "challenger",
-    "code-review:cross-verifier": "challenger",
-    "code-review:overview-reader": "challenger",
-    "code-review:composition-analyst": "analyst",
-    "code-review:decision-analyst": "analyst",
-    "code-review:feedback-analyzer": "analyst",
-    "code-review:fix-auto": "executor",
-    "delivery:implementer": "executor",
-    "delivery:task-reviewer": "code_review",
-    "python-developer:developer": "executor",
-    "frontend-developer:developer": "executor",
-    "php-developer:developer": "executor",
-    "rust-developer:developer": "executor",
-}
 _KNOWN_ROLES = {
-    "default", "smol", "slow", "commit", "judge", *_AGENT_ROLES, *_AGENT_ROLES.values(),
+    "default", "smol", "slow", "commit", "judge", *AGENT_ROLES, *AGENT_ROLES.values(),
 }
 _BASE_FIELDS = ("edition", "harness_version", "session", "launch", "tools", "frozen_predecessors")
 _RAW_FIELDS = ("processes", "requests", "responses")
@@ -183,14 +161,14 @@ def _route(route: dict, path: str, unattended: bool, as_of: date | None) -> None
 def _agent_binding(profile: dict, agent: str) -> str:
     if agent in profile["agents"] or agent in profile["roles"]:
         return agent
-    return _AGENT_ROLES.get(agent, agent)
+    return AGENT_ROLES.get(agent, agent)
 
 
 def _pairs(profile: dict) -> list[tuple[str, str]]:
     groups = {role: [role] for role in profile["roles"]}
-    for agent, role in _AGENT_ROLES.items():
+    for agent, role in AGENT_ROLES.items():
         # The QA planner and its reviewer have their own pair of effective bindings.
-        if agent not in (_QA_PLANNER, _QA_REVIEWER) and (
+        if agent not in (QA_PLANNER, QA_REVIEWER) and (
             agent in profile["agents"] or agent in profile["roles"]
         ):
             groups.setdefault(role, []).append(agent)
@@ -203,7 +181,7 @@ def _pairs(profile: dict) -> list[tuple[str, str]]:
         pairs.update((a, b) for a in groups.get(left, ()) for b in groups.get(right, ()))
     for main in (profile["session"], launch["continue"]):
         pairs.update((main, b) for b in groups.get("challenger", ()))
-    pairs.add((_agent_binding(profile, _QA_PLANNER), _agent_binding(profile, _QA_REVIEWER)))
+    pairs.add((_agent_binding(profile, QA_PLANNER), _agent_binding(profile, QA_REVIEWER)))
     return sorted(pairs)
 
 
@@ -234,7 +212,7 @@ def check(profile: dict, *, unattended: bool = False, as_of: date | None = None)
             path = f"experiment.{group}.{name}"
             text(name, f"experiment.{group}")
             if group == "agents":
-                require(name in _AGENT_ROLES, path, "unknown_agent")
+                require(name in AGENT_ROLES, path, "unknown_agent")
                 require(name not in profile["roles"], "experiment.agents", "duplicate_id")
             else:
                 require(name in _KNOWN_ROLES, path, "unknown_role")
@@ -375,6 +353,9 @@ def validate_plan(
     """
     experiments = frozen.get("experiments")
     single = frozen["purpose"] == "single_arm"
+    execution = frozen.get("execution")
+    if execution is not None:
+        require(experiments is not None, "plan.experiments", "missing_experiment")
     if judging_roles is not None and (single or experiments is not None):
         require(
             experiments is not None and "judging" in experiments,
@@ -426,6 +407,12 @@ def validate_plan(
                 )
         else:
             arm = frozen["profile"]["baseline"] if name == "baseline" else frozen[name]
+            if execution is not None:
+                require(
+                    _agent_binding(profile, execution["agent"]) in bindings,
+                    path + ".uses",
+                    "target_mismatch",
+                )
             require(
                 arm["edition"] == profile["edition"]
                 and arm["harness_version"] == profile["harness_version"]
@@ -438,15 +425,38 @@ def validate_plan(
     if not single:
         before, after = (experiments[arm] for arm in arms(frozen))
         variable = frozen["variable"]
+        kind = variable["kind"]
         require(before["uses"] == after["uses"], "plan.experiments.uses", "second_variable")
         left, right = before["profile"], after["profile"]
-        if variable["kind"] == "plugin":
+        if kind == "plugin":
             require(left == right, "plan.experiments", "second_variable")
+        elif kind == "harness":
+            require(
+                all(
+                    left[key] == right[key]
+                    for key in left
+                    if key not in ("harness_version", "experiment_id")
+                ),
+                "plan.experiments",
+                "second_variable",
+            )
+        elif kind == "configuration":
+            require(
+                all(left[key] == right[key] for key in _BASE_FIELDS),
+                "plan.experiments",
+                "second_variable",
+            )
+            for group in ("roles", "agents"):
+                require(
+                    left[group].keys() == right[group].keys(),
+                    f"plan.experiments.{group}",
+                    "second_variable",
+                )
         else:
             change = _single_change(left, right)
             name = variable["name"]
             require(change["name"] == name, "plan.variable.name", "second_variable")
-            if variable["kind"] == "model":
+            if kind == "model":
                 group = change["group"]
                 old_route = left["routes"][left[group][name]["route"]]
                 new_route = right["routes"][right[group][name]["route"]]
@@ -583,7 +593,9 @@ def _audit_response(
 
 
 def _deviations(profile: dict, bindings: dict[str, dict], telemetry: dict) -> list[dict]:
-    fields(telemetry, "telemetry", " ".join(_RAW_FIELDS))
+    fields(telemetry, "telemetry", " ".join(_RAW_FIELDS), "execution_mode")
+    if "execution_mode" in telemetry:
+        require(telemetry["execution_mode"] in EXECUTION_MODES, "telemetry.execution_mode")
     deviations: list[dict] = []
     processes = _records(telemetry["processes"], "processes", "process_id", _process, deviations)
     requests = _records(telemetry["requests"], "requests", "request_id", _request, deviations)
@@ -673,17 +685,51 @@ def audit(profile: dict, uses: list[str], telemetry: dict, *, run_id: str, attem
     }
 
 
+def audited_execution(
+    profile: dict, checked: dict, expected: dict, *, completed: bool,
+) -> dict:
+    """Check runner evidence before resolving sibling agents to the same role."""
+    mode = checked.get("execution_mode")
+    require(mode == expected["mode"], "experiment_audit.execution_mode", "execution_mismatch")
+    agent = expected["agent"]
+    binding = _agent_binding(profile, agent)
+    processes = set()
+    for process in checked["processes"]:
+        name = process["agent"]
+        if name is not None and _agent_binding(profile, name) == binding:
+            require(name == agent, "experiment_audit.processes.agent", "execution_mismatch")
+            processes.add(process["process_id"])
+
+    if completed:
+        requests = {
+            request["request_id"] for request in checked["requests"]
+            if request["process_id"] in processes
+        }
+        require(
+            any(
+                response["request_id"] in requests and response.get("error") is None
+                for response in checked["responses"]
+            ),
+            "experiment_audit.processes.agent",
+            "execution_mismatch",
+        )
+
+    return {"agent": agent if processes else None, "mode": mode}
+
+
 def replay_audit(
     profile: dict, uses: list[str], recorded: dict, *, run_id: str, attempt_id: str,
 ) -> dict:
     """Recompute the evidence against the expected identity, never the claimed verdict."""
     document(recorded, "experiment_audit")
     fields(recorded, "experiment_audit", "kind schema_version run_id attempt_id "
-           "experiment_sha256 uses quality deviations " + " ".join(_RAW_FIELDS))
+           "experiment_sha256 uses quality deviations " + " ".join(_RAW_FIELDS), "execution_mode")
     for key, expected in (("run_id", run_id), ("attempt_id", attempt_id), ("uses", uses)):
         require(recorded[key] == expected, f"experiment_audit.{key}", "identity_conflict")
-    result = audit(profile, uses, {key: recorded[key] for key in _RAW_FIELDS},
-                   run_id=run_id, attempt_id=attempt_id)
+    telemetry = {key: recorded[key] for key in _RAW_FIELDS}
+    if "execution_mode" in recorded:
+        telemetry["execution_mode"] = recorded["execution_mode"]
+    result = audit(profile, uses, telemetry, run_id=run_id, attempt_id=attempt_id)
     require(recorded["experiment_sha256"] == result["experiment_sha256"],
             "experiment_audit.experiment_sha256", "identity_conflict")
     return result

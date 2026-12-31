@@ -13,6 +13,34 @@ SCOPES = ("required", "informational")
 DIRECTIONS = ("higher", "lower", "neutral")
 BASES = ("paid", "quota", "tariff", "forecast")
 ARMS = ("baseline", "candidate")
+BLOCKING_METRICS = {"success_rate": "higher", "unfinished_rate": "lower"}
+EXECUTION_MODES = ("manual", "automated")
+QA_PLANNER = "qa:test-planner"
+QA_REVIEWER = "qa:test-plan-reviewer"
+AGENT_ROLES = {
+    QA_PLANNER: "plan",
+    QA_REVIEWER: "advisor",
+    "qa:config-author": "plan",
+    "qa:be-tester": "tester",
+    "qa:fe-tester": "tester",
+    "qa:desktop-tester": "tester",
+    "code-review:security-auditor": "code_review",
+    "code-review:code-quality-auditor": "code_review",
+    "code-review:documentation-auditor": "code_review",
+    "code-review:challenger": "challenger",
+    "code-review:cross-verifier": "challenger",
+    "code-review:overview-reader": "challenger",
+    "code-review:composition-analyst": "analyst",
+    "code-review:decision-analyst": "analyst",
+    "code-review:feedback-analyzer": "analyst",
+    "code-review:fix-auto": "executor",
+    "delivery:implementer": "executor",
+    "delivery:task-reviewer": "code_review",
+    "python-developer:developer": "executor",
+    "frontend-developer:developer": "executor",
+    "php-developer:developer": "executor",
+    "rust-developer:developer": "executor",
+}
 
 
 def arms(plan: dict) -> tuple[str, ...]:
@@ -72,6 +100,20 @@ def encode(value: object) -> bytes:
 
 def digest(value: object) -> str:
     return hashlib.sha256(encode(value)).hexdigest()
+
+
+def case_sha256(case: dict) -> str:
+    """Identify an expanded catalog case independently of its selection."""
+    return digest({key: value for key, value in case.items() if key not in ("repetition_ids", "scope")})
+
+
+def repetition_order(repetition_id: str) -> tuple[int, int, str, str]:
+    """Sort numbered repeats numerically without changing legacy named repeats."""
+    if repetition_id.isascii() and repetition_id.isdigit():
+        digits = repetition_id.lstrip("0")
+        return (0, len(digits), digits, repetition_id)
+
+    return (1, 0, repetition_id, repetition_id)
 
 
 def fields(obj: dict, path: str, required: str, optional: str = "") -> None:
@@ -255,7 +297,7 @@ def _experiment_fields(plan: dict, *, required: bool) -> None:
             text(name, path + ".uses")
 
 
-def _role_changes(plan: dict, name: str) -> list[dict]:
+def _experiment_changes(plan: dict, name: str | None = None) -> list[dict]:
     before, after = (plan["experiments"][arm]["profile"] for arm in ARMS)
     changes = []
     for group in ("roles", "agents", "routes"):
@@ -265,29 +307,58 @@ def _role_changes(plan: dict, name: str) -> list[dict]:
         if group == "routes":
             changes.extend(field_changes(group, left, right))
         else:
-            old, new = left.get(name, {}), right.get(name, {})
-            require(isinstance(old, dict) and isinstance(new, dict), path + "." + name)
-            changes.extend(field_changes(f"{group}.{name}", old, new))
+            names = sorted(left.keys() | right.keys()) if name is None else (name,)
+            for key in names:
+                old, new = left.get(key, {}), right.get(key, {})
+                require(isinstance(old, dict) and isinstance(new, dict), f"{path}.{key}")
+                changes.extend(field_changes(f"{group}.{key}", old, new))
     return changes
 
 
 def _compare(plan: dict, profile: dict) -> tuple[list, str]:
     variable = plan["variable"]
     kind = variable["kind"]
-    plugin = kind == "plugin"
+    edition = "omp" if plan["purpose"] == "omp_quality" else "claude"
+    profile_comparison = kind in ("harness", "configuration")
+    require(
+        kind in ("plugin", "model", "role") or (profile_comparison and edition == "omp"),
+        "plan.variable.kind",
+    )
     name = variable["name"]
     text(name, "plan.variable.name")
-    require(kind in ("plugin", "model", "role"), "plan.variable.kind")
-    group = "plugins" if plugin else "roles"
-    edition = "omp" if plan["purpose"] == "omp_quality" else "claude"
+    if profile_comparison:
+        require(name == ("omp" if kind == "harness" else "roles"), "plan.variable.name")
+    _experiment_fields(plan, required=kind == "role" or profile_comparison)
     left = normalize_arm(profile["baseline"], "profile.baseline", edition)
     right = normalize_arm(plan["candidate"], "plan.candidate", edition)
     require(
         right["revision"] == plan["candidate_sha"], "plan.candidate_sha", "stale_sha"
     )
+    if profile_comparison:
+        if kind == "harness":
+            before, after = left.pop("harness_version"), right.pop("harness_version")
+            # The shared experiment fingerprint includes the harness version.
+            del left["config_sha256"], right["config_sha256"]
+            changes = (
+                [{"path": "harness_version", "before": before, "after": after}]
+                if before != after else []
+            )
+        else:
+            require(
+                left.pop("roles").keys() == right.pop("roles").keys(),
+                "plan.candidate.roles",
+                "second_variable",
+            )
+            changes = _experiment_changes(plan)
+        require(left == right, "plan.candidate", "second_variable")
+        require(changes, "plan.variable", "no_change")
+        return changes, digest(left)
+
+    plugin = kind == "plugin"
+    group = "plugins" if plugin else "roles"
     require(name in left[group] and name in right[group], "plan.variable.name")
     if kind == "role":
-        changes = _role_changes(plan, name)
+        changes = _experiment_changes(plan, name)
     else:
         changes = field_changes(f"{group}.{name}", left[group][name], right[group][name])
         if kind == "model":
@@ -318,12 +389,7 @@ def _compare(plan: dict, profile: dict) -> tuple[list, str]:
     return changes, digest(left)
 
 
-def _metric_profile(plan: dict, profile: dict) -> dict:
-    mid = plan["metric_profile_id"]
-    profiles = profile["metric_profiles"]
-    require(isinstance(profiles, dict) and mid in profiles, "plan.metric_profile_id")
-    metrics = profiles[mid]
-    path = "profile.metric_profiles"
+def validate_metric_profile(metrics: dict, path: str) -> None:
     fields(
         metrics,
         path,
@@ -351,13 +417,13 @@ def _metric_profile(plan: dict, profile: dict) -> dict:
         )
         aggregation = spec.get("aggregation", metrics["aggregation"])
         require(aggregation in aggregations, path + ".aggregation")
-        if key == "success_rate":
+        if key in BLOCKING_METRICS:
             require(
                 spec["category"] == "quality"
                 and aggregation == "ratio"
-                and spec["direction"] == "higher"
+                and spec["direction"] == BLOCKING_METRICS[key]
                 and spec["unit"] == "fraction",
-                path + ".success_rate",
+                f"{path}.{key}",
             )
         elif key in ("cost", "cost_per_unit", "cost_per_success"):
             require(spec["category"] == "cost", path + ".category")
@@ -376,7 +442,6 @@ def _metric_profile(plan: dict, profile: dict) -> dict:
             )
         if spec["category"] == "cost":
             require(spec.get("basis") in BASES, path + ".basis")
-    return metrics
 
 
 def _rules(plan: dict, profile: dict, metrics: dict) -> None:
@@ -417,6 +482,36 @@ def _rules(plan: dict, profile: dict, metrics: dict) -> None:
     require(quality, "plan.rules.quality")
 
 
+def validate_execution(execution: dict, target: str, path: str) -> None:
+    """Bind the metric-profile target to a concrete agent, not its model role."""
+    fields(execution, path, "agent mode")
+    require(execution["mode"] in EXECUTION_MODES, path + ".mode")
+    family, _, name = target.partition(":")
+    plugin = {
+        "qa-scenario": "qa",
+        "fix-hidden-tests": "code-review",
+        "role-decisions": "code-review",
+    }.get(family)
+    expected = f"{plugin}:{name}" if plugin and name else target
+    require(expected in AGENT_ROLES, path + ".agent", "unsupported_target")
+    require(execution["agent"] == expected, path + ".agent", "target_mismatch")
+
+
+def validate_stop(stop: dict, path: str) -> None:
+    fields(stop, path, "max_attempts_per_repetition time cost")
+    positive(stop["max_attempts_per_repetition"], path + ".max_attempts_per_repetition")
+    for key in ("time", "cost"):
+        limit = stop[key]
+        if limit is not None:
+            field = f"{path}.{key}"
+            fields(limit, field, "amount unit" if key == "time" else "amount unit basis")
+            text(limit["unit"], field + ".unit")
+            number(limit["amount"], field + ".amount")
+            require(
+                limit["unit"] == "s" if key == "time" else limit["basis"] in BASES, field
+            )
+
+
 def freeze(catalog: dict, profile: dict, plan: dict, frozen_at: str) -> dict:
     families, inputs, cases = _index(catalog)
     document(plan, "plan")
@@ -430,7 +525,7 @@ def freeze(catalog: dict, profile: dict, plan: dict, frozen_at: str) -> dict:
         "plan",
         names + " kind schema_version level git_base_sha candidate_sha candidate split cases stop"
         + ("" if single else " variable rules"),
-        "purpose experiments" + ("" if single else " calibration"),
+        "purpose experiments execution" + (" baseline_gates_sha256" if single else " calibration"),
     )
     strings(plan, "plan", names)
     document(profile, "profile")
@@ -444,11 +539,20 @@ def freeze(catalog: dict, profile: dict, plan: dict, frozen_at: str) -> dict:
     require(plan["split"] in SPLITS, "plan.split")
     sha(plan["git_base_sha"], "plan.git_base_sha", 40)
     sha(plan["candidate_sha"], "plan.candidate_sha", 40)
-    metrics = _metric_profile(plan, profile)
+    profiles = profile["metric_profiles"]
+    mid = plan["metric_profile_id"]
+    require(isinstance(profiles, dict) and mid in profiles, "plan.metric_profile_id")
+    metrics = profiles[mid]
+    validate_metric_profile(metrics, "profile.metric_profiles")
+    if "execution" in plan:
+        validate_execution(plan["execution"], mid, "plan.execution")
     if single:
         require(profile["approved"] is False, "profile.approved")
         require(profile["baseline"] is None, "profile.baseline")
-        require(plan["split"] == "calibration", "plan.split", "split_conflict")
+        require(plan["split"] in ("calibration", "holdout"), "plan.split", "split_conflict")
+        if "baseline_gates_sha256" in plan:
+            require(plan["split"] == "holdout", "plan.baseline_gates_sha256", "split_conflict")
+            sha(plan["baseline_gates_sha256"], "plan.baseline_gates_sha256")
         candidate = plan["candidate"]
         require(isinstance(candidate, dict), "plan.candidate")
         arm = normalize_arm(candidate, "plan.candidate", candidate.get("edition"))
@@ -463,24 +567,9 @@ def freeze(catalog: dict, profile: dict, plan: dict, frozen_at: str) -> dict:
             "baseline_mismatch",
         )
         fields(plan["variable"], "plan.variable", "kind name")
-        _experiment_fields(plan, required=plan["variable"]["kind"] == "role")
         changes, common = _compare(plan, profile)
         _rules(plan, profile, metrics)
-    stop = plan["stop"]
-    fields(stop, "plan.stop", "max_attempts_per_repetition time cost")
-    positive(
-        stop["max_attempts_per_repetition"], "plan.stop.max_attempts_per_repetition"
-    )
-    for key in ("time", "cost"):
-        limit = stop[key]
-        if limit is not None:
-            path = "plan.stop." + key
-            fields(limit, path, "amount unit" if key == "time" else "amount unit basis")
-            text(limit["unit"], path + ".unit")
-            number(limit["amount"], path + ".amount")
-            require(
-                limit["unit"] == "s" if key == "time" else limit["basis"] in BASES, path
-            )
+    validate_stop(plan["stop"], "plan.stop")
     selected = set()
     for group in ("cases",) if single else ("cases", "calibration"):
         expanded = []

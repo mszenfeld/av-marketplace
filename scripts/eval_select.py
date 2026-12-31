@@ -45,8 +45,7 @@ class Rule:
     covered: bool = True
 
 
-# AVH-125 sets this to True only after an OMP baseline is approved and
-# av_eval_ready.py passes trusted TrialContract objects to bundle_evidence().
+# Only a release policy change in AVH-113 enables this requirement.
 OMP_BASELINE_REQUIRED = False
 
 WORK_KINDS: dict[str, str] = {
@@ -82,6 +81,7 @@ _DELIVERY = ("delivery-scenario", "delivery")
 _DEBUG = ("debug-scenario", "debug")
 _PLANNING = ("planning-scenario", "planner")
 _FIX = ("fix-hidden-tests", "fix")
+_FIX_AUTO = ("fix-hidden-tests", "fix-auto")
 _FLOW = ("full-flow", "flow")
 _REVIEW = ("code-review-omp", "code-review")
 
@@ -94,6 +94,7 @@ _COMPARE = "compare PASS: blocking rule, every case with its runs and current ju
 _ACCEPTANCE = "every required case passes its independent acceptance check in every repetition"
 _BLIND = "blind comparison with the approved baseline passes"
 _NO_RUNNER = "No tool runs this trial on a candidate revision yet."
+_INFORMATIONAL = "Informational until the release rules change (AVH-113)."
 
 TRIALS: dict[str, Trial] = {
     "l0": Trial(
@@ -125,14 +126,14 @@ TRIALS: dict[str, Trial] = {
     ),
     "qa-scenario": Trial(
         "QA scenario", "release", False, "scenario", _ACCEPTANCE, "omp", True, True,
-        re.compile(rf"plugins-omp/qa/(?!{_MANIFEST_FILE}$).+"), _NO_RUNNER,
+        re.compile(rf"plugins-omp/qa/(?!{_MANIFEST_FILE}$).+"), _INFORMATIONAL,
     ),
     "planning-scenario": Trial(
         "Planning scenario", "release", False, "plan", _ACCEPTANCE, "omp", True, True, None, _NO_RUNNER,
     ),
     "fix-hidden-tests": Trial(
         "Fix hidden tests", "release", False, "decision", "independent hidden tests pass and the fix keeps the existing tests",
-        "omp", True, True, _REVIEW_FILES, _NO_RUNNER,
+        "omp", True, True, _REVIEW_FILES, _INFORMATIONAL,
     ),
     "full-flow": Trial(
         "Full workflow", "release", False, "card", _ACCEPTANCE, "omp", True, True,
@@ -144,7 +145,7 @@ TRIALS: dict[str, Trial] = {
     ),
     "code-review-omp": Trial(
         "OMP Code Review", "release", False, "review", _BLIND, "omp", False, True,
-        _REVIEW_FILES, "No approved OMP baseline yet (AVH-125).",
+        _REVIEW_FILES, "No approved OMP baseline: the case set has no confirmed clean change or false alarm.",
     ),
 }
 
@@ -153,7 +154,7 @@ TRIALS: dict[str, Trial] = {
 ROLE_TARGETS: dict[str, tuple[Target, ...]] = {
     "plan": (_PLANNING, ("qa-scenario", "test-planner"), ("qa-scenario", "config-author")),
     "advisor": (_REPLAY, _REVIEWERS, ("qa-scenario", "test-plan-reviewer"), _DEBUG),
-    "executor": (_DELIVERY, _FIX, _DEBUG),
+    "executor": (_DELIVERY, _FIX, _FIX_AUTO, _DEBUG),
     "code_review": (
         _REVIEW, ("role-decisions", "security-auditor"), ("role-decisions", "code-quality-auditor"),
         ("role-decisions", "documentation-auditor"), _DELIVERY, _DEBUG,
@@ -212,7 +213,11 @@ RULES: tuple[Rule, ...] = (
         "The role decision comparison exercises this agent outside the main review.", (("role-decisions", "*"),),
     ),
     Rule(
-        "fixes", re.compile(r"plugins-omp/code-review/(?:agents/(?:fix-auto|composition-analyst|decision-analyst)\.md"
+        "fix-agent", re.compile(r"plugins-omp/code-review/agents/fix-auto\.md"),
+        "Hidden tests check this agent separately and as part of the full fix workflow.", (_FIX_AUTO, _FIX),
+    ),
+    Rule(
+        "fixes", re.compile(r"plugins-omp/code-review/(?:agents/(?:composition-analyst|decision-analyst)\.md"
                             r"|commands/fix(?:-all|-report)?\.md|skills/decision-gate/.+\.md)"),
         "Independent hidden tests check that fixes work and preserve existing behavior.", (_FIX,),
     ),

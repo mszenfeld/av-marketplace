@@ -157,8 +157,10 @@ zero findings, leaves the cost per finding unavailable.
 Runners should use OMP by default. If OMP is unavailable, stop and report
 the gap; never launch Claude Code in its place. Request a Claude Code
 control explicitly. Pass `--control-profile FILE` to report series with
-`purpose: claude_control`. These use their own approved baseline and thresholds;
-`--profile` supplies the OMP baseline. The report shows Claude Code
+`purpose: claude_control`. These use their own approved profile and thresholds.
+For real OMP comparisons with a model, pass the
+[role baseline registry](#approve-a-role-baseline) with `--baselines FILE`.
+The report shows Claude Code
 under “Zgodność z Claude Code”. Those controls do not contribute to any of
 the four answers or to release readiness. The `claude-only-pass` example
 shows a passing control alongside missing OMP baseline evidence. With only
@@ -239,8 +241,10 @@ and the forecast in these cases:
 The report can show an estimate for a series not yet present in the
 bundle, but has no execution to match it against.
 
-For several series without a package, “Osobno dla każdej roli” summarizes
-the individual directions without averaging unlike work. With a package,
+For several series without a package, the efficiency card summarizes
+individual directions without averaging unlike work. It uses “Osobno dla
+każdej roli” when every subject is a role and “Osobno dla każdej serii”
+otherwise. With a package,
 “Koszt i czas sprawdzenia paczki” shows the new cost of checking it only if
 every OMP series has a usable spent amount. It shows elapsed package check
 time and the estimated cost of missing trials separately. Missing amounts
@@ -503,9 +507,10 @@ compares their merge base with the head.
 ```sh
 python3 scripts/av_eval_ready.py select --base origin/master --head HEAD
 python3 scripts/av_eval_ready.py check --base origin/master --head HEAD --stage pr \
-  --l0 "$l0" --index "$index" --root "eval=$evidence_root" --out "$out"
+  --l0 "$l0" --index "$index" --baselines "$registry" --root "eval=$evidence_root" --out "$out"
 python3 scripts/av_eval_ready.py check --package "$package" --stage release \
-  --l0 "$l0" --index "$index" --root "eval=$evidence_root" --out "$out" --scope-out "$scope"
+  --l0 "$l0" --index "$index" --baselines "$registry" --root "eval=$evidence_root" \
+  --out "$out" --scope-out "$scope"
 ```
 
 `select` prints Markdown with the affected roles, reasons, paths and cost
@@ -523,21 +528,57 @@ from the trusted checkout. `check` exits `0` for `PASS` or `NOT_REQUIRED` and `1
 `INCOMPLETE`; the JSON is written in either case. Invalid input or an
 execution error returns `2`.
 
-`check --profile FILE` takes the approved OMP quality profile (the `profile`
-document described in [Before the first attempt](#before-the-first-attempt)).
-Today it changes only the OMP quality baseline status, not the readiness
-outcome. The Markdown summary does not print that status. The JSON written
-to `--out` includes:
+`check --baselines FILE` takes the approved OMP `baseline_registry`.
+Omit it only if you have no registry, because
+[that changes which evidence counts](#when-a-baseline-is-required).
+The Markdown summary shows OMP quality by target; the JSON written to
+`--out` includes:
 
-- `units[].omp_quality`: `state` is `not_applicable` when no selected trial
-  runs in the OMP edition, `missing` when there is no approved OMP profile,
-  `unconfirmed` when a selected OMP trial lacks evidence recorded against
-  that profile, and `confirmed` otherwise.
+- `units[].omp_quality.targets`: `missing` when a target has no active
+  baseline, `unconfirmed` when its required variants lack verified evidence,
+  and `confirmed` when every variant has a decision (`checked`, `reused` or
+  `regression`). A confirmed regression is still a regression. The
+  aggregate `state` is the weakest target state, or `not_applicable` when
+  no selected trial runs in OMP.
+- `units[].requirements[]`: for an active `any` baseline, one comparison
+  against its ID covers both modes. With a mode-specific baseline, both
+  `manual` and `automated` need evidence against their own active IDs.
+  If only one baseline is active, the other mode stays `missing` with
+  `no_approved_baseline`. Read `variants` for the individual states,
+  `variant_reasons` for the reasons and `variant_next` for suggested actions.
+  The overall requirement takes the weakest result, and its `basis` is that
+  mode's evidence alone. If a failed absolute acceptance on matching inputs
+  overrides that result, even from an inactive baseline, `basis` is the
+  failure's evidence instead. `variant_basis` holds the evidence chosen for
+  each mode and has no entry for a `missing` mode.
+- `units[].requirements[].rejected`: evidence not chosen as the basis.
+  Evidence for a different baseline is listed as `other_baseline` unless it
+  records a failed absolute acceptance on matching inputs. That failure keeps
+  its own state and reason if verified or if its proof is missing or changed.
+  The Markdown summary shows those entries but omits other `stale` entries
+  and unused passing evidence.
 - `units[].unverified`: non-blocking requirements whose state is not
   `checked`, `reused` or `regression`, each with a `why_open` reason.
-- `units[].requirements[].rejected`: every matching evidence entry not
-  chosen as the basis, including the passing and `stale` entries the
-  Markdown summary omits.
+
+### When a baseline is required
+
+`check` compares an evidence entry's `baseline_id` only when the registry
+passed with `--baselines` has an entry for its target, active or withdrawn.
+
+- When a baseline is active, evidence must name the active ID for its
+  mode. Other evidence is listed as `other_baseline`.
+- When every baseline for a target is withdrawn, the target is `missing`
+  with `no_approved_baseline`, whatever comparative evidence is supplied,
+  until another baseline is active.
+- When the target has no entry or `--baselines` is omitted, `check` judges
+  index evidence without checking its `baseline_id`. The requirement can
+  be `checked` while `omp_quality` still lists an OMP target as `missing`.
+  Without the registry, evidence against a superseded or withdrawn
+  baseline also counts.
+
+A verified failed absolute acceptance on the same inputs can still decide
+the requirement (`regression`), even if it was recorded against another
+baseline or every baseline is withdrawn.
 
 ### Trials
 
@@ -564,13 +605,20 @@ block at their stage.
 
 The two maintainer comparisons require every case with its runs and current
 judgments, a passing blocking rule, and no regression beyond a measured
-A/A threshold unless waived. QA, planning, `/fix` and the full workflow are
-informational because no tool runs those trials on a candidate revision yet.
-Role decision comparisons are informational because the full review series
-already gates the pull request. OMP Code Review is informational because
-no OMP baseline has been approved yet (AVH-125). The readiness JSON reports
-the OMP quality baseline status separately in `units[].omp_quality`; it
-does not block today.
+A/A threshold unless waived. QA and fix trials remain informational under
+the current release rules. A baseline for `fix-hidden-tests:fix-auto`
+covers the fix agent, not the whole `fix-hidden-tests:fix` workflow.
+Planning and full-flow trials are informational because no tool runs them
+on a candidate revision yet. Role decision comparisons are informational
+because the full review series already gates the pull request. The
+`code-review-omp` case set still lacks a confirmed clean change or false alarm.
+
+For trials marked `absolute` in `TRIALS`, readiness still requires every
+required candidate repetition to pass its independent acceptance check.
+A comparative report can pass when a failure stays within the approved
+threshold; that does not satisfy absolute acceptance. The separate
+`omp_quality` status does not block by itself. AVH-113 determines whether
+to change these release rules.
 
 L0's replay selection is deliberately broader than the `l0:rules` requirement.
 For example, L0 runs all modules for a root README change even though
@@ -586,8 +634,8 @@ committed `--head`; a dirty working-tree run does not qualify.
 |---|---|
 | `checked` | Valid passing evidence on the requested revision. |
 | `reused` | Valid passing evidence from another revision with identical trial inputs. |
-| `missing` | No evidence was supplied for the target. |
-| `stale` | Code inputs, Git base or model configuration do not match, or the required configuration was not recorded. |
+| `missing` | No evidence was supplied for the target or, when [a baseline is required](#when-a-baseline-is-required), against its active baseline (`no_evidence`). It is also `missing` (`no_approved_baseline`) when every baseline of the target is withdrawn, or for a mode without an active baseline while the other mode has one, unless an absolute acceptance failed on the same inputs. |
+| `stale` | Code inputs, Git base or model configuration do not match, or the required configuration was not recorded. Rejected evidence for a different baseline is listed as `other_baseline`, except for failed absolute acceptance on matching inputs with verified, missing or changed proof. |
 | `incomplete` | The scope, verdict or required controls are incomplete. |
 | `regression` | Applicable evidence failed. An allowed metric waiver leaves this state visible but satisfies the requirement. |
 | `error` | The evidence cannot be verified, for example because a file is missing, a checksum differs or the edition is wrong. With the reason `recommendation_conflict`, the problem is in these model recommendation documents instead: they disagree on a role the trial uses, or a `modelRoles` row is unreadable or repeated. Correct `docs/oh-my-pi.md` or `docs/plugins/plan-review.md` and run `check` again before you rerun the trial. |
@@ -634,14 +682,16 @@ a nonempty maintainer reason: record `Eval waiver: <metric>: <reason>` in the PR
 `--waiver 'METRIC=REASON'` for each one to a PR check. In a release package,
 every PR that selects the affected comparison must carry the waiver for
 that metric. No waiver or passing rerun can hide a non-waivable failure on
-the same inputs. If a run on matching inputs records a failure but its
-proof is missing or has changed, the requirement stays in `error` rather
+the same inputs. This includes a failed absolute acceptance recorded against
+another baseline: approving, restoring or withdrawing a baseline does not
+retire it. If a run on matching inputs records a failure but its proof is
+missing or has changed, the requirement stays in `error` rather
 than passing. An unresolved blocking requirement yields `INCOMPLETE`
 unless a verified regression or another failure takes precedence. Readiness
 includes the selected evidence's recorded reasons in both JSON and Markdown.
 Reasons on a `PASS` can be notices and do not change the result. The Markdown
-report also lists rejected evidence that did not pass, with its reason, but
-leaves out `stale` entries. Keep the PR-body disclosures from
+report shows evidence rejected as `other_baseline`, and other rejected
+evidence that neither passed nor was `stale`. Keep the PR-body disclosures from
 [`CLAUDE.md`](../CLAUDE.md#code-review-eval): comparison and replay file
 references and verdicts, the replay's lost blocker count, and the
 not-evaluated note for OMP-only changes to the review sources named there.
@@ -664,9 +714,12 @@ repository.
 | `verdict`, `blocking_failed`, `regressions`, `reasons` | `PASS`, `FAIL` or `INCOMPLETE`, a boolean for blocking-rule failure, and lists of regressed metric IDs and reasons. |
 | `files` | Nonempty list of `{root, path, sha256}` references, optionally with `selector`. Use root aliases supplied via `--root NAME=DIR` and relative paths. The verifier checks the referenced bytes. |
 
-A runner entry has a unique `target`, a `command`, `maximum_usd` (or `null`
+A runner entry has a `target`, a `command`, `maximum_usd` (or `null`
 if unknown), `excludes` (a list, for example costs quoted separately) and
-`approval_ref` (or `null`). Give either `duration_s` with ordered `low`,
+`approval_ref` (or `null`). For an OMP target, `variant` is optional and
+defaults to `any`. Runner entries must be unique by target and variant;
+a suggestion for one mode uses only a runner for that mode.
+Give either `duration_s` with ordered `low`,
 `expected` and `high` estimates in seconds, or `duration_reason`. Optional
 `configuration` has the same fields as in an evidence entry. If an OMP
 runner supplies `configuration`, its `roles` must include every role that
@@ -680,14 +733,18 @@ otherwise it reports `runner_incompatible` and does not suggest a command.
 Runner commands may also use `{head}`, `{base}` and `{merge_base}`. A quote
 or suggested command does not start a run.
 
-AVH-108 series passed with `--bundle` cannot satisfy a readiness requirement
-today. Otherwise eligible series appear under **Ignored evidence** with
-`no_trial_contract`: no trusted contract yet specifies the approved
-baseline, required cases and repetitions, and acceptance rules for those
-targets. The OMP baseline cannot be confirmed until `av_eval_ready.py`
-passes those trusted contracts to `bundle_evidence()`. For the same reason
-`--estimate` has no effect on readiness or its suggested cost and duration
-today.
+`check --bundle FILE --baselines FILE` rebuilds the comparison from its
+evidence. For targets accepting bundles it uses the active baseline's
+holdout contract: the exact cases, repetitions, stop policy and rules.
+A series without a matching active baseline entry appears under
+**Ignored evidence** as `no_trial_contract`, unless its only recorded reason
+is `superseded_baseline` and it failed absolute acceptance. That failure is
+checked against the series' original approved holdout contract and does not
+count as an active comparison. Calibration comparisons, synthetic bundles
+and Claude Code controls cannot confirm OMP readiness.
+If a matching holdout series is incomplete but resumable, pass its
+`--estimate FILE` to show the cost and time of missing trials when the
+estimate matches its plan and covers the missing work.
 
 ### Release package
 
@@ -733,24 +790,31 @@ python3 scripts/av_eval.py freeze --catalog "$out/demo/catalog.json" \
   --out "$out/frozen.json"
 ```
 
-For a real comparison, supply your own catalog and plan and the owner's
-approved quality profile. Keep all three source files.
+For a real OMP comparison with a model, supply your own catalog and plan
+and export the active role baseline's profile for `freeze`. Keep all
+three source files and use the registry for `report`; a profile with
+`approved: true` does not replace it. See
+[Approve a role baseline](#approve-a-role-baseline).
 
-This creates a new file, never overwrites an existing plan and never starts a trial. The approved file is a trust input, not a signature. The comparator does not read current model settings. An absent baseline, missing evidence or a stale version cannot be repaired by consulting today's installation.
+`freeze` creates a new file, never overwrites a plan and never starts a
+trial. Approval is a trust input, not a signature. The comparator does not
+read current model settings. An absent baseline, missing evidence or a
+stale version cannot be repaired by consulting today's installation.
 
 Each document has numeric `schema_version: 1` and a `kind`. SHA-256 values use lowercase hex. A file reference hashes its exact bytes. Document hashes use compact, sorted-key UTF-8 JSON with array order preserved. Git revisions are full 40-character hashes.
 
 - `catalog`: `catalog_version`, `families` (one `family_id` → `split` assignment), `cases`. Use one stable family across versions and mutations of the same defect. `work` is for iteration, `calibration` for setting thresholds, `holdout` for closed confirmation. Reusing an input or family across splits invalidates the comparison. Each case records `task_id`, `case_id`, `family_id`, their respective `_version` fields, `source_id`, `consent`, `initial_sha` or `initial_state_sha256`, `input_sha256`, `tools`, named numeric `limits`, `expected` and `does_not_prove`. Use short assessment criteria, never client text. Only `public` and `local_only` allow use; `denied` cannot be selected.
 - `profile`: `profile_version`, `approved`, `baseline` and `metric_profiles` keyed by ID. Comparisons require `approved: true`, a `quality_baseline_id` and a populated `baseline`. The quality baseline is distinct from the plan's `git_base_sha` and `candidate_id`/`candidate_sha`, and from each case's initial state. `baseline` and `candidate` have `edition`, `harness_version`, `revision`, `plugins` keyed by name with `version`, `sha256` and optional `instructions_sha256`, shared `instructions_sha256` and `config_sha256`, `test_version`, `grader_version`, `uses_model`, `roles`. Each role has `role`, `requested_model`, `reasoning`, `producer`, `operator`, `billing_source`. Model-free checks use `uses_model: false`, `roles: []` and no invented model.
 - `plan`: `series_id`, `goal`, explicit process `level` (L0 through L3, independent of `source_level`), `purpose`, `git_base_sha`, `candidate_id`, `candidate_sha`, `candidate`, `metric_profile_id`, `split`, `cases` and `stop`. Each case selection names its ID, version, unique `repetition_ids` (strings) and `scope` (`required` or `informational`). Comparisons also require `quality_baseline_id`, `variable` and `rules`. Both arms owe the same pairs. Optional `calibration` entries in comparisons are informational and come only from calibration families.
-- `experiments`: one `{profile, uses}` entry per work arm (`baseline` and `candidate`, or only `candidate` for `single_arm`). Required for `role` comparisons and OMP `single_arm` plans (`missing_experiment` otherwise). Also required when a work arm or judge uses a restricted model (see [Experiment profiles](#experiment-profiles)). Each `profile` is an [experiment profile](#experiment-profiles); `uses` lists the unique role or agent override names expected to make model calls. A model-free arm uses `[]`. For model-backed judging in a `single_arm` or experiment-backed plan, supply a separate `judging` entry with its own profile and `uses` (`missing_experiment` otherwise). The judge's routes and data restrictions are checked before pricing, and its own profile governs settlement whether it judges per trial or per case.
+- `execution`: optional `{agent, mode}` in the plan; required for a role baseline candidate or a comparison against an approved role baseline. Name the concrete agent, not its model role, and set `mode` to `manual` or `automated`. A workflow target without a supported single agent gives `unsupported_target`.
+- `experiments`: one `{profile, uses}` entry per work arm (`baseline` and `candidate`, or only `candidate` for `single_arm`). Required for approved role baseline comparisons, `role`, `harness` and `configuration` comparisons and OMP `single_arm` plans (`missing_experiment` otherwise). Also required when a work arm or judge uses a restricted model (see [Experiment profiles](#experiment-profiles)). Each `profile` is an [experiment profile](#experiment-profiles); `uses` lists the unique role or agent override names expected to make model calls. A model-free arm uses `[]`. For model-backed judging in a `single_arm` or experiment-backed plan, supply a separate `judging` entry with its own profile and `uses` (`missing_experiment` otherwise). The judge's routes and data restrictions are checked before pricing, and its own profile governs settlement whether it judges per trial or per case.
 - `stop`: `max_attempts_per_repetition`, `time` and `cost`. Use `null` for no limit, otherwise `{amount, unit}` (time in `s`) and `basis` for cost. `frozen_plan` expands cases and metrics, saves assignments, differences, profile, UTC `frozen_at` and input hashes. `plan_sha256` excludes itself. Keep this value on every attempt; a new plan is not a continuation of an old series.
 
 | `purpose` | What it measures |
 |---|---|
 | `omp_quality` (default) | An OMP comparison against the approved OMP quality baseline. |
 | `claude_control` | An explicitly requested Claude Code comparison with its own approved profile and thresholds. It never authorizes an OMP release. |
-| `single_arm` | An OMP calibration or connection check, or an explicitly requested Claude Code check without an approved baseline. Only `candidate` runs. All metrics are informational. |
+| `single_arm` | An OMP calibration or connection check, OMP holdout or broken-version evidence, or an explicitly requested Claude Code check without an approved baseline. Only `candidate` runs. Use `split: calibration` or `split: holdout`; `work` gives `split_conflict`. The series measures metrics without a comparative verdict. |
 
 For a comparison, `variable` has `kind` and `name`. If the plan includes
 experiments, the two work arms must have the same `uses` list.
@@ -760,6 +824,8 @@ experiments, the two work arms must have the same `uses` list.
 | `plugin` | One named plugin and its release revision. If experiments are supplied, both arms must use identical experiment profiles. |
 | `model` | One named role's model selector and supply chain, without changing its reasoning. With experiments, the route can differ only in `operator` and `billing_source`. |
 | `role` | One named role or agent override in use on both arms. Its model, reasoning and route can change together; read `differences` to see what changed. This measures the role setting as a whole, not the effect of any one field. |
+| `harness` | `name: omp`, OMP comparisons only. Change only `harness_version`; keep the plugin, tools and role settings fixed. `config_sha256` changes because it includes the harness version. |
+| `configuration` | `name: roles`, OMP comparisons only. Change role settings, agent overrides or routes together, keeping the set of role and agent names and the shared settings fixed. Read `differences` for the changes. The result is for the whole configuration and attributes no change to any one role. |
 
 ### Experiment profiles
 
@@ -771,8 +837,8 @@ from the quality `profile` that defines a baseline and metrics.
 | `kind`, `schema_version`, `experiment_id` | `"experiment"`, `1` and a nonempty identifier. |
 | `edition`, `harness_version` | `omp` or `claude`, and the harness version. |
 | `session`, `launch` | The main session's role, and `{planning, continue}` for a planning launch and a resumed session. All three names refer to `roles`. |
-| `roles`, `agents` | Objects keyed by role and by [supported agent override](../scripts/eval_experiment.py) (`_AGENT_ROLES`), respectively. An unsupported name in `agents` gives `unknown_agent`. Each setting has `model`, `reasoning`, `producer` and `route` (a key in `routes`). |
-| `frozen_predecessors`, `tools` | Objects recording fixed predecessor inputs and tools. Keep these, the edition, version and session and launch settings fixed in a comparison. |
+| `roles`, `agents` | Objects keyed by role and by [supported agent override](../scripts/eval_contract.py) (`AGENT_ROLES`), respectively. An unsupported name in `agents` gives `unknown_agent`. Each setting has `model`, `reasoning`, `producer` and `route` (a key in `routes`). |
+| `frozen_predecessors`, `tools` | Objects recording fixed predecessor inputs and tools. Keep these, the edition and the session and launch settings fixed in a comparison. Keep the harness version fixed too, except in a `harness` comparison, which changes `harness_version`. |
 | `routes` | Named routes with `provider`, a nonempty list of `hosts`, `operator`, `variant`, `billing_source`, `retention` and `data_scope`. Optional fields are `fallback` (only `false` is allowed) and `automation_consent: {date, source}`. OpenRouter requires explicit `fallback: false`. |
 
 In `roles`, use `default`, `smol`, `slow`, `commit`, `judge`, or a role or
@@ -855,7 +921,16 @@ and resumed processes. Telemetry is one JSON object with three arrays:
 | `requests` | `request_id`, `process_id`. |
 | `responses` | `request_id`, actual `model`, `reasoning`, `host`, `operator`, `variant`, `billing_source` and `fallback` (boolean). On a request error, record `error`; fields that are not known can be absent or `null`. |
 
-Set `agent` to the process's role or agent name. Every subagent that makes
+For a plan with `execution`, also record the actual `execution_mode` at
+the top level of the telemetry. The experiment audit preserves it. Name
+the concrete agent in `processes[].agent`: a completed work attempt needs
+a successful response from that agent. Any process recorded under another
+agent or role name that resolves to the same binding disqualifies the
+attempt (`execution_mismatch`), even if the target agent responded. Result
+collection checks both the agent and the recorded mode against the frozen plan.
+
+Set `agent` to the process's role or agent name, but never use the bare
+role name for the binding named in `execution`. Every subagent that makes
 model calls must record its name: a call from an unnamed process that is
 neither a root nor a resumed continuation of the main session gives
 `unexpected_role`. An unnamed root uses `session`, or `launch.continue` if
@@ -897,8 +972,9 @@ deviation affects charges and stops.
 For `single_arm`, use a metric `profile` with `approved: false` and
 `baseline: null`. Omit `quality_baseline_id` from both the plan and the metric
 profile. Omit `variable`, `rules` and the separate `calibration` list from
-the plan. Set `split: calibration` and put each measured case in `cases`
-with `scope: required`. For a paid trial, freeze, quote, get approval,
+the plan. Set `split: calibration` for calibration or `split: holdout` for
+confirmation and the broken-version control. Put the measured cases in
+`cases` with `scope: required`. For a paid trial, freeze, quote, get approval,
 claim and settle as for a comparison.
 
 The generator supplies a calibration plan and a bundle with attempts
@@ -913,14 +989,239 @@ python3 scripts/av_eval.py calibrate --bundle "$out/demo/calibration-bundle.json
 ```
 
 `calibrate` reads a bundle with exactly one `single_arm` series. It writes
-a new `baseline_candidate` with the profile, candidate settings, metrics,
-attempt count, reliability, coverage, costs and gaps, plus the experiment
-and its hash when present. It never overwrites an existing file. The
-result always has `approved: false` and
-`release: not_applicable`. Inspect the gaps and obtain separate owner
-approval for a quality baseline and its thresholds before using them in a
-comparison. `report` rejects `single_arm` series; calibration evidence
-cannot satisfy release readiness.
+a new `baseline_candidate` with the frozen settings, metric profile,
+experiment and its hash when present, execution identity, stop policy,
+case hashes, repetition records and gaps. Each repetition records its
+outcome, number of attempts and whether those attempts were exhausted.
+The file always has `approved: false` and `release: not_applicable`;
+it does not replace an approved baseline. `report` rejects `single_arm`
+series, and their measurements cannot satisfy release readiness.
+
+### Approve a role baseline
+
+An approved baseline pins one OMP target and variant: the OMP and plugin
+versions, revision and instructions, model configuration and inference
+routes, concrete agent, grader and test versions, metric profile, stop
+policy, calibration and holdout cases, repetitions per case and blocking
+rules. It keeps case hashes so that an unchanged name or version cannot
+hide a changed input, initial state, tool, limit or expected outcome. Cost
+and wait measurements help interpret the results; they do not gate the
+comparison.
+
+Before collecting calibration data, record a `calibration_policy` document
+with `schema_version: 1` and `kind: "calibration_policy"`:
+
+| Field | What to set |
+|---|---|
+| `target`, `variant` | A supported target such as `qa-scenario:be-tester`, also used as `metric_profile_id`, and `any`, `manual` or `automated`. The target must identify one concrete agent. |
+| `broken_plugin` | The only plugin allowed to differ in the broken-version control. |
+| `decided_at`, `approval_ref` | When the policy was decided (ISO 8601 with a time zone) and a reference to that decision. This does not authorize spending. |
+| `alpha`, `reliability_alpha` | The combined false-alarm budget and the share reserved for `unfinished_rate`. Both are strictly between 0 and 1, with `reliability_alpha < alpha`. |
+| `effect`, `power` | The success-rate loss to detect and the minimum probability of detecting it, both strictly between 0 and 1. For example, use `0.30` and `0.80` to target a drop of 30 percentage points with at least 80% power. |
+| `min_disjoint_pairs`, `max_repetitions`, `max_calibrations` | Minimum number of disjoint same-version (A/A) pairs, at least 3; maximum repetitions per case in a comparison arm, at least 2; and maximum number of calibration series, at least 1. |
+
+Use an independent, model-free grader. Record the concrete agent and actual
+execution mode as described in [Audit model responses](#audit-model-responses);
+labeling BE evidence as FE or manual evidence as automated does not make
+it evidence for that target or mode. An `any` policy lets one baseline cover
+both modes in later comparisons. The calibration, holdout and control for
+that approval still use one consistent recorded mode. A `manual` or
+`automated` baseline covers only its own mode.
+
+#### Confirm and approve
+
+Before freezing the calibration, holdout and broken-version control plans,
+use positive decimal strings without leading zeros for each case's
+`repetition_ids` (`"1"`, `"2"`, and so on). If you run a second calibration,
+continue numbering where the first left off. The metric profile named by
+`target` must define both `success_rate` and `unfinished_rate`.
+
+1. **Calculate the gates.** Run `baseline gates` on the calibration
+   candidates, repeating `--calibration` for each one. Series must start no
+   earlier than `decided_at`, use the same cases, baseline arm, experiment,
+   stop policy and execution identity, and have disjoint repetition IDs for
+   each case. `computed_at` cannot precede the end of any calibration.
+
+   ```sh
+   python3 scripts/av_eval.py baseline gates --policy "$policy" \
+     --calibration "$calibration" --out "$gates"
+   ```
+
+2. **Check the gates on held-out cases.** After a `ready` gates result,
+   freeze a new `single_arm` plan with `split: holdout` and set
+   `baseline_gates_sha256` to the canonical document hash of the exact gates
+   file, including `computed_at`. For the unmodified CLI output this is
+   also the file's byte hash. The holdout plan must be frozen at or after
+   `computed_at`. Use the same settings, grader, metric profile, execution
+   mode and stop policy as calibration. Use the same number of cases but
+   no shared family ID or input hash, even across catalogs. Run `2r`
+   assessed repetitions per case, where `r` is the number chosen by
+   `gates`. The first and second blocks of `r` must raise no alarm in
+   either direction. The holdout's measured failure rate must also stay
+   within the policy's false-alarm budget when used in the quality rule.
+3. **Run a deliberately broken version.** On the same holdout cases, run
+   `r` repetitions per case as a separate `single_arm` series with
+   `split: holdout`. Only the designated plugin and the overall revision
+   and instructions hash may change. The control must complete and be
+   assessed without retries or evidence gaps. `success_rate` alone must
+   flag the broken version against both holdout blocks; a timeout or
+   launch failure does not count as detection. Use `calibrate` to turn
+   each of these two series into a separate candidate document.
+4. **Propose the baseline.** With both confirmation inputs available,
+   run the command below, using the same calibration candidates in the
+   same order as in step 1. It recomputes the gates and verifies the
+   holdout's binding to them.
+   If you have insufficient calibration or no approval to collect more
+   evidence, record the gap or decision and leave the role without a new
+   baseline. Do not invent holdout or control inputs.
+
+   ```sh
+   python3 scripts/av_eval.py baseline propose --policy "$policy" \
+     --calibration "$calibration" --gates "$gates" --holdout "$holdout" \
+     --broken "$broken" --out "$proposal"
+   ```
+
+5. **Record separate owner approval.** Only a `ready` proposal can be
+   approved. Pass the same inputs as in step 4, with the calibration
+   candidates in the same order as in step 1. `approve` recomputes the
+   proposal and refuses a changed digest. A new measurement or a proposal
+   does not activate a baseline.
+
+   ```sh
+   python3 scripts/av_eval.py baseline approve --policy "$policy" \
+     --calibration "$calibration" --gates "$gates" --holdout "$holdout" \
+     --broken "$broken" --proposal "$proposal" --registry "$registry" \
+     --approval-ref "$approval_ref"
+   ```
+
+`gates` and `propose` write new files only. Exit `0` means `ready`; exit
+`3` still writes the result. Inspect `gaps`: `insufficient_data` means the
+sample or evidence cannot establish the thresholds or complete the
+confirmation; `not_confirmed` means the complete confirmation ran, but
+the holdout gave an alarm or had too high a failure rate, or the broken
+version escaped detection. Exit `2` is an input or execution error.
+Do not loosen the thresholds using holdout results or replace the gates
+after running the holdout.
+
+#### How the thresholds work
+
+One unit is one case repetition. The two blocking metrics are
+`success_rate` (successes among assessed repetitions) and `unfinished_rate`
+(repetitions with any unfinished attempt). A retry that eventually succeeds
+counts as a success but still counts against reliability. An unstarted
+repetition or one with an unknown result and attempts still available is
+missing evidence, not an exhausted timeout. The gates also check how
+counting unknown outcomes with exhausted attempts as failures would affect
+the quality cutoff. If it would change, `timeouts_change_gate` leaves the
+result `insufficient_data`.
+
+For each candidate size `n = r × number of cases` per arm, the tool uses
+one-sided 95% Wilson upper bounds for the observed failure and unfinished
+rates. With independent binomial counts for the two arms, it computes the
+probability of more than `k` additional bad outcomes in the candidate.
+It first sets the smallest cutoff for `unfinished_rate` within
+`reliability_alpha`, then the smallest quality cutoff within the remaining
+combined `alpha` after subtracting the reliability rule's calculated false
+alarm. It chooses the smallest `r` whose quality rule reaches `power` at the
+measured calibration failure rate plus the specified loss on the candidate
+side. The applicable calibration must have at least
+`2 × min_disjoint_pairs × r` assessed repetitions per case. The saved
+`max_regression` is `(2k + 1) / (2n)`, rounded to six decimal places: the
+midpoint between allowing `k` additional bad outcomes and failing on
+`k + 1`.
+
+For example, with four cases, 18 repetitions each, no failures or
+unfinished attempts, `alpha: 0.05`, `reliability_alpha: 0.002`,
+`effect: 0.30` and `power: 0.80`, the tool chooses 3 repetitions per
+case, or 12 per arm. It allows one additional failure (threshold
+`0.125`) and three additional unfinished repetitions (threshold `0.291667`). With
+one failure in those 72 calibration repetitions, it needs 4 repetitions
+per case, or 16 per arm. For three disjoint A/A pairs the latter requires
+24 assessed repetitions per case, so the first calibration is
+`insufficient_data` with `needed.per_case: 24`. If the policy cannot reach
+the required power within its repetition limit, `needed` is `null`;
+read `gaps` to see why no cutoff was selected.
+
+The false-alarm and power estimates depend on those rates and the chosen
+cases. They are not guarantees for every deployment. Read the
+`alarm_by_true_rate` sensitivity table and the disjoint calibration A/A
+checks, along with the spread in wait and work cost. The A/A blocks use
+only assessed repetitions. If they exclude exhausted timeouts,
+`statistics.aa.excluded_exhausted_units` gives their count; the overall
+`unfinished_rate` still includes them.
+
+#### Use, restore or withdraw a baseline
+
+`baseline show --registry FILE` lists the active and historical entries
+and their events. To export a profile for `freeze`, select exactly one
+active entry:
+
+```sh
+python3 scripts/av_eval.py baseline show --registry "$registry" \
+  --target "$target" --variant "$variant" --out "$profile"
+```
+
+Build the comparison plan with the baseline ID, approved case versions for
+the chosen split, repetitions numbered `1` through `r` per case, the
+baseline experiment and stop policy, and the saved rules. Add each rule's
+`source` with the `edition`, `quality_baseline_id` and `metric_profile_id`.
+Use the baseline's agent in `execution` and record the actual mode.
+`calibration` comparisons are preliminary; use `holdout` for confirmation.
+Pass the registry again when building the report:
+
+```sh
+python3 scripts/av_eval.py report --bundle "$bundle" --baselines "$registry" \
+  --root "eval=$evidence_root" --out "$report"
+```
+
+The registry is the authority for real OMP reports with a model. A missing
+or mismatched approval leaves the series `INCOMPLETE`, with measurements
+where available but no comparison. Quality details show the baseline ID and
+approval date when an active entry was found. An unreadable or invalid
+registry is an input error. A synthetic registry cannot approve real
+evidence. The profile-based paths for model-free comparisons, synthetic
+bundles and Claude Code controls are unchanged.
+
+The registry (`kind: "baseline_registry"`, `schema_version: 1`) keeps the
+proposal, approval date and approval reference. Each approval adds an
+immutable entry and an event. The entry's ID is
+`<target>/<variant>/<first 12 characters of proposal_sha256>`.
+A new approval for the same target and variant supersedes the active
+entry without deleting it.
+An `any` baseline cannot be active alongside a `manual` or `automated`
+baseline for the same target. Withdraw conflicting variants before
+activating the replacement. `boundary` records changed baseline fields;
+`new_series` flags a break in comparability when the grader, tests, metric
+profile, cases, number of repetitions or stop policy changes. Even after a
+withdrawal, the next approval is checked against the last in-force baseline.
+
+To restore a prior approval for the same target and variant:
+
+```sh
+python3 scripts/av_eval.py baseline switch --registry "$registry" \
+  --target "$target" --variant "$variant" --to "$baseline_id" \
+  --approval-ref "$approval_ref" --reason "$reason"
+```
+
+Use `--withdraw` instead of `--to "$baseline_id"` to leave that variant
+without an active baseline. Both operations append history; neither
+deletes entries or silently activates the next-oldest approval. After a
+withdrawal, readiness reports the target, or only that mode if the other
+one still has an active baseline, as `missing` until another baseline is
+active, unless an absolute acceptance failed on the same inputs.
+
+| Comparison diagnostic | What to do |
+|---|---|
+| `missing_baseline` | Provide the registry containing the active baseline for this target and ID, or calibrate and approve one if none exists. |
+| `superseded_baseline` | Compare against the active baseline. Restore the old approval explicitly if it should be active again. |
+| `grader_changed` | Use the approved grader and test versions in both arms, or calibrate and approve a new baseline for the changed versions. |
+| `metric_profile_changed` | Restore the baseline's metric profile or approve a baseline for the new profile. |
+| `experiment_changed` | Restore the approved experiment profile on the baseline arm. |
+| `missing_experiment` | Freeze a plan with experiment profiles for both arms. |
+| `baseline_mismatch` | Check the reported field. Freeze on the approved baseline arm, model bindings, agent, variant and stop policy; use the exported profile. |
+| `cases_changed` | Use the approved split, case versions, inputs and repetition IDs. Freeze a new plan if the existing plan differs. |
+| `insufficient_data` | Use the full approved set of repetitions per case. Correct a shortened plan before collecting evidence against it. |
+| `threshold_mismatch` | Use the approved rules and thresholds, with their baseline ID in `source`. |
 
 ## Budget before a paid series
 
@@ -1020,8 +1321,9 @@ If any of these reasons applies and the run is still needed, start a new series:
 | `time_limit` | The run cannot fit within the frozen series time limit. Elapsed series time counts from the earliest start among the series' own runs and the runs it reuses, so an old baseline can use up the limit before the first own run. `resume` does not extend it. |
 
 Invalid CLI input or file or ledger errors return 2. Commands return 0
-when they execute successfully, except for a non-granted `claim` or an
-`experiment audit` that records deviations (both return 3). A refused
+when they execute successfully, except for a non-granted `claim`, an
+`experiment audit` that records deviations, and a `baseline gates` or
+`baseline propose` result that is not `ready` (all return 3). A refused
 quote still returns 0 from `estimate`: check `quote.startable` and
 `quote.refusals` before requesting approval. A successful `estimate`,
 `status` or `report`, a report refresh, and a retry are not consent. Every
@@ -1036,7 +1338,7 @@ Submit `settle --settlement FILE` for every exit, including timeouts and interru
 - `status` is `completed`, `error`, `timeout`, `limit` or `interrupted`. `error` is `null`, `payment_required`, `rate_limited`, `context_overflow` or `other`.
 - Each actual `routes` entry has `role`, `model`, `reasoning`, `operator` and `billing_source`. The ledger compares model and reasoning and the billing route against the approved configuration for that role. An empty list means no route is known, not proof that no requests ran. A `completed` settlement with known USD amounts and no audit deviations needs a route for every approved role, including during reconciliation. If a route is missing in that case, the ledger rejects the submission with `unknown_route` and leaves the run state and reservation unchanged.
 - `usage` has `api_usd`, `plan_usd`, `tokens`, `turns`, `calls` and `seconds`. Use `null` for unknown amounts; the ledger counts one attempt itself. Only an unknown `api_usd` or `plan_usd` makes the run `ambiguous`. A `null` in `tokens`, `turns`, `calls` or `seconds` is charged at the full reserved amount. Once a settlement or reconciliation with both USD amounts is recorded, that charge is final: submitting the measured value later fails with `identity_conflict`. Each known amount must be between 0 and 10^15 inclusive. A value above this limit returns `invalid_field` on that usage field and leaves the run and its reservation unchanged.
-- `result` is required for `completed`: supply `attempt_id` and `execution` and `output` references, each with an absolute `path` and `sha256`. If an experiment applies, `completed` also requires `result.audit` with the same reference fields. For other statuses the audit is optional, but the ledger verifies and replays it if supplied. If a required audit is omitted or a supplied audit is unreadable, settlement fails with `missing_audit` and leaves the reservation unchanged. A hash mismatch gives `evidence_mismatch`; an audit for another run, attempt or frozen policy gives `identity_conflict`. Use `null` if there is no result.
+- `result` is required for `completed`: supply `attempt_id` and `execution` and `output` references, each with an absolute `path` and `sha256`. If an experiment applies, `completed` also requires `result.audit` with the same reference fields. For other statuses the audit is optional, but the ledger verifies and replays it if supplied. When the plan has `execution`, still create an audit for every such run and attach it to the attempt in the bundle: the ledger accepts the settlement without it, but `report` and `calibrate` record `missing_audit`, which leaves a comparison `INCOMPLETE` and `baseline gates` at `insufficient_data`. If a required audit is omitted or a supplied audit is unreadable, settlement fails with `missing_audit` and leaves the reservation unchanged. A hash mismatch gives `evidence_mismatch`; an audit for another run, attempt or frozen policy gives `identity_conflict`. Use `null` if there is no result.
 
 A grant starts in `running`. After settlement, `completed` means execution
 completed with verified artifacts, a reported route for every approved role,
@@ -1078,7 +1380,7 @@ After the last settlement, read `status`. In the bundle series entry, copy `star
 - Repeat `approve` with the new exact quoted monetary maxima and the owner's approval reference to change case or series limits, `parallel`, the tariff or `human_s`. An approved period must be active, the series must not be closed, and no run in it may be `running` or `ambiguous`. Once any run exists, `plan_sha256` and the set of trial IDs must stay the same. Reapproval preserves charges and attempt counts. It does not clear a stop or reopen a closed series; use `resume` to clear a stop after reapproval.
 - Use `resume --series ID --reason TEXT` after addressing a stop. It clears the stop without raising limits, restoring attempts or changing approval. A claim can still refuse. Use `close --series ID --reason TEXT` to permanently stop new grants and release unused judging holds. Close refuses while a run is live and does not clear unresolved charges.
 
-Only shared baseline work, started no earlier than either plan's `frozen_at`, can be reused across series. Candidate and calibration work do not qualify. The baseline must match the work trial and `assessment_sha256` (including compatible grading, criterion and judging configuration). For experiment-backed runs it must also match `experiment_sha256` and `uses` and have verified audit evidence. The source run must be a standalone completion on attempt 1, with no other attempt for that trial in its series; the destination must have no run of that trial. With `judging.per: "case"`, reuse all repetitions for that arm and case from one series or none. Reuse an existing completed judgment on those same runs. In the destination's bundle, attach a copy of the original attempt record that carries the destination's `series_id` and `plan_sha256`. Keep its `attempt_id`, execution, audit, judgment, observations, charges and every other recorded fact unchanged. Reuse does not charge the destination or shared period again, but the original cost still counts toward the destination's frozen `stop.cost`.
+Only shared baseline work, started no earlier than either plan's `frozen_at`, can be reused across series. Candidate and calibration work do not qualify. The baseline must match the work trial and `assessment_sha256` (including compatible grading, criterion and judging configuration and, if the plan sets `execution`, the same agent and mode). A series in the other mode needs its own baseline runs, even against the same `any` baseline. For experiment-backed runs it must also match `experiment_sha256` and `uses` and have verified audit evidence. The source run must be a standalone completion on attempt 1, with no other attempt for that trial in its series; the destination must have no run of that trial. With `judging.per: "case"`, reuse all repetitions for that arm and case from one series or none. Reuse an existing completed judgment on those same runs. In the destination's bundle, attach a copy of the original attempt record that carries the destination's `series_id` and `plan_sha256`. Keep its `attempt_id`, execution, audit, judgment, observations, charges and every other recorded fact unchanged. Reuse does not charge the destination or shared period again, but the original cost still counts toward the destination's frozen `stop.cost`.
 
 If a completed trial loses its execution, output or required audit file or
 its hash changes, coverage marks it `invalid`. Its cost stays recorded and
@@ -1120,13 +1422,21 @@ An `attempt` binds `series_id`, `plan_sha256`, `arm` (`baseline` or `candidate`)
 
 `evidence` maps `input`, `execution`, `output`, `judgment` and optional
 `billing` and `audit` to local file references. An `audit` reference is
-required for a completed attempt under an experiment, and uses `root`,
-`path` and `sha256` without a selector. Result collection replays the audit
-against the frozen experiment and the attempt ID; only settlement can
-check the granted run ID against the ledger. An attempt with deviations
-has `audit_status: disqualified` and `experiment_deviations`. It does not
-count toward completed coverage or quality, but stays in the cost and
-reliability records.
+required for a completed attempt under an experiment. When the plan has
+`execution`, every attempt needs one, including timeouts and errors; an
+attempt without it gets `missing_audit`. The reference uses `root`, `path`
+and `sha256` without a selector. Result collection replays the audit against
+the frozen experiment and the attempt ID; only settlement can check the
+granted run ID against the ledger. In a plan with `execution`, an unfinished
+attempt can have an empty `actual_models` for a role: `calibrate` and `report`
+do not count it as a gap when the accepted audit shows no successful response
+of that role, so a retry can still complete the repetition. A series with such
+an attempt still reads `incomplete` in `estimate --history`. An attempt with
+deviations has `audit_status: disqualified` and `experiment_deviations`. It does not count
+toward completed coverage or quality, but stays in the cost and reliability
+records. Missing requests or responses do not disqualify an unfinished
+attempt, but any other deviation does, including a missing or wrong
+`execution_mode` (`execution_mismatch`).
 
 Technical failures need no output or judgment. The independent judgment
 contains `attempt_id`, `output_sha256`, `grader_version`, `criterion_id`,
@@ -1140,7 +1450,18 @@ retry chains prevent PASS.
 
 ## Measurement and decisions
 
-A series uses one metric profile across its work arms: `version`, `work_unit` (see [Work units](#work-units)), `start_event: started_at`, `end_event: visible_at`, `criterion_id`, `aggregation`, `p95_min_n` and `metrics`. The criterion identifies the independent check against the case's expected result. A metric specifies `unit`, `category` (`quality`, `cost`, `time`), `direction` (`higher`, `lower`, `neutral`), optional aggregation override and `basis` for expenses. Use `sum` for counts, `ratio` for summed `{numerator, denominator}` pairs, `distribution` for samples. `success_rate` uses assessed units. `wait_s` measures from first start to visible result, including retries. Use `wait_p95_s` for a separate p95 rule. A single observation stands alone; otherwise the primary value is p50. At the planned sample minimum, p95 uses rank `ceil(0.95 × n)` starting at 1. Series duration is end minus start, never summed parallel work. Queue, human waiting and active human time are separate, not additions to wall time.
+A series uses one metric profile across its work arms: `version`, `work_unit` (see [Work units](#work-units)), `start_event: started_at`, `end_event: visible_at`, `criterion_id`, `aggregation`, `p95_min_n` and `metrics`. The criterion identifies the independent check against the case's expected result. A metric specifies `unit`, `category` (`quality`, `cost`, `time`), `direction` (`higher`, `lower`, `neutral`), optional aggregation override and `basis` for expenses. Use `sum` for counts, `ratio` for summed `{numerator, denominator}` pairs, `distribution` for samples.
+
+| Built-in quality metric | Direction | Measured fraction |
+|---|---|---|
+| `success_rate` | `higher` | Successful repetitions out of assessed repetitions. |
+| `unfinished_rate` | `lower` | Repetitions with at least one attempt not marked `completed`, out of repetitions with recorded attempts. This includes successful retries and repetitions whose last allowed attempt ended without completing. |
+
+Use `category: quality`, `unit: fraction` and `aggregation: ratio` for
+both. Exhausted repetitions count toward `unfinished_rate` but remain
+unassessed for `success_rate`.
+
+`wait_s` measures from first start to visible result, including retries. Use `wait_p95_s` for a separate p95 rule. A single observation stands alone; otherwise the primary value is p50. At the planned sample minimum, p95 uses rank `ceil(0.95 × n)` starting at 1. Series duration is end minus start, never summed parallel work. Queue, human waiting and active human time are separate, not additions to wall time.
 
 Each charge names `charge_id`, `scope`, `basis`, `amount`, `unit`, `billing_source` and the `evidence` key. Include `tariff_version` if known and a `window` for quota. Do not combine `paid`, `quota`, `tariff` and `forecast`, currencies or quota windows. A subscription does not imply a zero bill. `work` includes normal Delivery review, failed attempts, timeouts and retries. `setup`, extra `calibration` and independent `judging` contribute to the series total, not the work numerator. `cost_per_unit` divides work cost by started units; `cost_per_success` divides it by independently confirmed successes. Keep the numerator at zero successes and report `no_successes`. Missing prices or incomplete observations are not zero.
 
@@ -1151,5 +1472,6 @@ Cost limits use charges known at the end of each attempt. A concurrent start doe
 `result` contains `series`, unique expense `totals` and an `evidence` registry. Follow a metric's attempt IDs into `execution.attempts` and then the registry. Read each series independently:
 
 - `plan`, `differences`, `execution`, `completeness`, `comparable`, `reasons`, `variants`, `metrics`, `rule_results`. Measurements distinguish `measured`, `partial`, `missing` and `not_applicable` with reasons for gaps. `execution_status` (completed, error, timeout, limit, interrupted or unobserved), `model_status`, `functional_outcome` and `attempt_verdict` are separate.
-- `verdict`: INCOMPLETE when required evidence is missing or not comparable, otherwise FAIL for a broken required rule or PASS. `change` describes required trends before tolerance: improved, regressed, mixed, unchanged or unknown. `release` is eligible, blocked or undetermined for OMP confirmation, otherwise not applicable. A simulated result is never release evidence.
+- `baseline`: the active registry entry used by the comparison, with `baseline_id`, `target`, `variant` and `approved_at`, or `null` when no registry entry was selected.
+- `verdict`: INCOMPLETE when required evidence is missing or not comparable, otherwise FAIL for a broken required rule or PASS. If `stop_reason` is `incomplete`, every missing required repetition exhausted its attempts, and there are no other issues, only the required `unfinished_rate` rule is evaluated. A regression above its threshold gives FAIL; at or below it the series remains INCOMPLETE. `change` describes required trends before tolerance: improved, regressed, mixed, unchanged or unknown. `release` is eligible, blocked or undetermined for OMP confirmation, otherwise not applicable. A simulated result is never release evidence.
 - For automation, read the structured decision fields rather than inferring them from color, prose or exit status. Reject unknown versions or absent decision fields. `report` returns 0 for a successfully written diagnostic report too. Invalid commands, unreadable manifests and write failures return 2. Before writing, `report` checks all four output paths. Identical files are left untouched and missing files are created. A differing output file returns 2 with `occupied_output` without changing any files. Use a new `--out` directory for changed inputs.

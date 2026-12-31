@@ -7,10 +7,15 @@ from copy import deepcopy
 from decimal import Decimal
 from pathlib import Path
 
+from eval_baseline import approve, switch
 from eval_budget import build_quote
-from eval_contract import Invalid, freeze
+from eval_contract import Invalid, case_sha256, digest, freeze
 from eval_ledger import Ledger
 from eval_result import build_candidate, build_result
+from test_av_eval_baseline import (
+    APPROVED, FE_TARGET, WITHDRAWN, comparison_bundle, registered_comparison,
+)
+from test_av_eval_calibration import TARGET
 from test_av_eval_budget import single_arm_documents, tariff_entry
 from test_av_eval_contract import (
     CLI,
@@ -18,9 +23,11 @@ from test_av_eval_contract import (
     configured_arm,
     inputs,
     role_comparison_inputs,
+    single_arm_inputs,
+    tester_execution_inputs,
 )
 from test_av_eval_evidence import save, trial
-from test_av_eval_experiment import KIMI, role, route
+from test_av_eval_experiment import KIMI, proc, role, route, telemetry
 from test_av_eval_ledger import (
     actual_routes,
     audit_bundle,
@@ -100,6 +107,236 @@ class BaselineCandidateTests(unittest.TestCase):
         self.assertEqual(result["costs"][0]["total"], 3)
         with self.assertRaisesRegex(Invalid, "single_arm"):
             build_result(bundle, self.roots, None)
+
+    def test_candidate_work_cost_keeps_quota_windows_separate(self) -> None:
+        frozen = freeze(*single_arm_inputs(), STAMP)
+        record = audited_record(
+            self.root, frozen, {"stage": "candidate", "arm": "candidate", "repetition_ids": ["1"]},
+            {"run_id": "quota"},
+        )
+        charge, = record["charges"]
+        record["charges"] = [
+            dict(charge, charge_id=f"quota-{window}", basis="quota", unit="percent", window=window, amount=amount)
+            for window, amount in (("5h", 10), ("week", 2))
+        ]
+
+        result = build_candidate(audit_bundle(self.root, frozen, [record]), self.roots)
+        self.assertEqual(result["units"][0]["work_cost"], [
+            {"basis": "quota", "unit": "percent", "window": "5h", "amount": 10},
+            {"basis": "quota", "unit": "percent", "window": "week", "amount": 2},
+        ])
+
+    def test_candidate_keeps_retry_exhaustion_and_unattempted_repetitions_separate(self) -> None:
+        catalog, profile, plan, _, _ = single_arm_documents()
+        catalog["families"][0]["split"] = plan["split"] = "holdout"
+        plan["baseline_gates_sha256"] = digest("gates")
+        plan["cases"][0]["repetition_ids"] = ["12", "1", "3", "2"]
+        frozen = freeze(catalog, profile, plan, STAMP)
+        records = []
+        for rep, starts, statuses in (
+            ("1", (1, 4), ("timeout", "completed")),
+            ("2", (1, 4), ("timeout", "timeout")),
+            ("3", (1,), ("timeout",)),
+        ):
+            previous = None
+            for index, (start, status) in enumerate(zip(starts, statuses), 1):
+                key = f"{rep}-{index}"
+                record = audited_record(
+                    self.root, frozen, {"stage": "candidate", "arm": "candidate",
+                                        "repetition_ids": [rep]},
+                    {"run_id": key}, start=start,
+                )
+                record.update(execution_status=status, retry_of=previous)
+                if status != "completed":
+                    record["visible_at"] = None
+                    for proof in ("output", "judgment"):
+                        del record["evidence"][proof]
+                records.append(record)
+                previous = record["attempt_id"]
+
+        result = build_candidate(audit_bundle(self.root, frozen, records), self.roots)
+        self.assertEqual(result["metric_profile_id"], frozen["metric_profile_id"])
+        self.assertEqual(result["metric_profile"], frozen["metric_profile"])
+        self.assertEqual(result["stop"], frozen["stop"])
+        self.assertEqual(result["baseline_gates_sha256"], plan["baseline_gates_sha256"])
+        self.assertEqual(result["cases"][0]["case_sha256"], case_sha256(frozen["cases"][0]))
+        self.assertEqual((result["split"], result["started_at"], result["ended_at"]),
+                         ("holdout", STAMP, stamp(10)))
+        self.assertEqual([
+            (u["repetition_id"], u["outcome"], u["unfinished"], u["attempt_count"], u["exhausted"])
+            for u in result["units"]
+        ], [
+            ("1", "success", True, 2, False), ("2", "unknown", True, 2, True),
+            ("3", "unknown", True, 1, False), ("12", "unknown", True, 0, False),
+        ])
+        self.assertEqual(result["units"][0]["wait_s"], 5)
+        self.assertEqual(result["units"][0]["work_cost"], [
+            {"basis": "tariff", "unit": "USD", "amount": 2},
+        ])
+
+    def test_calibration_candidate_does_not_treat_exhausted_losses_as_a_stop_gap(self) -> None:
+        catalog, profile, plan = single_arm_inputs()
+        plan["stop"]["max_attempts_per_repetition"] = 1
+        frozen = freeze(catalog, profile, plan, STAMP)
+        record = trial(self.root, frozen)
+        record.update(execution_status="timeout", visible_at=None)
+        for proof in ("output", "judgment"):
+            del record["evidence"][proof]
+
+        bundle = audit_bundle(self.root, frozen, [record], "incomplete")
+        candidate = build_candidate(bundle, self.roots)
+
+        self.assertEqual({gap["code"] for gap in candidate["gaps"]}, {"missing_repetition"})
+        self.assertTrue(candidate["units"][0]["exhausted"])
+
+    def test_candidate_does_not_count_an_open_attempt_at_the_limit_as_exhausted(self) -> None:
+        catalog, profile, plan = single_arm_inputs()
+        plan["stop"]["max_attempts_per_repetition"] = 1
+        frozen = freeze(catalog, profile, plan, STAMP)
+        record = trial(self.root, frozen)
+        record.update(execution_status="interrupted", ended_at=None, visible_at=None)
+        for proof in ("output", "judgment"):
+            del record["evidence"][proof]
+        bundle = audit_bundle(self.root, frozen, [record])
+        bundle["series"][0]["ended_at"] = None
+
+        unit, = build_candidate(bundle, self.roots)["units"]
+
+        self.assertEqual(
+            (unit["attempt_count"], unit["outcome"], unit["unfinished"], unit["exhausted"]),
+            (1, "unknown", True, False),
+        )
+
+    def _execution_candidate(
+        self, frozen: dict, raw: dict, *, run_id: str = "tester", status: str = "completed",
+    ) -> dict:
+        record = audited_record(
+            self.root, frozen, {"stage": "candidate", "arm": "candidate",
+                                "repetition_ids": ["1"]},
+            {"run_id": run_id}, raw=raw,
+        )
+        if status != "completed":
+            record.update(execution_status=status, visible_at=None)
+            for proof in ("output", "judgment"):
+                del record["evidence"][proof]
+
+        result = build_candidate(audit_bundle(self.root, frozen, [record]), self.roots)
+        unit, = result["units"]
+        return unit
+
+    def test_candidate_uses_exact_audited_agent_and_launch_mode(self) -> None:
+        catalog, profile, plan = tester_execution_inputs()
+        settings = plan["experiments"]["candidate"]["profile"]
+        frozen = freeze(catalog, profile, plan, STAMP)
+        for agent, mode, outcome in (
+            ("qa:fe-tester", "automated", "success"),
+            ("qa:be-tester", "automated", "unknown"),
+            ("qa:fe-tester", "manual", "unknown"),
+        ):
+            with self.subTest(agent=agent, mode=mode):
+                raw = telemetry(settings, proc(agent="tester"))
+                raw["processes"][0]["agent"] = agent
+                raw["execution_mode"] = mode
+                del raw["responses"][0]["error"]
+                run_id = f"{agent}-{mode}".replace(":", "-")
+                unit = self._execution_candidate(frozen, raw, run_id=run_id)
+                self.assertEqual(unit["outcome"], outcome)
+                self.assertEqual(unit["disqualified"], outcome == "unknown")
+                if outcome == "success":
+                    self.assertEqual(unit["execution"], plan["execution"])
+
+    def test_completed_attempt_requires_a_response_from_the_exact_agent(self) -> None:
+        catalog, profile, plan = tester_execution_inputs()
+        experiment = plan["experiments"]["candidate"]
+        settings = experiment["profile"]
+        settings["session"] = "tester"
+        plan["candidate"] = configured_arm(settings, experiment["uses"], plan["candidate"])
+        frozen = freeze(catalog, profile, plan, STAMP)
+
+        # The session answers using the tester role; the target agent does not.
+        raw = telemetry(settings, proc(), proc("child", "qa:fe-tester", "root", no_model=True))
+        raw["execution_mode"] = "automated"
+        unit = self._execution_candidate(frozen, raw)
+        self.assertEqual((unit["outcome"], unit["disqualified"]), ("unknown", True))
+
+    def test_exhausted_timeout_without_a_response_is_not_disqualified(self) -> None:
+        catalog, profile, plan = tester_execution_inputs()
+        plan["stop"]["max_attempts_per_repetition"] = 1
+        settings = plan["experiments"]["candidate"]["profile"]
+        frozen = freeze(catalog, profile, plan, STAMP)
+        raw = telemetry(settings, proc(agent="tester"))
+        raw["processes"][0]["agent"] = "qa:fe-tester"
+        raw["execution_mode"] = "automated"
+        raw["responses"].clear()
+
+        unit = self._execution_candidate(frozen, raw, status="timeout")
+        self.assertEqual((unit["outcome"], unit["exhausted"], unit["disqualified"]), ("unknown", True, False))
+        self.assertEqual(unit["execution"], plan["execution"])
+
+    def _retried_candidate(
+        self, uses: list[str], *, asked: list[str], answered: list[str], known: list[str],
+        status: str = "error",
+    ) -> dict:
+        """A failed attempt whose audit and model history (`known`) name different roles, then a good retry."""
+        catalog, profile, plan = tester_execution_inputs()
+        experiment = plan["experiments"]["candidate"]
+        settings = experiment["profile"]
+        experiment["uses"] = uses
+        plan["candidate"] = configured_arm(settings, uses, plan["candidate"])
+        frozen = freeze(catalog, profile, plan, STAMP)
+        processes = {
+            "default": proc(), "tester": proc("tester", "tester", "root" if "default" in uses else None),
+        }
+        records = []
+        for run_id, start, requests, responses in (("first", 1, asked, answered), ("second", 4, uses, uses)):
+            raw = telemetry(settings, *(dict(processes[name]) for name in requests))
+            raw["responses"] = [
+                response for name, response in zip(requests, raw["responses"]) if name in responses
+            ]
+            for process in raw["processes"]:
+                if process["agent"] == "tester":
+                    process["agent"] = "qa:fe-tester"
+            raw["execution_mode"] = "automated"
+            records.append(audited_record(
+                self.root, frozen, {"stage": "candidate", "arm": "candidate", "repetition_ids": ["1"]},
+                {"run_id": run_id}, start=start, raw=raw,
+            ))
+        first, second = records
+        first.update(execution_status=status, visible_at=None)
+        for role_seen in first["observed"]["roles"]:
+            if role_seen["role"] not in known:
+                role_seen["actual_models"] = []
+        for proof in ("output", "judgment"):
+            del first["evidence"][proof]
+        second["retry_of"] = first["attempt_id"]
+        return build_candidate(audit_bundle(self.root, frozen, records), self.roots)
+
+    def test_an_attempt_that_ended_before_its_role_answered_leaves_no_gap_after_a_retry(self) -> None:
+        for uses, asked, answered, status in (
+            (["tester"], ["tester"], [], "error"),
+            (["tester"], ["tester"], [], "timeout"),
+            (["default", "tester"], ["default"], ["default"], "error"),
+            (["default", "tester"], ["default", "tester"], ["default"], "limit"),
+        ):
+            with self.subTest(uses=uses, asked=asked, status=status):
+                candidate = self._retried_candidate(
+                    uses, asked=asked, answered=answered, known=answered, status=status,
+                )
+                unit, = candidate["units"]
+                self.assertEqual(candidate["gaps"], [])
+                self.assertEqual(
+                    (unit["outcome"], unit["unfinished"], unit["attempt_count"], unit["disqualified"]),
+                    ("success", True, 2, False),
+                )
+
+    def test_an_audited_answer_missing_from_the_model_history_stays_a_gap(self) -> None:
+        for uses, answered in ((["tester"], ["tester"]), (["default", "tester"], ["default"])):
+            with self.subTest(uses=uses):
+                candidate = self._retried_candidate(uses, asked=answered, answered=answered, known=[])
+                self.assertEqual(
+                    [(gap["code"], gap["field"]) for gap in candidate["gaps"]],
+                    [("missing_field", "actual_models")],
+                )
 
     def test_single_arm_requires_consent_and_a_limit_before_any_grant(self) -> None:
         catalog, metrics, plan, budget, tariff = single_arm_documents()
@@ -192,6 +429,131 @@ def _control_inputs() -> tuple[dict, dict, dict]:
     return catalog, profile, plan
 
 
+class ApprovedComparisonTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.roots = {"r": self.root}
+
+    def test_exhausted_repetitions_above_unfinished_threshold_fail_on_reliability_alone(self) -> None:
+        registry, catalog, profile, plan = registered_comparison()
+        frozen = freeze(catalog, profile, plan, STAMP)
+        bundle = comparison_bundle(self.root, frozen, candidate_timeouts={"1": 1, "2": 1})
+
+        row, = build_result(bundle, self.roots, registry=registry)["series"]
+
+        self.assertEqual((row["verdict"], row["release"], row["completeness"]), ("FAIL", "blocked", "partial"))
+        self.assertEqual(row["execution"]["missing_required"], [
+            ("candidate", "test", "1", "1"), ("candidate", "test", "1", "2"),
+        ])
+        self.assertEqual({reason["code"] for reason in row["reasons"]}, {"missing_repetition", "missing_metric"})
+        self.assertEqual(
+            {rule["metric"]: rule["decision"] for rule in row["rule_results"]},
+            {"success_rate": "unknown", "unfinished_rate": "fail"},
+        )
+
+    def test_exhausted_repetitions_at_or_below_unfinished_threshold_stay_incomplete(self) -> None:
+        for threshold in (0.5, 0.75):
+            with self.subTest(threshold=threshold):
+                registry, catalog, profile, plan = registered_comparison(unfinished_threshold=threshold)
+                frozen = freeze(catalog, profile, plan, STAMP)
+                bundle = comparison_bundle(self.root, frozen, candidate_timeouts={"1": 1})
+
+                row, = build_result(bundle, self.roots, registry=registry)["series"]
+
+                self.assertEqual((row["verdict"], row["release"]), ("INCOMPLETE", "undetermined"))
+                self.assertEqual(
+                    {rule["metric"]: rule["decision"] for rule in row["rule_results"]},
+                    {"success_rate": "unknown", "unfinished_rate": "pass"},
+                )
+
+    def test_timeout_regression_cannot_decide_with_retries_left_or_another_stop_reason(self) -> None:
+        for stop, timeouts in (
+            ("incomplete", {"1": 2, "2": 1}),
+            ("budget", {"1": 2, "2": 2}),
+            (None, {"1": 2, "2": 2}),
+        ):
+            with self.subTest(stop=stop, timeouts=timeouts):
+                registry, catalog, profile, plan = registered_comparison(max_attempts=2)
+                frozen = freeze(catalog, profile, plan, STAMP)
+                bundle = comparison_bundle(self.root, frozen, candidate_timeouts=timeouts)
+                bundle["series"][0]["stop_reason"] = stop
+
+                row, = build_result(bundle, self.roots, registry=registry)["series"]
+
+                self.assertEqual(row["verdict"], "INCOMPLETE")
+                self.assertEqual(
+                    {rule["metric"]: rule["decision"] for rule in row["rule_results"]},
+                    {"success_rate": "unknown", "unfinished_rate": "unknown"},
+                )
+                self.assertEqual("stopped" in {reason["code"] for reason in row["reasons"]}, stop is not None)
+
+    def test_real_comparison_requires_current_registry_even_with_an_approved_profile(self) -> None:
+        registry, catalog, profile, plan = registered_comparison()
+        bundle = comparison_bundle(self.root, freeze(catalog, profile, plan, STAMP))
+        entry = registry["baselines"][0]
+        withdrawn = switch(registry, target=TARGET, variant="any", to=None, approval_ref="withdraw",
+                           reason="pause", at=WITHDRAWN)
+        for supplied, expected in ((None, "missing_baseline"), (withdrawn, "superseded_baseline")):
+            with self.subTest(expected=expected):
+                row, = build_result(bundle, self.roots, profile, registry=supplied)["series"]
+                self.assertEqual(row["verdict"], "INCOMPLETE")
+                self.assertIn(expected, [reason["code"] for reason in row["reasons"]])
+                self.assertIsNone(row["baseline"])
+
+        claude = deepcopy(profile)
+        claude["baseline"]["edition"] = "claude"
+        row, = build_result(bundle, self.roots, None, control_profile=claude, registry=registry)["series"]
+        self.assertEqual((row["verdict"], row["baseline"]), ("PASS", {
+            "baseline_id": entry["baseline_id"], "target": TARGET, "variant": "any", "approved_at": APPROVED,
+        }))
+        row, = build_result(bundle, self.roots, None, control_profile=claude)["series"]
+        self.assertIn("missing_baseline", [reason["code"] for reason in row["reasons"]])
+
+    def test_any_baseline_also_covers_automated_execution(self) -> None:
+        registry, catalog, profile, plan = registered_comparison()
+        plan["execution"]["mode"] = "automated"
+        bundle = comparison_bundle(self.root, freeze(catalog, profile, plan, STAMP))
+        row, = build_result(bundle, self.roots, registry=registry)["series"]
+        self.assertEqual((row["verdict"], row["baseline"]["variant"]), ("PASS", "any"))
+
+    def test_a_synthetic_registry_cannot_approve_real_series(self) -> None:
+        registry, catalog, profile, plan = registered_comparison()
+        proposal = dict(registry["baselines"][0]["proposal"], synthetic=True)
+        demo = approve(None, proposal, approval_ref="demo", at=APPROVED)
+        entry = demo["baselines"][0]
+        ident = plan["quality_baseline_id"] = profile["quality_baseline_id"] = entry["baseline_id"]
+        profile["profile_version"] = ident
+        for rule in plan["rules"]:
+            rule["source"]["quality_baseline_id"] = ident
+        frozen = freeze(catalog, profile, plan, STAMP)
+        bundle = comparison_bundle(self.root, frozen)
+        row, = build_result(bundle, self.roots, None, registry=demo)["series"]
+        self.assertEqual((row["verdict"], row["baseline"]), ("INCOMPLETE", None))
+        self.assertIn("missing_baseline", [reason["code"] for reason in row["reasons"]])
+
+    def test_one_baseline_does_not_confirm_other_roles_in_the_same_bundle(self) -> None:
+        registry, catalog, profile, plan = registered_comparison()
+        bundle = comparison_bundle(self.root, freeze(catalog, profile, dict(plan, series_id="be"), STAMP))
+        _, catalog, profile, plan = registered_comparison(target=FE_TARGET)
+        bundle["series"].extend(comparison_bundle(
+            self.root, freeze(catalog, profile, dict(plan, series_id="fe"), STAMP),
+        )["series"])
+        be, fe = build_result(bundle, self.roots, None, registry=registry)["series"]
+        self.assertEqual((be["verdict"], fe["verdict"]), ("PASS", "INCOMPLETE"))
+        self.assertIn("missing_baseline", [reason["code"] for reason in fe["reasons"]])
+
+    def test_runner_evidence_cannot_be_relabelled_as_another_agent_or_mode(self) -> None:
+        for observed in ({"observed_agent": "qa:fe-tester"}, {"observed_mode": "manual"}):
+            with self.subTest(observed=observed):
+                registry, catalog, profile, plan = registered_comparison(variant="automated")
+                bundle = comparison_bundle(self.root, freeze(catalog, profile, plan, STAMP), **observed)
+                row, = build_result(bundle, self.roots, None, registry=registry)["series"]
+                self.assertEqual(row["verdict"], "INCOMPLETE")
+                self.assertIn("experiment_deviation", [reason["code"] for reason in row["reasons"]])
+
+
 class DecisionTests(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -221,7 +583,7 @@ class DecisionTests(unittest.TestCase):
             dict(adapter="native", consent="public", **save(self.root, str(i), r))
             for i, r in enumerate(self.records)
         ]
-        return {"kind": "bundle", "schema_version": 1, "series": [self.series]}
+        return {"kind": "bundle", "schema_version": 1, "series": [self.series], "synthetic": True}
 
     def result(self) -> dict:
         return build_result(self.bundle(), {"r": self.root}, self.profile)["series"][0]

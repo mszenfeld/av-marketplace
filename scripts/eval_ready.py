@@ -3,14 +3,16 @@
 import os
 import re
 import shlex
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
+from functools import cached_property
 from hashlib import sha256
 from pathlib import Path
 
+import eval_baseline
+from eval_baseline import REVIEWERS, VARIANTS, ComparisonBaselines
 from eval_contract import (
-    Invalid, digest, document, encode, fields, items, loads, number, positive,
+    EXECUTION_MODES, Invalid, digest, document, encode, fields, items, loads, number, positive,
     require, sha, strings, text, timestamp,
 )
 from eval_evidence import load_evidence
@@ -23,9 +25,8 @@ from l0_replay import git_bytes, git_result, load_index, resolve_revision, revis
 
 SCRIPTS = Path(__file__).resolve().parent
 _L0 = "l0:rules"
-_REVIEWERS = "plan-review-reviewers:reviewer"
 _DELIVERY = "delivery-scenario:delivery"
-_WAIVABLE = {"code-review-eval:code-review", _REVIEWERS}
+_WAIVABLE = {"code-review-eval:code-review", REVIEWERS}
 _TARGETS = {
     target_id(target) for rule in RULES for target in rule.targets if "*" not in target[1]
 } | {target_id(target) for group in ROLE_TARGETS.values() for target in group}
@@ -39,7 +40,13 @@ _ENTRY_RANK = {state: rank for rank, state in enumerate((
     "regression", "unverified_failure", "waived_regression", "checked", "reused", "error", "incomplete", "stale",
 ))}
 _FILE_KEYS = ("root", "path", "sha256", "selector")
-_RULE_FILES = ("eval_experiment.py", "eval_select.py", "eval_ready.py", "l0_select.py", "l0_recordings/index.json")
+_RULE_FILES = (
+    "eval_baseline.py", "eval_contract.py", "eval_experiment.py", "eval_select.py",
+    "eval_ready.py", "l0_select.py", "l0_recordings/index.json",
+)
+_VARIANT_RANK = {state: rank for rank, state in enumerate(
+    ("regression", "error", "incomplete", "stale", "missing", "reused", "checked"),
+)}
 
 
 @dataclass(frozen=True)
@@ -76,32 +83,12 @@ class Evidence:
     runners: list[dict] = field(default_factory=list)
     l0: dict | None = None
     estimates: list[dict] = field(default_factory=list)
-    profile: dict | None = None
+    baselines: dict | None = None
     ignored: list[dict] = field(default_factory=list)
 
-
-@dataclass(frozen=True)
-class TrialContract:
-    """Independent policy for an AVH-108 substitution, not derived from its plan."""
-
-    profile_sha256: str
-    cases: Mapping[tuple[str, str], tuple[str, ...]]
-    criterion_id: str
-    rules: tuple[dict, ...]
-    blocking_metrics: frozenset[str] = frozenset()
-
-    def matches(self, plan: dict) -> bool:
-        required_rules = {r["metric"]: r for r in plan["rules"] if r["scope"] == "required"}
-        return (
-            (plan["metric_profile_id"] != _REVIEWERS or bool(self.blocking_metrics))
-            and self.blocking_metrics <= required_rules.keys()
-            and self.profile_sha256 == plan["profile_sha256"]
-            and self.criterion_id == plan["metric_profile"]["criterion_id"]
-            and {key: set(reps) for key, reps in self.cases.items()}
-            == {(case["case_id"], case["case_version"]): set(case["repetition_ids"])
-                for case in plan["cases"] if case["scope"] == "required"}
-            and {r["metric"]: r for r in self.rules} == required_rules
-        )
+    @cached_property
+    def baseline_ids(self) -> dict[str, dict[str, str]]:
+        return ComparisonBaselines(self.baselines).approved_ids()
 
 
 def _revision(repo: Path, commit: str) -> Revision:
@@ -236,8 +223,10 @@ def _duration(duration: dict, path: str) -> None:
 
 
 def _validate_runner(runner: dict, path: str) -> None:
-    fields(runner, path, "target command maximum_usd excludes approval_ref", "configuration duration_s duration_reason")
-    _target(runner, path)
+    fields(runner, path, "target command maximum_usd excludes approval_ref", "configuration duration_s duration_reason variant")
+    target = _target(runner, path)
+    if "variant" in runner:
+        require(TRIALS[target.partition(":")[0]].edition == "omp" and runner["variant"] in VARIANTS, path + ".variant")
     text(runner["command"], path + ".command")
     _strings(runner["excludes"], path + ".excludes")
     if runner["maximum_usd"] is not None:
@@ -257,13 +246,20 @@ def validate_index(doc: dict) -> None:
     """Validate the maintainer's offline evidence and runner index."""
     document(doc, "evidence_index")
     fields(doc, "evidence_index", "kind schema_version entries runners")
-    for key, identity_key, validate in (("entries", "id", _validate_entry), ("runners", "target", _validate_runner)):
-        seen = set()
-        for i, row in enumerate(items(doc[key], key, empty=True)):
-            path = f"{key}[{i}]"
-            validate(row, path)
-            require(row[identity_key] not in seen, path + "." + identity_key, "duplicate_id")
-            seen.add(row[identity_key])
+    seen = set()
+    for i, entry in enumerate(items(doc["entries"], "entries", empty=True)):
+        path = f"entries[{i}]"
+        _validate_entry(entry, path)
+        require(entry["id"] not in seen, path + ".id", "duplicate_id")
+        seen.add(entry["id"])
+
+    runners = set()
+    for i, runner in enumerate(items(doc["runners"], "runners", empty=True)):
+        path = f"runners[{i}]"
+        _validate_runner(runner, path)
+        slot = runner["target"], runner.get("variant", "any")
+        require(slot not in runners, path + ".variant", "duplicate_id")
+        runners.add(slot)
 
 
 def _bundle_files(result: dict, attempts: list[dict]) -> tuple[list[dict], bool]:
@@ -288,7 +284,7 @@ def _artifact_error(reasons: list[dict]) -> str | None:
     return None
 
 
-def _series_entry(result: dict, series: dict, contract: TrialContract) -> dict:
+def _series_entry(result: dict, series: dict, contract: eval_baseline.TrialContract, *, superseded: bool) -> dict:
     plan, execution = series["plan"], series["execution"]
     sid, target = series["series_id"], plan["metric_profile_id"]
     required = {(case["case_id"], case["case_version"], rep)
@@ -297,14 +293,17 @@ def _series_entry(result: dict, series: dict, contract: TrialContract) -> dict:
               if row["arm"] == "candidate" and row["functional_outcome"] == "success" and not row["issues"]}
     acceptance = {"required": len(required), "passed": len(required & passed)} if TRIALS[target.partition(":")[0]].absolute else None
     files, verified = _bundle_files(result, execution["attempts"])
-    fits = contract.matches(plan)
+    fits = contract.matches(plan) and (superseded or not any(
+        reason.get("field", "").startswith("plan.") for reason in series["reasons"]
+    ))
     enough_reps = all(len(case["repetition_ids"]) >= 2 for case in plan["cases"] if case["scope"] == "required")
     complete = (fits and plan["split"] == "holdout" and series["release"] != "not_applicable"
-                and enough_reps and not execution["missing_required"] and verified)
+                and enough_reps and verified
+                and (not execution["missing_required"] or series["verdict"] == "FAIL"))
     regressions = [rule["metric"] for rule in series["rule_results"] if rule["decision"] == "fail"]
     arm = plan["candidate"]
     roles = {role["role"]: f"{role['requested_model']}:{role['reasoning']}" for role in arm["roles"]}
-    return {
+    entry = {
         "id": sid, "series_id": sid, "target": target, "edition": "omp", "candidate_sha": plan["candidate_sha"],
         "baseline_id": plan["quality_baseline_id"], "profile_sha256": plan["profile_sha256"], "plan_sha256": plan["plan_sha256"],
         "configuration": {"roles": roles, "models": sorted({role["requested_model"] for role in arm["roles"]}),
@@ -317,19 +316,23 @@ def _series_entry(result: dict, series: dict, contract: TrialContract) -> dict:
         "missing_required": execution["missing_required"], "artifact_error": _artifact_error(series["reasons"]),
         "resumable": fits and plan["split"] == "holdout" and enough_reps,
     }
+    if superseded and _acceptance_failed(entry):
+        entry["verdict"] = "FAIL"
+    return entry
 
 
 def bundle_evidence(
-    bundle: dict, roots: dict[str, Path], profile: dict | None, *, contracts: Mapping[str, TrialContract] | None = None,
+    bundle: dict, roots: dict[str, Path], registry: dict | None,
 ) -> tuple[list[dict], list[dict]]:
-    """Rebuild each series before considering it. A caller-supplied plan is not a trusted cohort."""
-    result = build_result(bundle, roots, profile)
+    """Rebuild each series against the registry before considering it as evidence."""
+    result = build_result(bundle, roots, None, registry=registry)
+    approved = {entry["baseline_id"]: entry for entry in registry["baselines"]} if registry is not None else {}
     entries, ignored = [], []
     for series in result["series"]:
         plan = series["plan"]
         target = plan["metric_profile_id"] if plan else None
         trial = TRIALS[target.partition(":")[0]] if target in _TARGETS else None
-        contract = (contracts or {}).get(target)
+        baseline = series["baseline"]
         if bundle.get("synthetic") is True:
             reason = "synthetic_bundle"
         elif plan is None:
@@ -340,12 +343,17 @@ def bundle_evidence(
             reason = "unknown_target"
         elif not trial.bundle:
             reason = "bundle_not_allowed"
-        elif contract is None:
-            # None of the private maintainer cohorts is shipped as a public trust anchor.
-            reason = "no_trial_contract"
         else:
-            entries.append(_series_entry(result, series, contract))
-            continue
+            reasons = series["reasons"]
+            superseded = (baseline is None and trial.absolute and len(reasons) == 1
+                          and reasons[0]["code"] == "superseded_baseline")
+            if baseline is not None or superseded:
+                trusted = eval_baseline.contract(approved[plan["quality_baseline_id"]], "holdout")
+                entry = _series_entry(result, series, trusted, superseded=superseded)
+                if not superseded or entry["verdict"] == "FAIL":
+                    entries.append(entry)
+                    continue
+            reason = "no_trial_contract"
         ignored.append({"id": series["series_id"], "target": target, "reason": reason})
     return entries, ignored
 
@@ -599,7 +607,7 @@ def _runner_command(target: str, subject: Unit, runner: dict) -> str | None:
     if configuration is not None and TRIALS[target.partition(":")[0]].edition == "omp":
         if _role_check(target, subject.head, configuration["roles"]):
             return None
-    if target == _REVIEWERS:
+    if target == REVIEWERS:
         try:
             advisors = recommendations(subject.head).get("advisor", set())
         except ValueError:
@@ -616,7 +624,7 @@ def _runner_command(target: str, subject: Unit, runner: dict) -> str | None:
     return command
 
 
-def _next(target: str, subject: Unit, evidence: Evidence, entry: dict | None) -> dict:
+def _next(target: str, subject: Unit, evidence: Evidence, entry: dict | None, *, variant: str | None) -> dict:
     if target == _L0:
         repo = subject.head.repo
         repo_arg = "" if repo == SCRIPTS.parent else f" --repo {shlex.quote(str(repo))}"
@@ -624,7 +632,10 @@ def _next(target: str, subject: Unit, evidence: Evidence, entry: dict | None) ->
         return {"command": command,
                 "maximum_usd": 0, "cost_reason": None, "duration_s": None, "duration_reason": "no_history", "approval": "not_needed"}
 
-    runner = next((row for row in evidence.runners if row["target"] == target), None)
+    runner = next(
+        (row for row in evidence.runners if row["target"] == target and row.get("variant", "any") == (variant or "any")),
+        None,
+    )
     command = _runner_command(target, subject, runner) if runner is not None else None
     if runner is not None and command is None:
         return {"command": None, "maximum_usd": None, "cost_reason": "runner_incompatible", "duration_s": None,
@@ -653,9 +664,10 @@ def _entry_rank(status: str, reason: str | None, entry: dict, *, waived: bool) -
     return _ENTRY_RANK[status]
 
 
-def judge(requirement: dict, unit: Unit, evidence: Evidence, *, stage: str = "pr",
-          revisions: dict[str, Revision | None] | None = None) -> dict:
-    """Judge one target without letting a pass or waiver hide a matched failure."""
+def _judge_evidence(
+    requirement: dict, unit: Unit, evidence: Evidence, stage: str, revisions: dict[str, Revision | None],
+    *, variant: str | None = None, baseline_id: str | None = None, needs_id: bool = False,
+) -> dict:
     target = requirement["id"]
     basis, rejected, waiver_reasons, delta, selected = None, [], {}, [], None
     state, reason = "missing", "no_evidence"
@@ -663,22 +675,18 @@ def judge(requirement: dict, unit: Unit, evidence: Evidence, *, stage: str = "pr
         if evidence.l0 is not None:
             state, reason = _l0_state(requirement, unit, evidence.l0)
             basis = evidence.l0.get("basis")
+    elif needs_id and baseline_id is None:
+        reason = "no_approved_baseline"
     else:
-        if revisions is None:
-            revisions = {tree.sha: tree for tree in (unit.base, unit.merge_base, unit.head)}
         candidates = []
         for entry in evidence.entries:
-            if entry["target"] != target:
+            if entry["target"] != target or (needs_id and entry["baseline_id"] != baseline_id):
                 continue
             status, why, affected = _entry_state(entry, requirement, unit, evidence, revisions)
             accepted = _accepted(entry, why, unit)
             candidates.append((status, why, affected, accepted, entry))
         if candidates:
-            profile_sha = digest(evidence.profile) if len(candidates) > 1 and evidence.profile is not None else None
-            candidates.sort(key=lambda c: (
-                _entry_rank(c[0], c[1], c[4], waived=bool(c[3])), c[1] == "metrics",
-                profile_sha is None or c[4].get("profile_sha256") != profile_sha,
-            ))
+            candidates.sort(key=lambda c: (_entry_rank(c[0], c[1], c[4], waived=bool(c[3])), c[1] == "metrics"))
             state, reason, delta, waiver_reasons, selected = candidates[0]
             basis = _basis(selected)
             rejected = [{"id": entry["id"], "state": status, "reason": why,
@@ -687,8 +695,9 @@ def judge(requirement: dict, unit: Unit, evidence: Evidence, *, stage: str = "pr
     done = state in ("checked", "reused") or bool(waiver_reasons)
     row = dict(requirement, state=state, reason=reason, waived=bool(waiver_reasons),
                blocks=requirement["blocking"] and (requirement["stage"] == "pr" or stage == "release"),
-               basis=basis, rejected=rejected, next=None if done else _next(target, unit, evidence,
-                                                                          selected if state == "incomplete" else None))
+               basis=basis, rejected=rejected, next=None if done else _next(
+                   target, unit, evidence, selected if state == "incomplete" else None, variant=variant,
+               ))
     if reason == "inputs_changed":
         row["changed_inputs"] = delta
     if waiver_reasons:
@@ -696,22 +705,85 @@ def judge(requirement: dict, unit: Unit, evidence: Evidence, *, stage: str = "pr
     return row
 
 
+def judge(requirement: dict, unit: Unit, evidence: Evidence, *, stage: str = "pr",
+          revisions: dict[str, Revision | None] | None = None) -> dict:
+    """Judge one target, requiring separate evidence for mode-specific baselines."""
+    if revisions is None:
+        revisions = {tree.sha: tree for tree in (unit.base, unit.merge_base, unit.head)}
+    target = requirement["id"]
+    approved = evidence.baseline_ids.get(target)
+    if not approved:
+        result = _judge_evidence(requirement, unit, evidence, stage, revisions, needs_id=approved is not None)
+    else:
+        # A mode-specific approval never covers the other mode, even if it is the only one approved.
+        modes = ("any",) if "any" in approved else EXECUTION_MODES
+        rows = {
+            variant: _judge_evidence(
+                requirement, unit, evidence, stage, revisions, variant=variant,
+                baseline_id=approved.get(variant), needs_id=True,
+            )
+            for variant in modes
+        }
+        weakest = min(rows.values(), key=lambda row: (_met(row), _VARIANT_RANK[row["state"]]))
+        result = dict(
+            weakest,
+            variants={variant: row["state"] for variant, row in rows.items()},
+            variant_reasons={variant: row["reason"] for variant, row in rows.items()},
+            variant_basis={variant: row["basis"] for variant, row in rows.items() if row["basis"] is not None},
+            variant_next={variant: row["next"] for variant, row in rows.items() if row["next"] is not None},
+            rejected=[entry for row in rows.values() for entry in row["rejected"]],
+        )
+
+    if approved is not None:
+        active_ids = approved.values()
+        rejected = result["rejected"]
+        rank = _VARIANT_RANK[result["state"]]
+        winner = None
+        # An absolute failure can decide the requirement without counting as an active comparison.
+        for entry in evidence.entries:
+            if entry["target"] != target or entry["baseline_id"] in active_ids:
+                continue
+            status, reason = "stale", "other_baseline"
+            if _acceptance_failed(entry):
+                state, why, _ = _entry_state(entry, requirement, unit, evidence, revisions)
+                if state == "regression":
+                    status, reason = state, "acceptance_failed"
+                elif _entry_rank(state, why, entry, waived=False) == _ENTRY_RANK["unverified_failure"]:
+                    status, reason = state, why
+            if status != "stale" and (entry_rank := _VARIANT_RANK[status]) < rank:
+                rank, winner = entry_rank, (len(rejected), entry)
+            rejected.append({"id": entry["id"], "state": status, "reason": reason})
+
+        if winner is not None:
+            index, entry = winner
+            selected = rejected.pop(index)
+            if (basis := result["basis"]) is not None:
+                previous = {"id": basis["id"], "state": result["state"], "reason": result["reason"]}
+                if (changed_inputs := result.pop("changed_inputs", None)) is not None:
+                    previous["changed_inputs"] = changed_inputs
+                rejected.append(previous)
+            result.update(state=selected["state"], reason=selected["reason"], basis=_basis(entry))
+    return result
+
+
 def _met(requirement: dict) -> bool:
     return requirement["state"] in ("checked", "reused") or requirement["waived"]
 
 
-def _omp_quality(requirements: list[dict], profile: dict | None) -> dict:
-    omp = [row for row in requirements if TRIALS[row["trial"]].edition == "omp"]
-    if not omp:
-        return {"state": "not_applicable", "reason": None, "blocks": False}
-    if not (profile and profile.get("kind") == "profile" and profile.get("approved") is True
-            and isinstance(profile.get("baseline"), dict) and profile["baseline"].get("edition") == "omp"):
-        return {"state": "missing", "reason": "no_approved_baseline", "blocks": OMP_BASELINE_REQUIRED}
-    expected = digest(profile)
-    confirmed = all(row["state"] in ("checked", "reused", "regression") and row["basis"].get("profile_sha256") == expected
-                    for row in omp)
-    return {"state": "confirmed" if confirmed else "unconfirmed", "reason": None if confirmed else "missing_profile_evidence",
-            "blocks": OMP_BASELINE_REQUIRED and not confirmed}
+def _omp_quality(requirements: list[dict]) -> dict:
+    targets = {}
+    for row in requirements:
+        if TRIALS[row["trial"]].edition != "omp":
+            continue
+        variants = row.get("variants")
+        confirmed = variants and all(state in ("checked", "reused", "regression") for state in variants.values())
+        targets[row["id"]] = "confirmed" if confirmed else "unconfirmed" if variants else "missing"
+
+    reasons = {"missing": "no_approved_baseline", "unconfirmed": "missing_baseline_evidence", "confirmed": None}
+    states = set(targets.values())
+    state = next((status for status in reasons if status in states), "not_applicable")
+    return {"state": state, "reason": reasons.get(state), "targets": targets,
+            "blocks": OMP_BASELINE_REQUIRED and state in ("missing", "unconfirmed")}
 
 
 def assess(unit: Unit, changes: list[Change], evidence: Evidence, stage: str) -> dict:
@@ -721,7 +793,7 @@ def assess(unit: Unit, changes: list[Change], evidence: Evidence, stage: str) ->
     revisions = {tree.sha: tree for tree in (unit.base, unit.merge_base, unit.head)}
     requirements = [judge(row, unit, evidence, stage=stage, revisions=revisions) for row in selected["requirements"]]
     blockers = [row for row in requirements if row["blocks"]]
-    quality = _omp_quality(requirements, evidence.profile)
+    quality = _omp_quality(requirements)
     reason = None
     if not changes:
         outcome, reason = "INCOMPLETE", "empty_change"
@@ -934,8 +1006,12 @@ def scope_document(result: dict, started_at: str | None, reported_at: str | None
         requirements.append({"name": "Package change", "state": "unknown", "detail": "No changes to assess."})
     prs = []
     for pr in pulls:
-        series = sorted({row["basis"]["series_id"] for row in pr["requirements"]
-                         if row["state"] in ("checked", "reused", "regression", "incomplete") and row["basis"].get("series_id")})
+        series = sorted({
+            basis["series_id"] for row in pr["requirements"]
+            for variant, basis in (*row.get("variant_basis", {}).items(), (None, row["basis"]))
+            if row.get("variants", {}).get(variant, row["state"]) in ("checked", "reused", "regression", "incomplete")
+            and basis and basis.get("series_id")
+        })
         summary = {"number": pr["number"], "title": pr["title"], "candidate_sha": result["head"], "series": series}
         if not series and pr["outcome"] == "NOT_REQUIRED":
             summary["exempt"] = "; ".join(dict.fromkeys(row["why"] for row in pr["paths"]))

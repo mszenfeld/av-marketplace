@@ -7,7 +7,12 @@ from pathlib import Path
 from eval_assess import assess
 from eval_contract import encode, freeze, loads
 from eval_result import build_result
-from test_av_eval_contract import STAMP, inputs, role_comparison_inputs
+from test_av_eval_contract import (
+    STAMP,
+    experiment_comparison_inputs,
+    inputs,
+    role_comparison_inputs,
+)
 from test_av_eval_evidence import save, trial
 from test_av_eval_experiment import NEON, OPUS
 
@@ -125,7 +130,7 @@ class AssessmentTests(unittest.TestCase):
         series["sources"].extend(extra_sources)
         control = frozen["purpose"] == "claude_control"
         return build_result(
-            {"kind": "bundle", "schema_version": 1, "series": [series]},
+            {"kind": "bundle", "schema_version": 1, "series": [series], "synthetic": True},
             {"r": self.root},
             None if control else self.profile,
             control_profile=self.profile if control else None,
@@ -344,6 +349,23 @@ class AssessmentTests(unittest.TestCase):
             "name": "plan",
             "before": f"{OPUS} max",
             "after": f"{NEON} xhigh",
+        })
+
+    def test_harness_assessment_names_both_versions(self) -> None:
+        self.catalog, self.profile, self.plan = experiment_comparison_inputs("harness")
+        answer = assess(self.result(self.lock(), []))
+        self.assertEqual(answer["subject"], {
+            "type": "harness",
+            "name": "omp",
+            "before": "19.4.0",
+            "after": "19.5.0",
+        })
+
+    def test_configuration_assessment_does_not_attribute_result_to_one_role(self) -> None:
+        self.catalog, self.profile, self.plan = experiment_comparison_inputs("configuration")
+        answer = assess(self.result(self.lock(), []))
+        self.assertEqual(answer["subject"], {
+            "type": "configuration", "name": "roles", "before": None, "after": None,
         })
 
     def test_frozen_scope_determines_preliminary_status(self) -> None:
@@ -989,6 +1011,20 @@ class AssessmentTests(unittest.TestCase):
                 )
                 if stop:
                     self.assertEqual(answer["gap"]["code"], "stopped")
+
+    def test_baseline_gaps_take_priority_over_missing_measurements(self) -> None:
+        entry = self.result(self.lock(), [])
+        for code in (
+            "missing_baseline", "superseded_baseline", "grader_changed", "metric_profile_changed",
+            "experiment_changed", "missing_experiment", "baseline_mismatch", "cases_changed",
+            "insufficient_data", "threshold_mismatch",
+        ):
+            with self.subTest(code=code):
+                answer = assess(dict(entry, reasons=[
+                    {"code": "missing_repetition", "field": "execution.missing_required"},
+                    {"code": code, "field": "plan"},
+                ]))
+                self.assertEqual((answer["gap"]["group"], answer["gap"]["code"]), ("baseline", code))
 
     def test_level_zero_model_series_still_uses_comparative_verdict(self) -> None:
         self.plan["level"] = "L0"

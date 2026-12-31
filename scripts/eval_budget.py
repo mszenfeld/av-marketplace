@@ -218,18 +218,17 @@ def _trials(
 ) -> tuple[list[dict], int]:
     work, judges = [], []
     active_arms = arms(frozen)
-    grading_scope = (
-        {"purpose": "single_arm"}
-        if frozen["purpose"] == "single_arm"
-        else {"quality_baseline_id": frozen["quality_baseline_id"]}
-    )
-    grading = digest(
-        {
-            **grading_scope,
-            "metric_profile": frozen["metric_profile"],
-            "grader_version": frozen["candidate"]["grader_version"],
-        }
-    )
+    grading_input = {
+        "metric_profile": frozen["metric_profile"],
+        "grader_version": frozen["candidate"]["grader_version"],
+    }
+    if frozen["purpose"] == "single_arm":
+        grading_input["purpose"] = "single_arm"
+    else:
+        grading_input["quality_baseline_id"] = frozen["quality_baseline_id"]
+    if "execution" in frozen:
+        grading_input["execution"] = frozen["execution"]
+    grading = digest(grading_input)
     for group in ("calibration", "cases"):
         for case in frozen.get(group, ()):
             case_input = {

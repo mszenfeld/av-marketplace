@@ -66,6 +66,9 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(data["times"]["wait_s"]["p50"], 8)
         self.assertEqual(data["times"]["attempt_s"]["min"], 2)
         self.assertEqual(data["metrics"]["success_rate"]["value"], Decimal("0.5"))
+        unfinished = data["metrics"]["unfinished_rate"]
+        self.assertEqual((unfinished["numerator"], unfinished["denominator"], unfinished["value"]),
+                         (1, 2, Decimal("0.5")))
 
     def test_distinct_bases_windows_and_no_synthetic_zero(self) -> None:
         a = row("a", 1, "failure", 6, 0, 1)
