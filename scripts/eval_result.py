@@ -509,15 +509,84 @@ def _account_for_missing_repetitions(metric: dict, missing: int) -> None:
             metric.update(state="partial", reason="missing_repetition")
 
 
+def required_summaries(plan: dict, attempts: list[dict]) -> dict[str, dict]:
+    """Summarize the required attempts per arm against the frozen sample size."""
+    groups = {arm: [] for arm in ARMS}
+    for row in attempts:
+        if row["scope"] == "required":
+            groups[row["arm"]].append(row)
+
+    profile = plan["metric_profile"]
+    expected = _required_repetitions(plan)
+    summaries = {arm: summarize(rows, profile) for arm, rows in groups.items()}
+    for summary in summaries.values():
+        missing = expected - summary["counts"]["units"]
+        for key in profile["metrics"]:
+            _account_for_missing_repetitions(summary["metrics"][key], missing)
+    return summaries
+
+
+def validate_required_coverage(entry: dict, path: str) -> None:
+    """Check that the result covers the required cells of its frozen plan."""
+    plan, execution = entry["plan"], entry["execution"]
+    matrix = _matrix(plan)
+    remaining = {key for key, (_, scope) in matrix.items() if scope == "required"}
+    identities = set()
+    previous: dict[tuple, tuple[dict | None, int]] = {}
+    maximum = plan["stop"]["max_attempts_per_repetition"]
+    for i, row in enumerate(execution["attempts"]):
+        identity = unit(row)
+        key = identity[1:]
+        _, scope = matrix.get(key, (None, "unplanned"))
+        if scope != "required" and row["scope"] != "required":
+            continue
+        field = f"{path}.execution.attempts[{i}]"
+        valid = not row["issues"] and row["functional_outcome"] != "unknown"
+        require(row["scope"] == scope and row["attempt_id"] not in identities, field, "measurement_mismatch")
+        if valid or entry["comparable"]:
+            require(
+                identity[0] == entry["series_id"] == plan["series_id"]
+                and row.get("plan_sha256") == plan["plan_sha256"] and not row.get("preflight"),
+                field, "measurement_mismatch",
+            )
+        if entry["comparable"]:
+            last, count = previous.get(key, (None, 0))
+            retry_of = row.get("retry_of")
+            if last is None:
+                valid_retry = retry_of is None
+            else:
+                end, start = last.get("ended_at"), row.get("started_at")
+                valid_retry = (
+                    retry_of == last["attempt_id"] and last["execution_status"] != "completed"
+                    and end is not None and start is not None
+                    and timestamp(end, field) <= timestamp(start, field)
+                )
+            require(not row["issues"] and count < maximum and valid_retry, field, "measurement_mismatch")
+            previous[key] = row, count + 1
+        identities.add(row["attempt_id"])
+        if valid:
+            remaining.discard(key)
+
+    field = path + ".execution.missing_required"
+    reported = execution["missing_required"]
+    require(
+        len(reported) == len(remaining)
+        and all(isinstance(cell, (list, tuple)) and tuple(cell) == key
+                for cell, key in zip(reported, sorted(remaining))),
+        field, "measurement_mismatch",
+    )
+    if entry["comparable"] and remaining:
+        require(
+            entry["verdict"] == "FAIL" and execution.get("stop_reason") == "incomplete"
+            and _missing_repetitions_exhausted(execution["attempts"], list(remaining), maximum),
+            field, "measurement_mismatch",
+        )
+
+
 def _compare(entry: dict, summaries: dict) -> None:
     plan = entry["plan"]
     rules = {rule["metric"]: rule for rule in plan["rules"]}
     specs = plan["metric_profile"]["metrics"]
-    expected = _required_repetitions(plan)
-    for summary in summaries.values():
-        missing = expected - summary["counts"]["units"]
-        for key in specs:
-            _account_for_missing_repetitions(summary["metrics"][key], missing)
     for key in sorted(specs):
         if rules.get(key, {}).get("scope") == "required" and any(
             summaries[arm]["metrics"][key]["state"] != "measured" for arm in ARMS
@@ -602,13 +671,7 @@ def _decide(entry: dict) -> None:
     }
     entry.update(verdict="INCOMPLETE", change="unknown", release="undetermined")
     if plan:
-        summaries = {
-            arm: summarize(
-                [r for r in groups[arm] if r["scope"] == "required"], profile
-            )
-            for arm in ARMS
-        }
-        _compare(entry, summaries)
+        _compare(entry, required_summaries(plan, rows))
         if plan["purpose"] == "claude_control" or plan["split"] != "holdout":
             entry.update(
                 release="not_applicable",
