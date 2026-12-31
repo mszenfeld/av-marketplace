@@ -415,7 +415,9 @@ def _series(
     return series
 
 
-def _experiment_examples(root: Path) -> dict:
+def example_experiments() -> dict[str, dict]:
+    """Build the synthetic experiment profiles without writing any files."""
+
     claude = {
         "provider": "anthropic",
         "hosts": ["api.anthropic.com"],
@@ -473,18 +475,18 @@ def _experiment_examples(root: Path) -> dict:
             ),
         },
     }
-    for name, specimen in (
-        ("experiment.json", experiment),
-        ("experiment-candidate.json", candidate),
-        ("experiment-sol-astra.json", same_producer),
-        ("experiment-kimi-no-consent.json", no_consent),
-    ):
-        save(root, name, specimen)
 
-    return experiment
+    return {
+        "experiment.json": experiment,
+        "experiment-candidate.json": candidate,
+        "experiment-sol-astra.json": same_producer,
+        "experiment-kimi-no-consent.json": no_consent,
+    }
 
 
-def _example_telemetry(profile: dict, uses: list[str]) -> dict:
+def example_telemetry(profile: dict, uses: list[str]) -> dict:
+    """Build synthetic telemetry for the session role followed by any subagents."""
+
     evidence: dict[str, list[dict]] = {"processes": [], "requests": [], "responses": []}
     for index, name in enumerate(uses):
         identity = str(index)
@@ -538,7 +540,7 @@ def _calibration_example(root: Path, catalog: dict, experiment: dict) -> None:
     save(root, "calibration-catalog.json", catalog)
     save(root, "calibration-profile.json", profile)
     save(root, "calibration-plan.json", plan)
-    telemetry = _example_telemetry(experiment, uses)
+    telemetry = example_telemetry(experiment, uses)
     save(root, "experiment-telemetry.json", telemetry)
     series = {
         "series_id": plan["series_id"],
@@ -613,7 +615,11 @@ def generate(root: Path) -> None:
     }
     save(root, "bundle.json", bundle)
     report(root / "bundle.json", root / "profile.json", {"demo": root}, root / "report")
-    _calibration_example(root, catalog, _experiment_examples(root))
+
+    experiments = example_experiments()
+    for name, experiment in experiments.items():
+        save(root, name, experiment)
+    _calibration_example(root, catalog, experiments["experiment.json"])
 
 
 if __name__ == "__main__":

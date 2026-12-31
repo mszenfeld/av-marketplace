@@ -7,11 +7,24 @@ import sys
 import tempfile
 import unittest
 from collections import defaultdict
+from copy import deepcopy
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from html import unescape
 from pathlib import Path
 from statistics import median
+
+from av_eval_examples import example_experiments
+from av_eval_report_examples import (
+    BASELINE,
+    ROOT_NAME,
+    START,
+    Series,
+    example_bundle,
+    example_profile,
+    example_series,
+)
+from eval_result import build_result
 
 
 GENERATOR = Path(__file__).with_name("av_eval_report_examples.py")
@@ -137,6 +150,44 @@ def signed_change(value: Decimal) -> str:
     if "." in text:
         text = text.rstrip("0").rstrip(".")
     return text.replace(".", ",").replace("-", "−")
+
+
+class ExperimentSeriesTests(unittest.TestCase):
+    def _result(self, spec: Series, experiment: dict) -> dict:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            profile = example_profile(spec, experiment=experiment)
+            series = example_series(root, "experiment-series", spec, profile, START)
+            result = build_result(example_bundle([series]), {ROOT_NAME: root}, profile)
+            entry, = result["series"]
+
+        return entry
+
+    def test_configuration_series_passes_the_contract(self) -> None:
+        experiments = example_experiments()
+        base = experiments["experiment.json"]
+        candidate = experiments["experiment-candidate.json"]
+        spec = Series(BASELINE, BASELINE, work="card", comparison="configuration", experiments=(base, candidate))
+
+        entry = self._result(spec, base)
+
+        self.assertEqual(entry["verdict"], "PASS")
+        self.assertEqual(entry["plan"]["variable"], {"kind": "configuration", "name": "roles"})
+        self.assertEqual({row["audit_status"] for row in entry["execution"]["attempts"]}, {"accepted"})
+
+    def test_role_series_can_change_reasoning_and_gate_two_metrics(self) -> None:
+        base = example_experiments()["experiment.json"]
+        candidate = deepcopy(base)
+        candidate["roles"]["plan"]["reasoning"] = "high"
+        spec = Series(BASELINE, BASELINE, comparison="role", experiments=(base, candidate), important_hits=(2, 1))
+
+        entry = self._result(spec, base)
+
+        self.assertEqual(entry["plan"]["variable"], {"kind": "role", "name": "plan"})
+        self.assertEqual(entry["verdict"], "FAIL")
+        decisions = {rule["metric"]: rule["decision"] for rule in entry["rule_results"]}
+        self.assertEqual(decisions["success_rate"], "pass")
+        self.assertEqual(decisions["important_hits"], "fail")
 
 
 class ReportExamplesTests(unittest.TestCase):
