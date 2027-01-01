@@ -361,11 +361,14 @@ def _configurations(configs: dict, title: str, ratings: dict, charts: dict[str, 
 def _pilot_details(result: dict, stage: str) -> str:
     candidate = result["candidate"]["name"]
     baseline = result["baseline"]["name"] if result["baseline"] is not None else _NOT_DECIDED
-    details = _definitions((
+    details = [
         ("Etap", stage), ("Pilot", result["pilot"]), ("Model", candidate), ("Porównano z", baseline),
         ("Werdykt", _PILOT_RATINGS[result["verdict"]]),
-        ("Przyczyna", result["reason"] if result["reason"] is not None else _NOT_DESCRIBED),
-    ))
+    ]
+    reason = result["reason"]
+    if reason is not None:
+        details.append(("Przyczyna", reason))
+
     rows = []
     for measure in result["measures"]:
         readings = (_text(metric_value({"value": measure[side]}, measure["unit"]))
@@ -380,7 +383,7 @@ def _pilot_details(result: dict, stage: str) -> str:
         counts.append(f"pełne zestawy: {result['complete_pairs']}")
     counts.extend((f"próby: {result['attempts']}", f"nieukończone próby: {result['unfinished']}"))
     heading = f"{stage}: {candidate}"
-    return (f"<article><h3>{_text(heading)}</h3>{details}"
+    return (f"<article><h3>{_text(heading)}</h3>{_definitions(details)}"
             + _table(("Miara", candidate, baseline), rows, caption="Pomiary obu stron") + _list(counts) + "</article>")
 
 

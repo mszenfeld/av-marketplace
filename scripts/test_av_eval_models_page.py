@@ -300,6 +300,14 @@ class ModelComparisonPageTests(unittest.TestCase):
         for value in ("pary zadanie–powtórka: 10", "pełne zestawy: 5", "próby: 12", "nieukończone próby: 2"):
             self.assertIn(f"<li>{value}</li>", pilot)
 
+    def test_pilot_continue_has_no_reason_row(self) -> None:
+        pilots = _pilot()
+        pilots["results"][0]["verdict"] = "continue"
+        page, _ = render_comparison(self.report(pilots))
+        pilot = _section(page, "pilot")
+        self.assertIn("<dt>Werdykt</dt><dd>warto dalej testować</dd>", pilot)
+        self.assertNotIn("<dt>Przyczyna</dt>", pilot)
+
     def test_pilot_without_comparison_does_not_claim_complete_sets(self) -> None:
         pilots = _pilot()
         pilots["results"][0].update(
