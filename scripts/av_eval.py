@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path, PurePath
+from stat import S_ISDIR, S_ISLNK, S_ISREG
 from typing import cast
 
 import eval_baseline
@@ -24,10 +25,13 @@ from eval_contract import (
 from eval_evidence import local_path
 from eval_experiment import audit, check, single_change, validate_plan
 from eval_ledger import Ledger
+from eval_models import build_comparison, validate_definition
+from eval_models_page import render_comparison
 from eval_page import render_page
+from eval_pilot import read_pilots
 from eval_result import build_candidate, build_result
 from eval_scope import index_estimates, validate_history, validate_scope
-from eval_views import render, render_estimate, render_status
+from eval_views import fmt, render, render_estimate, render_status
 
 
 def _freeze(args: argparse.Namespace) -> None:
@@ -214,6 +218,58 @@ def _report_history(
     return previous, skipped, inputs
 
 
+def _checksums(outputs: dict[str, bytes]) -> bytes:
+    return "".join(
+        f"{hashlib.sha256(body).hexdigest()}  {name}\n"
+        for name, body in outputs.items()
+    ).encode("ascii")
+
+
+def _output_mode(path: Path, *, follow_symlinks: bool = False) -> int | None:
+    try:
+        return path.stat(follow_symlinks=follow_symlinks).st_mode
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        if error.errno in (errno.ENOTDIR, errno.ELOOP):
+            raise Invalid("occupied_output", "out") from error
+        raise
+
+
+def _publish(out: Path, outputs: dict[str, bytes], protected: set[Path]) -> None:
+    mode = _output_mode(out, follow_symlinks=True)
+    require(S_ISDIR(mode) if mode is not None else not out.is_symlink(), "out", "occupied_output")
+    base = out.resolve()
+
+    # Only the output root may be a symlink. Check nested directories before opening their files.
+    checked: set[Path] = set()
+    missing: list[tuple[Path, bytes]] = []
+    for name, body in outputs.items():
+        relative = Path(name)
+        directory = base
+        for part in relative.parts[:-1]:
+            directory /= part
+            if directory not in checked:
+                mode = _output_mode(directory)
+                require(mode is None or S_ISDIR(mode), "out", "occupied_output")
+                checked.add(directory)
+
+        path = directory / relative.name
+        mode = _output_mode(path)
+        require(mode is None or not S_ISLNK(mode), "out", "occupied_output")
+        require(path not in protected, "out", "protected_input")
+        if mode is None:
+            missing.append((path, body))
+        else:
+            require(S_ISREG(mode) and path.read_bytes() == body, "out", "occupied_output")
+
+    for directory in {path.parent for path, _ in missing}:
+        directory.mkdir(parents=True, exist_ok=True)
+    for path, body in missing:
+        with _stage_write(path, body) as staged:
+            os.link(staged, path)
+
+
 def report(
     bundle_path: Path,
     profile_path: Path | None,
@@ -266,10 +322,7 @@ def report(
         "report.html": html.encode("utf-8"),
         "summary.txt": summary.encode("utf-8"),
     }
-    outputs["report.sha256"] = "".join(
-        f"{hashlib.sha256(body).hexdigest()}  {name}\n"
-        for name, body in outputs.items()
-    ).encode("ascii")
+    outputs["report.sha256"] = _checksums(outputs)
     protected = {
         path.resolve()
         for path in (
@@ -298,31 +351,65 @@ def report(
                     protect({"root": source.get("root"), "path": source["ledger"]})
     for ref in result["evidence"].values():
         protect(ref)
-    missing = []
-    for name, body in outputs.items():
-        path = out / name
-        require(not path.is_symlink(), "out", "occupied_output")
-        require(path.resolve() not in protected, "out", "protected_input")
-        if path.exists():
-            require(path.is_file() and path.read_bytes() == body, "out", "occupied_output")
-        else:
-            missing.append((path, body))
-
-    if missing:
-        out.mkdir(parents=True, exist_ok=True)
-        for path, body in missing:
-            with _stage_write(path, body) as staged:
-                os.link(staged, path)
+    _publish(out, outputs, protected)
 
     return summary + "\n" + table
 
 
-def parse_roots(values: list[str]) -> dict[str, Path]:
-    """Parse evidence root arguments without consulting the candidate repository."""
+def model_report(definition_path: Path, results: dict[str, Path], roots: dict[str, Path], out: Path) -> str:
+    """Publish a model comparison from recorded results and pilots."""
+    definition = read_object(definition_path, "model_report")
+    validate_definition(definition)
+
+    documents: dict[str, dict] = {}
+    result_sha256: dict[str, str] = {}
+    for name, path in results.items():
+        body = path.read_bytes()
+        field = f"results[{name}]"
+        doc = loads(body, field)
+        if not isinstance(doc, dict):
+            raise Invalid("invalid_field", field)
+        documents[name] = doc
+        result_sha256[name] = hashlib.sha256(body).hexdigest()
+
+    refs = definition["pilots"]
+    pilots = read_pilots(refs, roots)
+    protected = {definition_path.resolve(), *(path.resolve() for path in results.values())}
+    protected.update(
+        local_path({"root": pilot["root"], "path": name}, roots)
+        for pilot in refs
+        for name in (pilot["decisions"], *pilot["trials"])
+    )
+
+    comparison = build_comparison(definition, documents, pilots, result_sha256=result_sha256)
+    html, charts = render_comparison(comparison)
+    outputs = {"comparison.json": encode(comparison), "report.html": html.encode("utf-8")}
+    outputs.update((f"charts/{part_id}.svg", svg.encode("utf-8")) for part_id, svg in charts.items())
+    outputs["report.sha256"] = _checksums(outputs)
+    _publish(out, outputs, protected)
+
+    lines = [fmt(comparison["title"])]
+    for stage in comparison["stages"]:
+        for part in stage["parts"]:
+            name = fmt(stage["name"])
+            if part["name"] is not None:
+                name += f" — {fmt(part['name'])}"
+            summary = part["summary"]
+            lines.extend((
+                "", name,
+                f"Kto wypadł najlepiej? {fmt(summary['best']['text'])}",
+                f"Kto wypadł najgorzej? {fmt(summary['worst']['text'])}",
+            ))
+
+    return "\n".join(lines) + "\n"
+
+
+def parse_roots(values: list[str], field: str = "root") -> dict[str, Path]:
+    """Parse named paths without consulting the candidate repository."""
     roots = {}
     for value in values:
         alias, _, path = value.partition("=")
-        require(alias and path and alias not in roots, "root")
+        require(alias and path and alias not in roots, field)
         roots[alias] = Path(path)
     return roots
 
@@ -341,6 +428,12 @@ def _report(args: argparse.Namespace) -> None:
             history_dir=args.history,
         )
     )
+
+
+def _models(args: argparse.Namespace) -> None:
+    sys.stdout.write(model_report(
+        args.definition, parse_roots(args.result, "result"), parse_roots(args.root), args.out,
+    ))
 
 
 def read_object(path: Path, field: str) -> dict:
@@ -628,6 +721,14 @@ def main(argv: list[str] | None = None) -> int:
     view.add_argument("--history", type=Path, metavar="DIR")
     view.add_argument("--root", action="append", required=True, metavar="NAME=DIR")
     view.add_argument("--out", type=Path, required=True)
+
+    models = commands.add_parser("models")
+    models.set_defaults(action=_models)
+    models.add_argument("--definition", type=Path, required=True, metavar="FILE")
+    models.add_argument("--result", action="append", default=[], metavar="NAME=FILE")
+    models.add_argument("--root", action="append", default=[], metavar="NAME=DIR")
+    models.add_argument("--out", type=Path, required=True, metavar="DIR")
+
     default_ledger = Path.home() / ".local/state/av-eval/budget.sqlite3"
 
     def ledger_command(
