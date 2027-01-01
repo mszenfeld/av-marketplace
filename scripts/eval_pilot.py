@@ -101,7 +101,7 @@ def _read_trial(value: object, path: str) -> _Trial | None:
     row = _record(value, path, "rep")
     rep = row["rep"]
     require(type(rep) is int and rep >= 0, path + ".rep")
-    if rep == 0:
+    if rep == 0 or row.get("stage") == "control":
         return None
 
     _record(row, path, "role arm task attempt model outcome finished")

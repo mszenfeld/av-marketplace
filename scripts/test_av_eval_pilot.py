@@ -190,6 +190,42 @@ class PilotTests(unittest.TestCase):
         self.write_pilot("first", [decision()], [*attempts, control | {"rep": 1}])
         self.assert_invalid([ref], "identity_conflict", "pilots[0].trials")
 
+    def test_supplement_skips_stage_control_attempts(self) -> None:
+        first = self.write_pilot("first", [decision()], [
+            trial("current", result={"points": 4}), trial("new"),
+        ])
+        attempts = [trial("other", stage="kimi")]
+        second = self.write_pilot("second", [decision("other")], attempts, *first["trials"])
+        original = read_pilots([first, second], self.roots)
+
+        self.write_pilot("second", [decision("other")], [
+            *attempts,
+            trial(
+                "current", stage="control", cost_list_usd=Decimal("3.5"), wall_s=999,
+                finished="2026-12-31", result={"points": 1},
+            ),
+            trial("other", stage="control", attempt=2, outcome="harness_failure"),
+            trial("control-only", stage="control"),
+        ], *first["trials"])
+        controlled = read_pilots([first, second], self.roots)
+
+        self.assertEqual(controlled["results"], original["results"])
+        self.assertEqual([pilot["date"] for pilot in controlled["pilots"]],
+                         [pilot["date"] for pilot in original["pilots"]])
+
+    def test_control_attempts_require_only_a_valid_rep(self) -> None:
+        ref = self.write_pilot("first", [], [{"rep": 0}, {"rep": 1, "stage": "control"}])
+        self.assertEqual(read_pilots([ref], self.roots)["results"], [])
+
+        for row, code in (
+            ({"stage": "control"}, "missing_field"),
+            ({"rep": -1, "stage": "control"}, "invalid_field"),
+            ({"rep": True, "stage": "control"}, "invalid_field"),
+        ):
+            with self.subTest(row=row):
+                self.write_pilot("first", [], [row])
+                self.assert_invalid([ref], code, "pilots[0].rep")
+
     def test_identical_copies_count_once_and_retries_use_latest_non_harness_attempt(self) -> None:
         picked = trial("new", attempt=3, cost_list_usd=Decimal("0.7"), wall_s=40)
         copies = self.write_pilot("copies", [], [picked])

@@ -421,14 +421,14 @@ A pilot answers whether a model is worth further testing; it does not count
 as a full series. Use one decision per candidate arm and role, with as many
 candidates in that role as needed. A follow-up pilot reusing baseline trials
 must list its own `trials.jsonl` **and** the first pilot's trial file in its
-`trials` list. Give control attempts `rep: 0`, or keep them in a separate
-file that the definition does not list.
+`trials` list. Mark runs repeated only to check for changed conditions as
+controls.
 
 | File | Fields the report reads |
 |---|---|
 | `decisions.json` | Array of objects with `role`, `candidate` and `baseline` (arm IDs), `verdict`, `pairs` (arrays of `[task, rep]`), `conditions`, and `reliability_failures` (list of strings, counted but not printed). Optional `complete_pairs` lists positive repetition numbers for complete sets; the report counts these separately from `pairs`. |
 | `decisions.json` → `conditions` | Object keyed by `recall`, `n_invalid`, `rubric_mean`, `blockers`, `hidden_test_passed` or `points`. Each value is either `null` or `{"candidate", "baseline", "holds"}` with numeric measurements and a boolean saying whether the threshold held. |
-| `trials.jsonl` | One JSON object per line. `role`, `arm`, `task`, `rep` and `attempt` identify a trial. Use positive integers for `rep` and `attempt` on measured trials. Supply `model` as `selector:reasoning` (split at the last colon), `outcome`, and `finished` as a `YYYY-MM-DD` date or ISO 8601 timestamp with a time zone. Give `cost_list_usd` and `wall_s` as numbers if measured; omit them or use `null` for missing values. Add `"synthetic": true` to sample trials only; omit it for real trials. |
+| `trials.jsonl` | One JSON object per line. `role`, `arm`, `task`, `rep` and `attempt` identify a trial. The report skips controls with `rep: 0` or `stage: "control"`; `stage` is optional. Use positive integers for `rep` and `attempt` on measured trials. Supply `model` as `selector:reasoning` (split at the last colon), `outcome`, and `finished` as a `YYYY-MM-DD` date or ISO 8601 timestamp with a time zone. Give `cost_list_usd` and `wall_s` as numbers if measured; omit them or use `null` for missing values. Add `"synthetic": true` to sample trials only; omit it for real trials. |
 
 Role values are `plan`, `impl`, `review` and `qa`, for planning, coding,
 code review and application testing. Use verdicts `warto dalej testować`,
@@ -436,12 +436,13 @@ code review and application testing. Use verdicts `warto dalej testować`,
 as either arm of any decision for the role is shown with insufficient
 pilot data.
 
-Identical trial records count once. For pilot means, take the latest
-attempt other than `harness_failure` on each side of each listed pair,
-average the repetitions within a task, then average the tasks. If a
-measurement is missing, its mean is unavailable. The report still counts
-failed attempts; a reliability failure can also be a completed attempt
-rejected by a pilot rule.
+Identical trial records count once. An unmarked repeat with the same key
+but different content stops the report with `identity_conflict`. For pilot
+means, take the latest attempt other than `harness_failure` on each side of
+each listed pair, average the repetitions within a task, then average the
+tasks. If a measurement is missing, its mean is unavailable. The report
+still counts failed attempts; a reliability failure can also be a completed
+attempt rejected by a pilot rule.
 
 ### Fix input errors
 
@@ -458,7 +459,7 @@ Use the diagnostic's field to locate the problem.
 | `unknown_model`, `lineup_mismatch` | Map each recorded model selector to a catalog entry. Put stage candidates in `lineup` and make sure each part starts with the `current` model as its baseline. |
 | `missing_label` | Add a reader-facing label in `measures` for each required quality metric. |
 | `threshold_mismatch`, `measurement_mismatch` | Regenerate `result.json` from attempts and rules that match the frozen plan, including the case and repetition matrix. Do not edit the aggregates or thresholds in the result. |
-| `identity_conflict` | Check for conflicting pilot records, missing trials for a decision's pairs, or different setups being treated as one model variant or configuration. Supply the original pilot's trial file if using its baseline. |
+| `identity_conflict` | Mark control repeats with `rep: 0` or `stage: "control"`; unmarked repeats under the same key must be identical. Supply the original pilot's trial file if using its baseline. Check for missing trials for a decision's pairs or different setups being treated as one model variant or configuration. |
 | `mixed_synthetic` | Keep sample inputs and real evidence in separate reports with the matching `synthetic` flag. |
 | `evidence_missing`, `unsafe_path` | Supply readable pilot files using root names from `--root` and relative paths that stay inside those directories. For an unreadable definition or result file, check the CLI path and permissions. |
 | `occupied_output`, `protected_input` | Use a fresh `--out` directory. Do not put an output over an input or use symlinks for files or subdirectories in the output tree. |
