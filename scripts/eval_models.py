@@ -260,7 +260,7 @@ def validate_definition(doc: dict) -> None:
             text(trial, f"{row}.trials[{j}]")
 
 
-_REASONS = {
+REASONS = {
     "unplanned": "próba nie miała zapisanych wcześniej zasad",
     "baseline": "brakuje zatwierdzonego punktu odniesienia",
     "conditions": "warunki próby były inne niż w planie",
@@ -353,7 +353,7 @@ def row_differences(left: dict, right: dict) -> list[str]:
     return [code for code, changed in zip(_DIFFERENCES, changes, strict=True) if changed]
 
 
-def _difference_label(codes: list[str]) -> str:
+def difference_label(codes: list[str]) -> str:
     return ", ".join(_DIFFERENCES[code] for code in codes)
 
 
@@ -639,7 +639,7 @@ class _Group:
         if self.series and (label := self.series[0].label):
             return label
         if self.differences:
-            return _difference_label(self.differences)
+            return difference_label(self.differences)
         return "Seria główna"
 
 
@@ -898,7 +898,7 @@ def _summary(
     unknown = [gap] if gap is not None else []
     for value in variants.values():
         if not value.ratings:
-            reasons = dict.fromkeys(_REASONS[row.entry["reason"]] for row in value.series)
+            reasons = dict.fromkeys(REASONS[row.entry["reason"]] for row in value.series)
             unknown.append(f"{value.subject['name']}: {', '.join(reasons)}.")
     for value in variants.values():
         ratings = value.ratings
@@ -914,7 +914,7 @@ def _summary(
         unknown.append(f"Przewagę {best.subject['name']} trzeba potwierdzić drugą serią, "
                        "bo przy kilku porównywanych modelach łatwiej o przypadkowy wynik.")
     for subject, group in separate.values():
-        unknown.append(f"{subject['name']}: porównano go w osobnej serii ({_difference_label(group.differences)}), "
+        unknown.append(f"{subject['name']}: porównano go w osobnej serii ({difference_label(group.differences)}), "
                        "więc nie wiadomo, jak wypada na tle pozostałych.")
     if untested:
         unknown.append(f"Nie testowano: {_joined(names[key]['name'] for key in untested)}.")
