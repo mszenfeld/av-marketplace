@@ -127,7 +127,7 @@ def measure(root: Path, rows: list[dict], work: str) -> tuple | None:
     judged = outcomes(root, last)
     success = sum(outcome == "success" for _, outcome in judged)
     charges = [charge["amount"] for row in rows for charge in row["charges"] if charge["scope"] == "work"]
-    denominator = len(units) if work == "review" else success
+    denominator = len(units) if work in ("review", "plan_review") else success
     cost = sum(map(Decimal, charges)) / denominator if charges and denominator else None
     return success, len(judged), cost, median(waits) if waits else None
 
