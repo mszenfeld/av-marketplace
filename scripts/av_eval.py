@@ -8,13 +8,13 @@ import hashlib
 import os
 import sqlite3
 import sys
-import tempfile
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path, PurePath
-from stat import S_ISDIR, S_ISLNK, S_ISREG
+from stat import S_ISLNK, S_ISREG
 from typing import cast
+from uuid import uuid4
 
 import eval_baseline
 import eval_calibration
@@ -147,15 +147,22 @@ def _baseline_show(args: argparse.Namespace) -> None:
 
 
 @contextmanager
-def _stage_write(path: Path, data: bytes) -> Iterator[Path]:
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-        staged = Path(tmp.name)
-        try:
+def _stage_write(path: Path, data: bytes, *, dir_fd: int | None = None) -> Iterator[Path]:
+    staged = path.with_name(f".av-eval-{uuid4().hex}")
+
+    def opener(name: str, flags: int) -> int:
+        return os.open(name, flags, 0o600, dir_fd=dir_fd)
+
+    created = False
+    try:
+        with open(staged, "xb", opener=opener) as tmp:
+            created = True
             tmp.write(data)
-            tmp.close()
-            yield staged
-        finally:
-            staged.unlink(missing_ok=True)
+        yield staged
+    finally:
+        if created:
+            with suppress(FileNotFoundError):
+                os.unlink(staged, dir_fd=dir_fd)
 
 
 def _write_new_document(path: Path, doc: dict) -> None:
@@ -225,49 +232,81 @@ def _checksums(outputs: dict[str, bytes]) -> bytes:
     ).encode("ascii")
 
 
-def _output_mode(path: Path, *, follow_symlinks: bool = False) -> int | None:
-    try:
-        return path.stat(follow_symlinks=follow_symlinks).st_mode
-    except FileNotFoundError:
-        return None
-    except OSError as error:
-        if error.errno in (errno.ENOTDIR, errno.ELOOP):
-            raise Invalid("occupied_output", "out") from error
-        raise
-
-
 def _publish(out: Path, outputs: dict[str, bytes], protected: set[Path]) -> None:
-    mode = _output_mode(out, follow_symlinks=True)
-    require(S_ISDIR(mode) if mode is not None else not out.is_symlink(), "out", "occupied_output")
-    base = out.resolve()
+    # Only the user-selected output root may be a symlink.
+    try:
+        base = out.resolve()
+    except RuntimeError as error:
+        raise Invalid("occupied_output", "out") from error
 
-    # Only the output root may be a symlink. Check nested directories before opening their files.
-    checked: set[Path] = set()
-    missing: list[tuple[Path, bytes]] = []
-    for name, body in outputs.items():
-        relative = Path(name)
-        directory = base
-        for part in relative.parts[:-1]:
-            directory /= part
-            if directory not in checked:
-                mode = _output_mode(directory)
-                require(mode is None or S_ISDIR(mode), "out", "occupied_output")
-                checked.add(directory)
+    with ExitStack() as stack:
+        directories: dict[Path, int | None] = {}
 
-        path = directory / relative.name
-        mode = _output_mode(path)
-        require(mode is None or not S_ISLNK(mode), "out", "occupied_output")
-        require(path not in protected, "out", "protected_input")
-        if mode is None:
-            missing.append((path, body))
-        else:
-            require(S_ISREG(mode) and path.read_bytes() == body, "out", "occupied_output")
+        def directory_fd(directory: Path, *, create: bool = False) -> int | None:
+            fd = directories.get(directory)
+            if fd is not None or (not create and directory in directories):
+                return fd
 
-    for directory in {path.parent for path, _ in missing}:
-        directory.mkdir(parents=True, exist_ok=True)
-    for path, body in missing:
-        with _stage_write(path, body) as staged:
-            os.link(staged, path)
+            operand: Path | str
+            if directory == base:
+                operand, parent_fd = base, None
+            else:
+                operand = directory.name
+                parent_fd = directory_fd(directory.parent, create=create)
+                if parent_fd is None:
+                    directories[directory] = None
+                    return None
+
+            try:
+                if create:
+                    if parent_fd is None:
+                        directory.mkdir(parents=True, exist_ok=True)
+                    else:
+                        with suppress(FileExistsError):
+                            os.mkdir(operand, dir_fd=parent_fd)
+                fd = os.open(operand, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+            except FileNotFoundError:
+                if create:
+                    raise
+                fd = None
+            except OSError as error:
+                if error.errno in (errno.ENOTDIR, errno.ELOOP, errno.EEXIST):
+                    raise Invalid("occupied_output", "out") from error
+                raise
+            if fd is not None:
+                stack.callback(os.close, fd)
+            directories[directory] = fd
+            return fd
+
+        require(directory_fd(base) is not None or not out.is_symlink(), "out", "occupied_output")
+        missing: list[tuple[Path, str, bytes]] = []
+        for name, body in outputs.items():
+            relative = Path(name)
+            directory, filename = base / relative.parent, relative.name
+            fd = directory_fd(directory)
+            mode = None
+            if fd is not None:
+                with suppress(FileNotFoundError):
+                    mode = os.lstat(filename, dir_fd=fd).st_mode
+            require(mode is None or not S_ISLNK(mode), "out", "occupied_output")
+            require(directory / filename not in protected, "out", "protected_input")
+            if fd is None or mode is None:
+                missing.append((directory, filename, body))
+            else:
+                require(S_ISREG(mode), "out", "occupied_output")
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                with os.fdopen(os.open(filename, flags, dir_fd=fd), "rb") as current:
+                    require(S_ISREG(os.fstat(current.fileno()).st_mode), "out", "occupied_output")
+                    require(current.read(len(body) + 1) == body, "out", "occupied_output")
+
+        # Keep the checked directories open so staging, linking and cleanup never re-resolve them.
+        for directory, _, _ in missing:
+            directory_fd(directory, create=True)
+        for directory, filename, body in missing:
+            fd = directories[directory]
+            assert fd is not None
+            with _stage_write(Path(filename), body, dir_fd=fd) as staged:
+                os.link(staged, filename, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
 
 
 def report(

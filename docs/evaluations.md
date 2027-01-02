@@ -337,14 +337,16 @@ unique within each list, and assign each selector to only one model.
 | `stages[].id`, `stages[].example`, `stages[].success`, `stages[].typical_error`, `stages[].checked_by` | Use a stage ID and text or `null` for the example, success criterion and typical error. `checked_by` is a list of distinct values from `test`, `person`, `model`; use `[]` if not established. |
 | `stages[].lineup`, `stages[].current` | `lineup` lists the models planned for this stage as `{"model", "note"}`, without repeating model IDs. Use `null` when there is no note. `current` is the ID of the model used today; it must appear in `lineup` and be the baseline model for the first series in every part that has one. |
 | `stages[].parts` | Nonempty list of `{"name", "gap", "measures", "series"}`. Give different work separate parts when the results should not be combined, for example API tests and browser tests. Names must be unique within the stage and may be `null` only for a single part. |
-| `configurations` | `{"gap", "measures", "items"}`. Each item has `{"id", "name", "description", "series"}` and describes a complete set of roles, not a single model. Use `[]` when no configurations are planned. |
-| `gap`, `measures`, `series` | A note on missing evidence (or `null`), a map from required quality metric IDs to reader-facing labels, and a list of `{"result", "series_id"}` with optional `label`. Use `series: []` for a part or configuration without recorded series. |
+| `configurations` | `{"gap", "measures", "items"}`. Each item has `{"id", "name", "description", "series"}` and describes a complete set of roles, not a single model. The first series across `items` must compare against the current set, not against a listed configuration. Use `items: []` when no configurations are planned. |
+| `gap`, `measures`, `series` | A note on missing evidence (or `null`), a map from required quality metric IDs to reader-facing labels, and a list of `{"result", "series_id"}` with optional `label`. Use `series: []` for a part or configuration without recorded series. `label` names the whole [comparison group](#read-ratings-and-groups), not the series: set it on the series of that group listed first in the definition. Labels on the group's other series are not shown. For a separate group, the label replaces the difference text in the overview; the details still list the differences. |
 | `pilots` | List of `{"name", "root", "decisions", "trials"}` or `[]`. `root` names a `--root` directory. `decisions` is a relative path, and `trials` is a nonempty list of relative paths under that root. |
 
-The report prints descriptions and labels from the definition verbatim.
-Do not include code, private repository names or text from closed tasks.
-Review the output before sharing it; reports built from real data also
-include model selectors in their technical data.
+The report prints descriptions, labels and pilot names from the
+definition verbatim. It also prints `--result` names and the file names
+of pilot decisions and trials, without their directories. None of these
+may contain code, private project or repository names, or text from
+closed tasks. Review the output before sharing it; reports built from
+real data also include model selectors in their technical data.
 
 ### Read ratings and groups
 
@@ -447,28 +449,32 @@ attempt rejected by a pilot rule.
 ### Fix input errors
 
 The command exits `0` on success or `2` on an input or output error.
-Use the diagnostic's field to locate the problem.
+If the diagnostic has a code (`code: field`), use the field to locate the problem.
 
-| Code | What to do |
+| Code or message | What to do |
 |---|---|
 | `invalid_json`, `duplicate_key`, `non_finite` | Fix the JSON or JSONL syntax, remove repeated keys and use finite numbers. |
 | `unsupported_version` | Use a version 1 definition and results from a compatible `report` command. |
 | `missing_field`, `unexpected_field`, `invalid_field` | Match the schema and allowed values above. Provide results with frozen plans, put `omp_quality` series of kind `model` or `role` in stage parts, and put kind `configuration` under configurations. Use distinct `NAME=PATH` aliases for each repeatable flag. |
 | `duplicate_id` | Remove duplicate IDs, selectors, series or plan references, repeated task–repetition pairs, or repeated decisions for the same candidate arm and role within one pilot. |
 | `missing_series`, `unlisted_series` | Check `--result` aliases and `series_id` values. Include every eligible series in the supplied results, even if a candidate lost. |
-| `unknown_model`, `lineup_mismatch` | Map each recorded model selector to a catalog entry. Put stage candidates in `lineup` and make sure each part starts with the `current` model as its baseline. |
+| `unknown_model` | Map each recorded model selector to a catalog entry. |
+| `lineup_mismatch` | Put stage candidates in `lineup` and make sure each part starts with the `current` model as its baseline. For configurations, list a series against the current set before any comparison between listed sets. |
 | `missing_label` | Add a reader-facing label in `measures` for each required quality metric. |
 | `threshold_mismatch`, `measurement_mismatch` | Regenerate `result.json` from attempts and rules that match the frozen plan, including the case and repetition matrix. Do not edit the aggregates or thresholds in the result. |
 | `identity_conflict` | Mark control repeats with `rep: 0` or `stage: "control"`; unmarked repeats under the same key must be identical. Supply the original pilot's trial file if using its baseline. Check for missing trials for a decision's pairs or different setups being treated as one model variant or configuration. |
 | `mixed_synthetic` | Keep sample inputs and real evidence in separate reports with the matching `synthetic` flag. |
-| `evidence_missing`, `unsafe_path` | Supply readable pilot files using root names from `--root` and relative paths that stay inside those directories. For an unreadable definition or result file, check the CLI path and permissions. |
+| `evidence_missing`, `unsafe_path` | Supply readable pilot files using root names from `--root` and relative paths that stay inside those directories. |
 | `occupied_output`, `protected_input` | Use a fresh `--out` directory. Do not put an output over an input or use symlinks for files or subdirectories in the output tree. |
+| `File operation failed: …` | Check that the `--definition` and `--result` paths exist and are readable and that `--out` is writable. This message does not name the file. |
 
 ### Reuse the results in a presentation
 
 Use `comparison.json` as the source: `overview` gives the rows and model
-blocks by vendor, including separate groups. Use each measurement's
-`display` text for the numbers as shown, including units, ranges and missing
+blocks by vendor, including separate groups. In `overview` and `pilot.rows`,
+a block's `current` flag identifies the model used today at that stage.
+A reference in a separate group can still be the current model.
+Use each measurement's `display` text for the numbers as shown, including units, ranges and missing
 values. Use `stages[].parts[].summary` or `configurations.summary` for the
 best, worst, cost and open questions, and `glossary` for plain-language
 definitions. Take the matching `charts/*.svg` directly from the output

@@ -430,6 +430,26 @@ class ComparisonTests(unittest.TestCase):
         cost = self.compare_part()["groups"][0]["reference"]["cost"]
         self.assertEqual((cost["min"], cost["max"], cost["display"]), (Decimal(8), Decimal(8), "8,00 USD"))
 
+    def test_partial_wait_samples_are_shown_in_entries_and_reference_ranges(self) -> None:
+        def add_series(index: int, seconds: int, measured: int) -> None:
+            settings = Series(
+                runs("+" * measured, 4, seconds) + runs("+" * (8 - measured), 4, seconds, visible=False),
+                runs("++", 6, 480) + runs("++++++", 6, 480, visible=False),
+                work="plan", cases=CASES,
+            )
+            profile = example_profile(settings)
+            example = example_series(self.root, f"waits-{index}", settings, profile, START + timedelta(days=index))
+            self.add_result(build_result(example_bundle([example]), {ROOT_NAME: self.root}, profile))
+
+        add_series(0, 600, 2)
+        group = self.compare_part()["groups"][0]
+        self.assertEqual(group["entries"][0]["time"]["display"], "8 min 0 s (pomiar 2 z 8)")
+        self.assertEqual(group["reference"]["time"]["display"], "10 min 0 s (pomiar 2 z 8)")
+
+        add_series(1, 780, 4)
+        reference = self.compare_part()["groups"][0]["reference"]["time"]
+        self.assertEqual(reference["display"], "10 min 0 s (pomiar 2 z 8)–13 min 0 s (pomiar 4 z 8)")
+
     def test_a_reused_execution_is_not_independent_confirmation(self) -> None:
         original = self.series()
         self.series("demo-c", "++------")
@@ -441,6 +461,32 @@ class ComparisonTests(unittest.TestCase):
         self.results["result-3"]["evidence"].update({ref: evidence[ref] for ref in first["evidence"].values()})
         copied["evidence"] = first["evidence"]
         self.assertIn("potwierdzić drugą serią", " ".join(self.compare_part()["summary"]["unknown"]))
+
+    def test_incomplete_evidence_cannot_confirm_a_win(self) -> None:
+        self.series()
+        self.series("demo-c", "++------")
+        self.series("demo-d", "++++++--")
+        repeat = self.series()
+        evidence = self.results["result-3"]["evidence"]
+        attempt = next(row for row in repeat["execution"]["attempts"] if row["arm"] == "candidate")
+        ref = attempt["evidence"]["execution"]
+        warning = "Przewagę Beta trzeba potwierdzić drugą serią"
+        self.assertNotIn(warning, " ".join(self.compare_part()["summary"]["unknown"]))
+
+        proof = evidence.pop(ref)
+        with self.subTest(evidence="missing entry"):
+            self.assertIn(warning, " ".join(self.compare_part()["summary"]["unknown"]))
+        for checksum in (None, "abcd", "z" * 64):
+            with self.subTest(sha256=checksum):
+                evidence[ref] = dict(proof, sha256=checksum)
+                self.assertIn(warning, " ".join(self.compare_part()["summary"]["unknown"]))
+
+    def test_insufficient_series_can_have_incomplete_evidence(self) -> None:
+        self.series(outcomes="+++t", stop="interrupted")
+        self.results["result-0"]["evidence"].clear()
+
+        entry, = self.compare_part()["groups"][0]["entries"]
+        self.assertEqual(entry["rating"], "insufficient")
 
     def test_interruption_does_not_confirm_a_win_or_replace_its_cost(self) -> None:
         self.series()
@@ -473,6 +519,12 @@ class ComparisonTests(unittest.TestCase):
         self.assertIsNone(summary["best"]["subject"])
         self.assertIn("próbę przerwano", " ".join(summary["unknown"]))
 
+    def test_one_assessed_pair_is_not_enough_to_rate_a_model(self) -> None:
+        self.series(before="-", outcomes="+", cases=CASES[:1], repetitions=1)
+
+        entry, = self.compare_part()["groups"][0]["entries"]
+        self.assertEqual((entry["rating"], entry["reason"]), ("insufficient", "sample_too_small"))
+
     def test_unknown_when_a_part_has_no_series(self) -> None:
         for gap, first_note in (
             ("Czekamy na ustalenie zadań.", "Czekamy na ustalenie zadań."),
@@ -492,6 +544,8 @@ class ComparisonTests(unittest.TestCase):
         report = self.report()
         main, separate = report["overview"][:2]
         self.assertEqual(separate["differences"], ["baseline"])
+        self.assertEqual([(block["model"], block["rating"], block["current"]) for block in separate["cells"]["north"]],
+                         [("alpha", None, True)])
         delta = next(block for block in main["cells"]["south"] if block["model"] == "delta")
         self.assertEqual(delta["rating"], "separate")
         used_ratings = {
@@ -512,6 +566,21 @@ class ComparisonTests(unittest.TestCase):
             "więc nie wiadomo, jak wypada na tle pozostałych.",
             "Nie testowano: Gamma.",
         ])
+
+    def test_regression_note_names_the_reference_in_non_main_groups(self) -> None:
+        self.series()
+        self.series("demo-c")
+        self.series(outcomes="++------", before="+++++---", baseline="demo-c", baseline_id="gamma-base")
+        self.series(outcomes="++------", before="+++++---", baseline="demo-d", baseline_id="delta-base")
+
+        _, direct, separate = self.compare_part()["groups"]
+        for group, kind, reference in ((direct, "direct", "Gamma"), (separate, "separate", "Delta")):
+            with self.subTest(kind=kind):
+                self.assertEqual(group["kind"], kind)
+                self.assertEqual(group["reference"]["subject"]["name"], reference)
+                self.assertEqual(group["entries"][0]["notes"], [
+                    "Zadania, które punkt odniesienia zawsze kończył poprawnie, a ten nie: 1",
+                ])
 
     def test_only_preliminary_series_used_in_the_summary_trigger_the_note(self) -> None:
         def preliminary(draft: dict, profile: dict) -> None:
@@ -577,21 +646,26 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(row_differences(left, right), ["assessment"])
 
     def test_direct_comparison_resolves_only_the_matching_pair(self) -> None:
-        for changes in ({}, {"cases": ("a", "b", "c", "d")}):
-            with self.subTest(changes=changes):
+        for cases, repetitions, before, kind in (
+            (CASES, 2, "+++++---", "direct"),
+            (CASES, 1, "++--", "direct"),
+            (("a", "b", "c", "d"), 2, "+++++---", "separate"),
+        ):
+            with self.subTest(cases=cases, repetitions=repetitions):
                 self.part["series"].clear()
                 self.results.clear()
                 self.series(before="++------")
                 self.series("demo-c", "+++++---", before="++------")
                 self.assertIsNone(self.compare_part()["summary"]["best"]["subject"])
-                self.series(before="+++++---", baseline="demo-c", baseline_id="gamma-base", **changes)
+                self.series(before=before, outcomes="+" * len(before), baseline="demo-c", baseline_id="gamma-base",
+                            cases=cases, repetitions=repetitions)
                 part = self.compare_part()
-                if changes:
-                    self.assertIsNone(part["summary"]["best"]["subject"])
-                    self.assertEqual(part["groups"][1]["kind"], "separate")
+                self.assertEqual(part["groups"][1]["kind"], kind)
+                best = part["summary"]["best"]["subject"]
+                if kind == "direct":
+                    self.assertEqual(best["model"], "beta")
                 else:
-                    self.assertEqual(part["summary"]["best"]["subject"]["model"], "beta")
-                    self.assertEqual(part["groups"][1]["kind"], "direct")
+                    self.assertIsNone(best)
 
     def test_direct_comparison_identifies_the_worst_in_either_orientation(self) -> None:
         outcomes = {"demo-b": "++++----", "demo-c": "+-------"}
@@ -724,9 +798,9 @@ class ComparisonTests(unittest.TestCase):
         self.part["series"] = [ref, ref]
         self.assert_rejected("duplicate_id")
         self.part["series"] = [ref]
-        self.part["measures"].clear()
-        self.assert_rejected("missing_label")
-        self.part["measures"] = MEASURES.copy()
+        label = self.part["measures"].pop("success_rate")
+        self.assert_rejected("missing_label", field="model_report.stages[0].parts[0].measures.success_rate")
+        self.part["measures"]["success_rate"] = label
         self.stage["lineup"].pop(1)
         self.assert_rejected("lineup_mismatch")
 
@@ -750,6 +824,11 @@ class ComparisonTests(unittest.TestCase):
                                                               experiments["experiment-candidate.json"]))
         self.assert_rejected("invalid_field")
 
+    def test_configuration_summary_without_series_describes_the_comparison(self) -> None:
+        summary = self.report()["configurations"]["summary"]
+        self.assertIn("w porównaniu konfiguracji nie ma jeszcze pełnego wyniku", summary["best"]["text"])
+        self.assertEqual(summary["unknown"], ["Nie ma jeszcze pełnej serii porównań konfiguracji."])
+
     def test_configurations_are_compared_as_sets_and_do_not_leak_selectors(self) -> None:
         experiments = example_experiments()
         baseline = experiments["experiment.json"]
@@ -762,19 +841,47 @@ class ComparisonTests(unittest.TestCase):
                           for i, selector in enumerate(selectors)))
         configured = {"id": "set-b", "name": "Zestaw B", "description": "Opis", "series": []}
         untested = {"id": "set-a", "name": "Zestaw A", "description": "Opis", "series": []}
-        self.doc["configurations"].update(items=[configured, untested], measures=MEASURES)
+        measures = MEASURES.copy()
+        label = measures.pop("success_rate")
+        self.doc["configurations"].update(items=[configured, untested], measures=measures)
         self.series(outcomes="++------", part=configured, comparison="configuration", experiments=(baseline, candidate))
+        self.assert_rejected("missing_label", field="model_report.configurations.measures.success_rate")
+        measures["success_rate"] = label
         doc = self.report()
         config = doc["configurations"]
         self.assertEqual(config["untested"], ["set-a"])
         self.assertEqual(config["summary"]["worst"]["subject"]["model"], "set-b")
-        self.assertEqual(config["groups"][0]["reference"]["subject"]["name"], "Obecny zestaw")
+        main = config["groups"][0]
+        self.assertEqual(main["reference"]["subject"]["name"], "Obecny zestaw")
+        self.assertEqual(main["entries"][0]["notes"], [
+            "Zadania, które obecny zestaw zawsze kończył poprawnie, a ten nie: 1",
+        ])
         self.assertTrue(all(selector.encode() not in encode(doc) for selector in selectors))
 
         changed = deepcopy(candidate)
         changed["roles"]["default"]["reasoning"] = "medium"
         self.series(part=configured, comparison="configuration", experiments=(baseline, changed))
         self.assert_rejected("identity_conflict")
+
+    def test_first_configuration_series_cannot_use_a_listed_configuration_as_its_baseline(self) -> None:
+        experiments = example_experiments()
+        current = experiments["experiment.json"]
+        set_b = experiments["experiment-candidate.json"]
+        set_c = deepcopy(current)
+        set_c["roles"]["default"]["reasoning"] = "medium"
+        selectors = dict.fromkeys(
+            role["model"] for experiment in (current, set_b, set_c) for role in experiment["roles"].values()
+        )
+        self.add_models(*((f"config-model-{i}", f"Model {i}", "north", selector)
+                          for i, selector in enumerate(selectors)))
+        config_b = {"id": "set-b", "name": "Zestaw B", "description": "Opis B", "series": []}
+        config_c = {"id": "set-c", "name": "Zestaw C", "description": "Opis C", "series": []}
+        self.doc["configurations"].update(items=[config_c, config_b], measures=MEASURES)
+
+        self.series(baseline_id="set-b-base", part=config_c, comparison="configuration", experiments=(set_b, set_c))
+        self.series(part=config_b, comparison="configuration", experiments=(current, set_b))
+
+        self.assert_rejected("lineup_mismatch", field=".configurations.items[0].series[0].plan.baseline")
 
     def test_direct_configuration_comparison_uses_the_named_reference_and_breaks_the_tie(self) -> None:
         experiments = example_experiments()
@@ -804,6 +911,9 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(direct["kind"], "direct")
         self.assertEqual(direct["reference"]["subject"]["name"], "Zestaw B")
         self.assertEqual(configurations["summary"]["best"]["subject"]["model"], "set-c")
+        self.assertEqual(configurations["summary"]["unknown"], [
+            "Wszystkie zaplanowane konfiguracje mają tu pełny wynik.",
+        ])
 
     def test_aliases_do_not_merge_distinct_effective_arms(self) -> None:
         self.doc["models"][1]["selectors"].append("demo-c-alias")
@@ -931,10 +1041,16 @@ class ComparisonTests(unittest.TestCase):
             dict(common, verdict="stop", candidate={"model": "demo-d", "reasoning": "high"}),
             dict(common, verdict="continue", candidate={"model": "demo-b", "reasoning": "high"},
                  cost_usd={"baseline": Decimal("0.2"), "candidate": Decimal("0.3")}),
+            dict(common, verdict="continue", candidate={"model": "demo-a", "reasoning": "high"},
+                 baseline={"model": "demo-b", "reasoning": "high"}),
         ]}
         report = self.report(pilots)
         self.assertTrue(report["synthetic"])
         cells = report["pilot"]["rows"][0]["cells"]
+        self.assertEqual([(block["model"], block["rating"], block["current"]) for block in cells["north"]],
+                         [("alpha", None, True), ("alpha", "continue", True)])
+        beta_reference = next(block for block in cells["south"] if block["rating"] is None)
+        self.assertEqual((beta_reference["model"], beta_reference["current"]), ("beta", False))
         self.assertEqual(cells["north"][0]["cost"]["min"], Decimal("0.2"))
         delta = next(block for block in cells["south"] if block["model"] == "delta")
         self.assertEqual(delta["measure"]["value"], 3)

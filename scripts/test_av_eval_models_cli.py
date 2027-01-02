@@ -5,6 +5,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import av_eval
 from av_eval_report_examples import (
@@ -84,6 +85,16 @@ class ModelsCliTests(unittest.TestCase):
             [f"{checksum}  {name}" for name, checksum in artifacts.items()],
         )
 
+    def test_non_object_evidence_returns_a_cli_error_without_writing(self) -> None:
+        result = self.planned_result()
+        doc = loads(result.read_bytes())
+        ref = next(iter(doc["evidence"]))
+        for evidence, suffix in ((None, ""), ([], ""), ({ref: None}, f"[{ref}]")):
+            with self.subTest(evidence=evidence):
+                result.write_bytes(encode(dict(doc, evidence=evidence)))
+                self.models("--result", f"demo={result}", code=2, error=f"invalid_field: results[demo].evidence{suffix}")
+                self.assertFalse(self.out.exists())
+
     def test_repeat_and_conflict_do_not_change_any_output(self) -> None:
         result = self.planned_result()
         args = ("--result", f"demo={result}")
@@ -123,6 +134,30 @@ class ModelsCliTests(unittest.TestCase):
                     self.assertEqual(charts.readlink(), elsewhere)
                 else:
                     self.assertEqual(charts.read_bytes(), b"not a directory")
+
+    def test_publication_keeps_the_open_charts_directory(self) -> None:
+        result = self.planned_result()
+        charts = self.out / "charts"
+        charts.mkdir(parents=True)
+        original = self.out / "original-charts"
+        link = os.link
+
+        def publish_link(
+            src: str | Path, dst: str | Path, *,
+            src_dir_fd: int | None = None, dst_dir_fd: int | None = None,
+            follow_symlinks: bool = True,
+        ) -> None:
+            if Path(dst).name == "comparison.json":
+                charts.rename(original)
+                charts.mkdir()
+            link(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd, follow_symlinks=follow_symlinks)
+
+        with patch.object(os, "link", new=publish_link):
+            self.models("--result", f"demo={result}")
+
+        self.assertEqual(list(charts.iterdir()), [])
+        self.assertEqual(list(original.iterdir()), [original / "planning.svg"])
+        self.assertTrue((original / "planning.svg").read_bytes().startswith(b"<svg"))
 
     def test_conflicting_chart_prevents_all_writes(self) -> None:
         result = self.planned_result()

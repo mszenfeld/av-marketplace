@@ -127,17 +127,19 @@ def _badge(label: str, color: str = "same") -> str:
     return f'<span class="status {_text(color)}">{_text(label)}</span>'
 
 
-def _model_block(block: dict, ratings: dict, stage: str, *, pilot: bool) -> str:
+def _model_block(block: dict, ratings: dict, stage: str, *, pilot: bool, separate: bool) -> str:
     rating = block["rating"]
     bits = [f'<div class="model"><strong>{_text(block["name"])}</strong> ']
-    if block["current"]:
-        bits.append(_badge(_CURRENT) + " ")
-    if rating == "separate":
-        bits.append(_link(stage, ratings[rating]))
-    elif rating is not None:
-        bits.append(_badge(ratings[rating], _PILOT_STYLE.get(rating, rating)))
-    elif not block["current"]:
-        bits.append(_badge(_REFERENCE))
+    if rating is None:
+        bits.append(_badge(_CURRENT if not separate and block["current"] else _REFERENCE))
+    else:
+        if block["current"]:
+            bits.append(_badge(_CURRENT))
+            bits.append(" · ")
+        if rating == "separate":
+            bits.append(_link(stage, ratings[rating]))
+        else:
+            bits.append(_badge(ratings[rating], _PILOT_STYLE.get(rating, rating)))
 
     if (measure := block["measure"]) is not None:
         label = f'{_text(measure["label"])}: ' if pilot and measure.get("label") else ""
@@ -169,8 +171,8 @@ def _matrix(
             part = parts[row["part"]]
             parts_of_title = (
                 part["name"], row["label"] if separate else None,
-                "Wynik: " + (row["measure_label"] or _NOT_DESCRIBED),
-                "Koszt: " + (row["cost_per"] or _NOT_DESCRIBED),
+                f'Wynik: {row["measure_label"]}' if row["measure_label"] is not None else None,
+                f'Koszt: {row["cost_per"]}' if row["cost_per"] is not None else None,
             )
             title += "".join(f'<span class="subline">{_text(line)}</span>' for line in parts_of_title if line is not None)
         empty = "nie w tej serii" if separate else "nie wybrano modelu"
@@ -178,8 +180,9 @@ def _matrix(
             empty = "brak wyniku pilota"
 
         return (title, *(
-            "".join(_model_block(block, ratings, anchor, pilot=pilot) for block in row["cells"][vendor["id"]])
-            or _text(empty) for vendor in vendors
+            "".join(_model_block(block, ratings, anchor, pilot=pilot, separate=separate)
+                    for block in row["cells"][vendor["id"]]) or _text(empty)
+            for vendor in vendors
         ))
 
     caption = "Wyniki wstępne według etapu i dostawcy" if pilot else "Wyniki według etapu i dostawcy"
@@ -226,7 +229,7 @@ def _series_table(
     for name, vendor, current in untested:
         status = _badge(ratings["untested"], "untested")
         if current:
-            status = _badge(_CURRENT) + " " + status
+            status = _badge(_CURRENT) + " · " + status
         rows.append((*prefix(name, vendor), status, *((empty,) * 5)))
 
     kind = ("Konfiguracja",) if configurations else ("Model", "Dostawca")
@@ -243,16 +246,17 @@ def _series_table(
 
 
 def _bounds(reading: dict) -> tuple[_Number | None, _Number | None]:
-    if "min" in reading:
-        return reading["min"], reading["max"]
-    return reading["value"], reading["value"]
+    if "value" in reading:
+        # A single series can carry min/max for its attempts; plot only its summary value.
+        return reading["value"], reading["value"]
+    return reading["min"], reading["max"]
 
 
-def _svg_label(x: int, y: int, value: str, *, width: int) -> tuple[str, int]:
-    """Return a text label and the baseline of its last line."""
+def _svg_label(x: int, y: int, value: str, *, width: int, max_lines: int | None = None) -> tuple[str, int]:
+    """Return a text label and the baseline of its last visible line."""
     formatted = fmt(value)
-    lines = wrap(formatted, width)
-    if len(lines) <= 1:
+    lines = wrap(formatted, width, max_lines=max_lines, placeholder="…")
+    if not lines or (len(lines) == 1 and lines[0] == formatted):
         return f'<text x="{x}" y="{y}">{escape(formatted)}</text>', y
 
     line_height = 13
@@ -292,7 +296,7 @@ def _chart(title: str, group: dict, ratings: dict) -> str:
         y = 50 + 44 * i
         rating = row.get("rating")
         status = ratings[rating] if rating is not None else _CURRENT
-        name, baseline = _svg_label(12, y, row["subject"]["name"], width=28)
+        name, baseline = _svg_label(12, y, row["subject"]["name"], width=28, max_lines=2)
         color = _CHART_COLORS.get(rating, "#3d4f63")
         svg.extend((name, f'<text x="12" y="{baseline + 14}" fill="{color}">{_text(status)}</text>'))
     svg.extend(_chart_panel(rows, key, label, 206 + 250 * i) for i, (key, label) in enumerate(_COLUMNS))

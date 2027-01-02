@@ -3,7 +3,7 @@ import unittest
 from dataclasses import dataclass, field
 from datetime import timedelta
 from decimal import Decimal
-from html import unescape
+from html import escape, unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -165,8 +165,8 @@ class ModelComparisonPageTests(unittest.TestCase):
         headings, main, separate, empty_part, *_ = tables.first("start")
         self.assertEqual(headings, ["Etap", "Południe", "Północ", "Wschód"])
         self.assertIn("Plany zmian", main[0])
-        self.assertIn("udane próby", main[0])
-        self.assertIn("za gotowy plan", main[0])
+        self.assertIn("Wynik: udane próby", main[0])
+        self.assertIn("Koszt: za gotowy plan", main[0])
         self.assertIn("Beta lepiej 100% (8/8)", main[1])
         self.assertIn("2,00 USD · 8 min 0 s", main[1].split("Epsilon", 1)[0])
         self.assertIn("Epsilon podobnie", main[1])
@@ -183,7 +183,11 @@ class ModelComparisonPageTests(unittest.TestCase):
         self.assertNotIn("nie testowano", main[3])
         self.assertIn("nie w tej serii", separate[1])
         self.assertIn("Alfa punkt odniesienia", separate[2])
-        self.assertIn("Alfa używany dziś nie testowano", empty_part[2])
+        self.assertNotIn("używany dziś", separate[2])
+        self.assertIn("Plany migracji", empty_part[0])
+        self.assertNotIn("Wynik:", empty_part[0])
+        self.assertNotIn("Koszt:", empty_part[0])
+        self.assertIn("Alfa używany dziś · nie testowano", empty_part[2])
         self.assertIn("nie wybrano modelu", tables.first("start")[-1][1])
 
         overview = _section(page, "start")
@@ -211,7 +215,8 @@ class ModelComparisonPageTests(unittest.TestCase):
              "Nie ma dwóch wyników", "<ul><li>Na tym etapie nie było jeszcze pełnej serii"),
         )
         descriptions, main, empty = planning.split("<article>")
-        for part, expected in zip((main, empty), answers, strict=True):
+        for name, part, expected in zip(("Plany zmian", "Plany migracji"), (main, empty), answers, strict=True):
+            self.assertIn(f"<h3>{name}</h3>", part)
             self.assertIn("W skrócie", part)
             for question, answer in zip(questions, expected, strict=True):
                 self.assertIn(f"<dt>{question}</dt><dd>{answer}", part)
@@ -230,10 +235,14 @@ class ModelComparisonPageTests(unittest.TestCase):
         self.assertIn("<dt>Typowy błąd</dt><dd>jeszcze nie opisano</dd>", plan_check)
         self.assertIn("<dt>Kto to sprawdził?</dt><dd>jeszcze nie ustalono</dd>", plan_check)
         self.assertIn("Osobne serie", main)
-        self.assertIn("Test pomocniczy", main)
-        self.assertIn("inna baza porównania", main)
+        self.assertIn("<p>Różnice względem serii głównej: inna baza porównania.</p>", main)
 
-        headings, *rows = _Tables(page).first("etap-planning")
+        tables = _Tables(page)
+        separate, = (table for table in tables.tables["etap-planning"] if table.caption == "Test pomocniczy")
+        separate_headings, reference, _ = separate.rows
+        self.assertEqual((reference[0], reference[separate_headings.index("Ocena")]), ("Alfa", "punkt odniesienia"))
+
+        headings, *rows = tables.first("etap-planning")
         self.assertEqual(headings, ["Model", "Dostawca", "Ocena", "Wynik", "Koszt", "Czas", "Próby", "Uwagi"])
         by_model = {row[0]: dict(zip(headings, row, strict=True)) for row in rows}
         self.assertEqual({name: row["Ocena"] for name, row in by_model.items()},
@@ -242,6 +251,7 @@ class ModelComparisonPageTests(unittest.TestCase):
         self.assertEqual((beta["Dostawca"], beta["Wynik"], beta["Koszt"], beta["Czas"]),
                          ("Południe", "100% (8/8)", "2,00 USD", "8 min 0 s"))
         self.assertEqual(beta["Próby"], "zadania: 4 oceniono: 8 z 8 uruchomienia: 8 nieukończone: 0")
+        self.assertIn("Zadania, które obecny model zawsze kończył poprawnie, a ten nie: 1", by_model["Gamma"]["Uwagi"])
 
     def test_incomplete_series_explains_its_rating_without_public_gap_codes(self) -> None:
         page, charts = render_comparison(self.planning_report(beta_outcomes="++++"))
@@ -251,6 +261,7 @@ class ModelComparisonPageTests(unittest.TestCase):
         beta = dict(zip(headings, next(row for row in rows if row[0] == "Beta"), strict=True))
         self.assertEqual(beta["Ocena"], "za mało danych")
         self.assertIn("seria jest niepełna", beta["Uwagi"])
+        self.assertEqual(beta["Próby"], "zadania: 4 oceniono: 4 z 8 uruchomienia: 4 nieukończone: 0")
 
         public, technical = page.split('id="dane-techniczne"', 1)
         self.assertNotIn("missing_repetition", public)
@@ -267,7 +278,10 @@ class ModelComparisonPageTests(unittest.TestCase):
 
         planning = _section(page, "etap-planning")
         self.assertIn("Bezpośrednie porównania", planning)
-        self.assertIn("Próba Beta z Gamma", planning)
+        tables = _Tables(page)
+        direct_table, = (table for table in tables.tables["etap-planning"] if table.caption == "Próba Beta z Gamma")
+        headings, reference, _ = direct_table.rows
+        self.assertEqual((reference[0], reference[headings.index("Ocena")]), ("Gamma", "punkt odniesienia"))
         self.assertNotIn("Próba Beta z Gamma", _section(page, "start"))
         self.assertEqual(set(charts), {"planning-1"})
         chart = ET.fromstring(charts["planning-1"])
@@ -459,7 +473,8 @@ class ModelComparisonPageTests(unittest.TestCase):
             {"id": f"profile-model-{i}", "name": f"Model {i}", "vendor": "north", "selectors": [selector]}
             for i, selector in enumerate(selectors)
         )
-        tested = {"id": "tested", "name": "Zestaw A", "description": "Opis zestawu A.", "series": []}
+        name = "Zestaw A <test> z rozszerzonym doborem modeli do planowania i przeglądu zmian"
+        tested = {"id": "tested", "name": name, "description": "Opis zestawu A.", "series": []}
         untested = {"id": "untested", "name": "Zestaw B", "description": "Opis zestawu B.", "series": []}
         self.definition["configurations"].update(items=[tested, untested], measures=MEASURES)
         series = Series(runs("+++++---", 3, 600), runs("++++++++", 2, 480), work="card", cases=CASES,
@@ -468,16 +483,20 @@ class ModelComparisonPageTests(unittest.TestCase):
         page, charts = render_comparison(self.report())
         configs = _section(page, "konfiguracje")
         self.assertIn("Wynik dotyczy całego zestawu, a nie pojedynczego modelu.", configs)
-        self.assertIn("<dt>Zestaw A</dt><dd>Opis zestawu A.</dd>", configs)
+        self.assertIn(f"<dt>{escape(name)}</dt><dd>Opis zestawu A.</dd>", configs)
         self.assertIn("<dt>Zestaw B</dt><dd>Opis zestawu B.</dd>", configs)
         self.assertIn("W skrócie", configs)
         self.assertIn("<dt>Kto wypadł najlepiej?</dt><dd>Zestaw A", configs)
         headings, *rows = _Tables(page).first("konfiguracje")
         self.assertEqual(headings[:2], ["Konfiguracja", "Ocena"])
         self.assertEqual([row[:2] for row in rows],
-                         [["Obecny zestaw", "używany dziś"], ["Zestaw A", "lepiej"], ["Zestaw B", "nie testowano"]])
+                         [["Obecny zestaw", "używany dziś"], [name, "lepiej"], ["Zestaw B", "nie testowano"]])
         self.assertIn(charts["configurations"], configs)
-        ET.fromstring(charts["configurations"])
+        chart = ET.fromstring(charts["configurations"])
+        label, = (text for text in chart.findall("svg:text", _SVG_NS) if text.get("aria-label") == name)
+        first, second = label.findall("svg:tspan", _SVG_NS)
+        self.assertTrue(first.text.startswith("Zestaw A <test>"))
+        self.assertTrue(second.text.endswith("…"))
         self.assertTrue(all(selector not in page for selector in selectors))
 
     def test_stage_without_series_still_identifies_the_current_model(self) -> None:
@@ -486,7 +505,7 @@ class ModelComparisonPageTests(unittest.TestCase):
         page, _ = render_comparison(self.report())
         _, *rows = _Tables(page).first("etap-coding")
         statuses = {row[0]: row[2] for row in rows}
-        self.assertEqual(statuses, {"Alfa": "używany dziś nie testowano", "Beta": "nie testowano"})
+        self.assertEqual(statuses, {"Alfa": "używany dziś · nie testowano", "Beta": "nie testowano"})
 
     def test_renders_definition_without_series_configurations_or_pilots(self) -> None:
         gap = "Całe konfiguracje sprawdzimy po porównaniu pojedynczych etapów."

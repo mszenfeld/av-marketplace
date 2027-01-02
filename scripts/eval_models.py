@@ -435,6 +435,8 @@ def _reading(
 
     if incomplete is None and partial:
         display += " (niepełna seria)"
+    elif incomplete is None and state == "partial" and value is not None:
+        display += f" (pomiar {measured['n']} z {measured['expected']})"
     return {
         **measured, "value": value, "state": state, "unit": row["unit"],
         "basis": row["basis"], "reason": reason, "partial": partial, "display": display,
@@ -451,7 +453,7 @@ def _quality_values(row: dict, sample: dict) -> dict[str, dict]:
     }
 
 
-def _notes(item: dict, quality: list[dict], main_metric: str, rating: str, labels: dict, runs: dict) -> list[str]:
+def _notes(quality: list[dict], main_metric: str, rating: str, labels: dict, runs: dict) -> list[str]:
     notes = []
     for row in quality:
         metric, status = row["metric"], row["status"]
@@ -461,8 +463,6 @@ def _notes(item: dict, quality: list[dict], main_metric: str, rating: str, label
         notes.append(f"{RATINGS[status]}: {labels[metric]}: {before} → {after}")
     if runs["unfinished"]:
         notes.append(f"Nieukończone uruchomienia: {runs['unfinished']}")
-    if item["regressions"]:
-        notes.append(f"Zadania, które obecny model zawsze kończył poprawnie, a ten nie: {len(item['regressions'])}")
     return notes
 
 
@@ -478,6 +478,7 @@ class _Series:
     entry: dict
     readings: dict[str, dict]
     quality_statuses: frozenset[str]
+    regression_count: int
     evidence: dict
 
     @property
@@ -496,26 +497,34 @@ class _Series:
             if charge["scope"] == "work" and charge["basis"] == "tariff"
         }
 
-    def candidate_proofs(self) -> set[tuple]:
+    def candidate_proofs(self) -> set[tuple[str, str, str]] | None:
         proofs = set()
         for row in self.result["execution"]["attempts"]:
             if row["scope"] != "required" or row["arm"] != "candidate":
                 continue
             for role in ("execution", "judgment"):
                 if ref := row["evidence"].get(role):
-                    proof = self.evidence.get(ref, {})
-                    proofs.add((role, proof.get("sha256", ref), proof.get("selector", "")))
+                    # An unknown proof could be shared, so the set cannot establish independence.
+                    proof = self.evidence.get(ref)
+                    if proof is None:
+                        return None
+                    checksum = proof.get("sha256")
+                    try:
+                        sha(checksum, "evidence.sha256")
+                    except Invalid:
+                        return None
+                    proofs.add((role, checksum, proof.get("selector", "")))
         return proofs
 
 
 def _series(
     result: dict, path: str, ref: dict, checksum: str, selectors: dict[str, dict],
-    labels: dict, config: dict | None, evidence: dict,
+    labels: dict, config: dict | None, evidence: dict, *, section_path: str,
 ) -> _Series:
     plan = result["plan"]
     quality = required_quality(plan)
     for metric in quality:
-        require(metric in labels, f"{path}.measures.{metric}", "missing_label")
+        require(metric in labels, f"{section_path}.measures.{metric}", "missing_label")
     main_metric = next((metric for metric in quality if metric != "unfinished_rate"), "unfinished_rate")
     roles = {}
     subjects = {}
@@ -551,7 +560,7 @@ def _series(
     entry = {
         "subject": subjects["candidate"], "rating": rating, "reason": reason,
         **readings["candidate"],
-        "runs": runs, "notes": _notes(item, rows, main_metric, rating, labels, runs),
+        "runs": runs, "notes": _notes(rows, main_metric, rating, labels, runs),
         "technical": {
             "roles": roles, "baseline_id": item["baseline_id"], "candidate_sha": item["candidate_sha"],
             "plan_sha256": plan["plan_sha256"], "result_sha256": checksum,
@@ -561,7 +570,8 @@ def _series(
         },
     }
     return _Series(plan, path, ref.get("label"), result, item["kind"], item["preliminary"],
-                   subjects["baseline"], entry, readings, frozenset(row["status"] for row in rows), evidence)
+                   subjects["baseline"], entry, readings, frozenset(row["status"] for row in rows),
+                   len(item["regressions"]), evidence)
 
 
 @dataclass
@@ -574,7 +584,9 @@ class _Inputs:
     identities: set[str] = field(default_factory=set)
     plans: set[str] = field(default_factory=set)
 
-    def series(self, ref: dict, path: str, labels: dict, config: dict | None = None) -> _Series:
+    def series(
+        self, ref: dict, path: str, labels: dict, config: dict | None = None, *, section_path: str,
+    ) -> _Series:
         name, sid = ref["result"], ref["series_id"]
         source = self.records.get(name, {})
         require(sid in source, path, "missing_series")
@@ -589,7 +601,10 @@ class _Inputs:
         self.used.add((name, sid))
         self.identities.add(sid)
         self.plans.add(plan["plan_sha256"])
-        return _series(result, path, ref, self.checksums[name], self.selectors, labels, config, self.evidence[name])
+        return _series(
+            result, path, ref, self.checksums[name], self.selectors, labels, config, self.evidence[name],
+            section_path=section_path,
+        )
 
 
 def _inputs(
@@ -612,7 +627,11 @@ def _inputs(
             require(sid not in source, row, "duplicate_id")
             source[sid] = entry, row
         records[name] = source
-        evidence[name] = result.get("evidence", {})
+        evidence_index = result.get("evidence")
+        require(isinstance(evidence_index, dict), path + ".evidence")
+        for ref, proof in evidence_index.items():
+            require(isinstance(proof, dict), f"{path}.evidence[{ref}]")
+        evidence[name] = evidence_index
 
     return _Inputs(selectors, records, checksums, evidence)
 
@@ -694,19 +713,24 @@ def _range(readings: Iterable[dict], key: str) -> dict:
     unit = low["unit"]
     display = low["display"]
     if minimum != maximum:
+        partial = low.get("partial", False)
         if key == "cost":
             display = f"{amount(minimum, unit).removesuffix(f' {unit}')}–{amount(maximum, unit)}"
         elif key == "time":
-            display = f"{elapsed(minimum)}–{elapsed(maximum)}"
+            display = (
+                f"{elapsed(minimum)}–{elapsed(maximum)}" if partial
+                else f"{low['display']}–{high['display']}"
+            )
         else:
             display = "–".join(metric_value({"value": value}, unit) for value in (minimum, maximum))
-        if all(row.get("partial") for row in values):
+        if partial:
             display += " (niepełna seria)"
     return {"min": minimum, "max": maximum, "unit": unit, "display": display}
 
 
 def _group_doc(group: _Group) -> dict:
     reference, measure_label, cost_per = None, None, None
+    entries = []
     if group.series:
         first = group.series[0]
         measure_label = first.readings["baseline"]["measure"]["label"]
@@ -715,11 +739,21 @@ def _group_doc(group: _Group) -> dict:
             key: _range((series.readings["baseline"][key] for series in group.series), key)
             for key in ("measure", "cost", "time")
         }}
+        reference_label = "punkt odniesienia"
+        if group.kind == "main":
+            reference_label = "obecny zestaw" if first.baseline["model"] is None else "obecny model"
+        for row in group.series:
+            entry = row.entry
+            if row.regression_count:
+                note = (f"Zadania, które {reference_label} zawsze kończył poprawnie, "
+                        f"a ten nie: {row.regression_count}")
+                entry = dict(entry, notes=[*entry["notes"], note])
+            entries.append(entry)
     return {
         "label": group.label, "kind": group.kind, "differences": group.differences,
         "preliminary": any(row.preliminary for row in group.series),
         "cost_per": cost_per, "measure_label": measure_label, "reference": reference,
-        "entries": [row.entry for row in group.series],
+        "entries": entries,
     }
 
 
@@ -813,7 +847,8 @@ def _extreme(
         return _Extreme(None, f"{opening}{names} wypadły {trend} {comparison}, ale {tail}.", unresolved=True)
 
     if not any(len(value.ratings) == 1 for value in variants.values()):
-        return _Extreme(None, "Nie wiadomo: na tym etapie nie ma jeszcze pełnego wyniku.", unresolved=True)
+        scope = "w porównaniu konfiguracji" if reference["model"] is None else "na tym etapie"
+        return _Extreme(None, f"Nie wiadomo: {scope} nie ma jeszcze pełnego wyniku.", unresolved=True)
     label = "model" if reference["model"] is not None else "zestaw"
     return _Extreme(reference if best else None, f"Żaden sprawdzony {label} nie wypadł {trend} niż obecny.")
 
@@ -895,6 +930,7 @@ def _summary(
     pairs = _dominance(direct)
     best = _extreme(variants, "better", reference, pairs)
     worst = _extreme(variants, "worse", reference, pairs)
+    configurations = reference["model"] is None
     unknown = [gap] if gap is not None else []
     for value in variants.values():
         if not value.ratings:
@@ -909,7 +945,8 @@ def _summary(
     if groups[0].series:
         unknown.extend(dict.fromkeys(value.text for value in (best, worst) if value.unresolved))
     elif gap is None:
-        unknown.append("Na tym etapie nie było jeszcze pełnej serii.")
+        unknown.append("Nie ma jeszcze pełnej serii porównań konfiguracji." if configurations
+                       else "Na tym etapie nie było jeszcze pełnej serii.")
     if best.series and sum(len(value.ratings) == 1 for value in variants.values()) >= 3 and not _confirmed(best.series):
         unknown.append(f"Przewagę {best.subject['name']} trzeba potwierdzić drugą serią, "
                        "bo przy kilku porównywanych modelach łatwiej o przypadkowy wynik.")
@@ -920,8 +957,9 @@ def _summary(
         unknown.append(f"Nie testowano: {_joined(names[key]['name'] for key in untested)}.")
     if any(row.preliminary for group in groups if group.kind != "separate" for row in group.series):
         unknown.append("To wynik wstępny, sprzed próby końcowej.")
+    subjects = "konfiguracje" if configurations else "modele"
     return {"best": best.public(), "worst": worst.public(), "cost": _cost(best, worst),
-            "unknown": unknown or ["Wszystkie zaplanowane modele mają tu pełny wynik."]}
+            "unknown": unknown or [f"Wszystkie zaplanowane {subjects} mają tu pełny wynik."]}
 
 
 def _part(
@@ -941,12 +979,13 @@ def _part(
 
 
 def _block(
-    subject: dict, *, current: bool, rating: str | None,
+    subject: dict, *, current_model: str, rating: str | None,
     values: dict | None = None, note: str | None = None, pilot: list[str] | None = None,
 ) -> dict:
     values = values or {}
+    model = subject["model"]
     return {
-        "model": subject["model"], "name": subject["name"], "current": current,
+        "model": model, "name": subject["name"], "current": model == current_model,
         "rating": rating, **{key: values.get(key) for key in ("measure", "cost", "time")},
         "note": note, "pilot": pilot or [],
     }
@@ -971,9 +1010,10 @@ def _overview_rows(
         if reference:
             subject = reference["subject"]
             mid = subject["model"]
-            append(_block(subject, current=main, rating=None, values=reference, note=lineup.get(mid), pilot=pilots.get(mid)))
+            append(_block(subject, current_model=current, rating=None, values=reference,
+                          note=lineup.get(mid), pilot=pilots.get(mid)))
         elif main:
-            append(_block(_subject(models[current]), current=True, rating="untested",
+            append(_block(_subject(models[current]), current_model=current, rating="untested",
                           note=lineup[current], pilot=pilots.get(current)))
 
         by_model = defaultdict(list)
@@ -984,13 +1024,13 @@ def _overview_rows(
             if mid in by_model:
                 for entry in by_model[mid]:
                     note = " · ".join(filter(None, (lineup.get(mid), *entry["notes"]))) or None
-                    append(_block(entry["subject"], current=False, rating=entry["rating"],
+                    append(_block(entry["subject"], current_model=current, rating=entry["rating"],
                                   values=entry, note=note, pilot=pilots.get(mid)))
             elif main and mid != current:
                 label = separate.get(mid)
                 separate_text = f"Tylko w osobnej serii: {label}." if label else None
                 note = " · ".join(filter(None, (lineup[mid], separate_text))) or None
-                append(_block(_subject(models[mid]), current=False, rating="separate" if label else "untested",
+                append(_block(_subject(models[mid]), current_model=current, rating="separate" if label else "untested",
                               note=note, pilot=pilots.get(mid)))
 
         yield {"stage": stage["id"], "part": part["id"], "label": group["label"],
@@ -1049,6 +1089,7 @@ def _pilot(
         stage_results = by_stage.get(sid, [])
         if not stage_results:
             continue
+        current = stage["current"]
         _name_variants(row[side] for row in stage_results for side in ARMS if row[side] is not None)
         references = defaultdict(list)
         cells: dict[str, list[dict]] = {vendor: [] for vendor in vendors}
@@ -1064,9 +1105,9 @@ def _pilot(
             values = [_pilot_values(row, "baseline") for row in group]
             ranges = {key: _range((value[key] for value in values), key) for key in ("measure", "cost", "time")}
             ranges["measure"]["label"] = values[0]["measure"]["label"]
-            append(_block(subject, current=subject["model"] == stage["current"], rating=None, values=ranges))
+            append(_block(subject, current_model=current, rating=None, values=ranges))
         for row in stage_results:
-            append(_block(row["candidate"], current=False, rating=row["verdict"],
+            append(_block(row["candidate"], current_model=current, rating=row["verdict"],
                           values=_pilot_values(row, "candidate"), note=row["reason"]))
 
         rows.append({"stage": sid, "cells": cells})
@@ -1095,11 +1136,11 @@ def build_comparison(
         parts = []
         for j, part in enumerate(stage["parts"]):
             part_id = sid if len(stage["parts"]) == 1 else f"{sid}-{j + 1}"
-            path = f"model_report.stages[{index}].parts[{j}].series"
+            part_path = f"model_report.stages[{index}].parts[{j}]"
             series = []
             for k, ref in enumerate(part["series"]):
-                row_path = f"{path}[{k}]"
-                row = inputs.series(ref, row_path, part["measures"])
+                row_path = f"{part_path}.series[{k}]"
+                row = inputs.series(ref, row_path, part["measures"], section_path=part_path)
                 require(row.subject["model"] in lineup, row_path + ".plan.candidate", "lineup_mismatch")
                 if not series:
                     require(row.baseline["model"] == current["model"], row_path + ".plan.baseline", "lineup_mismatch")
@@ -1112,14 +1153,15 @@ def build_comparison(
         stages.append(dict(stage, **STAGES[sid], parts=parts))
 
     configs = definition["configurations"]
+    config_path = "model_report.configurations"
     config_items, config_series = {}, []
     config_subjects: dict[tuple[str, str | None], dict] = {}
     for index, config in enumerate(configs["items"]):
         config_items[config["id"]] = {key: config[key] for key in ("id", "name", "description")}
         identity = None
         for j, ref in enumerate(config["series"]):
-            path = f"model_report.configurations.items[{index}].series[{j}]"
-            row = inputs.series(ref, path, configs["measures"], config)
+            path = f"{config_path}.items[{index}].series[{j}]"
+            row = inputs.series(ref, path, configs["measures"], config, section_path=config_path)
             fingerprint = _fingerprint(row.plan, "candidate")
             require(identity is None or identity == fingerprint, path + ".plan.candidate", "identity_conflict")
             identity = fingerprint
@@ -1127,7 +1169,9 @@ def build_comparison(
             config_series.append(row)
 
     if config_series:
-        current_fingerprint = _fingerprint(config_series[0].plan, "baseline")
+        first = config_series[0]
+        current_fingerprint = _fingerprint(first.plan, "baseline")
+        require(current_fingerprint not in config_subjects, first.path + ".plan.baseline", "lineup_mismatch")
         for row in config_series:
             fingerprint = _fingerprint(row.plan, "baseline")
             if fingerprint != current_fingerprint:

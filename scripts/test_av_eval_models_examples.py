@@ -1,5 +1,6 @@
 """Check the public sample against the report contract and raw evidence."""
 
+import json
 import subprocess
 import sys
 import tempfile
@@ -7,14 +8,22 @@ import unittest
 from decimal import Decimal
 from html import unescape
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 from test_av_eval_report_examples import load, measure, trials
 
 
 GENERATOR = Path(__file__).with_name("av_eval_models_examples.py")
 EXPECTED_MODELS = {"Alfa", "Alfa Mini", "Beta", "Gamma", "Delta"}
-EXPECTED_STAGES = {
-    "planning", "plan_check", "coding", "code_review", "findings_check", "test_planning", "app_testing", "coordination",
+EXPECTED_CHECKERS = {
+    "planning": "inny model",
+    "plan_check": "test automatyczny",
+    "coding": "test automatyczny",
+    "code_review": "inny model, człowiek",
+    "findings_check": "człowiek",
+    "test_planning": "człowiek",
+    "app_testing": "test automatyczny",
+    "coordination": "test automatyczny",
 }
 # Part, group, model, rating, result, cost, wait. None means a reference or no full result.
 READINGS = (
@@ -85,13 +94,16 @@ class ModelsExamplesTests(unittest.TestCase):
         vendors = [(vendor["name"], vendor["producer"]) for vendor in self.doc["vendors"]]
         self.assertEqual(vendors, [(name, f"Firma {name}") for name in ("Północ", "Południe", "Wschód", "Zachód")])
         self.assertEqual({model["name"] for model in self.doc["models"]}, EXPECTED_MODELS)
-        self.assertEqual({stage["id"] for stage in self.doc["stages"]}, EXPECTED_STAGES)
+        self.assertEqual({stage["id"] for stage in self.doc["stages"]}, EXPECTED_CHECKERS.keys())
         for stage in self.doc["stages"]:
             with self.subTest(stage=stage["id"]):
                 self.assertEqual(len(stage["lineup"]), 5)
+                section = self.section(stage["id"])
+                checkers = EXPECTED_CHECKERS[stage["id"]]
+                self.assertIn(f"<dt>Kto to sprawdził?</dt><dd>{checkers}</dd>", section)
                 for field in ("example", "success", "typical_error"):
                     if stage[field] is not None:
-                        self.assertIn(stage[field], self.section(stage["id"]))
+                        self.assertIn(stage[field], section)
         self.assertIn("Dane przykładowe. Nie opisują prawdziwych modeli.", self.html)
         self.assertIn("wejdzie do porównania, jeśli spełni progi pilota", self.html)
 
@@ -165,6 +177,24 @@ class ModelsExamplesTests(unittest.TestCase):
         self.assertTrue(any("Delta: porównano go w osobnej serii (inna baza porównania)" in line
                             for line in self.parts["findings_check"]["summary"]["unknown"]))
 
+    def test_coordination_chart_draws_medians_without_attempt_ranges(self) -> None:
+        chart = self.report / "charts" / "coordination.svg"
+        root = ET.fromstring(chart.read_text(encoding="utf-8"))
+        ns = {"svg": "http://www.w3.org/2000/svg"}
+        headings = {label.text: label.attrib["x"] for label in root.findall("svg:text", ns)
+                    if label.text in ("Wynik", "Czas")}
+        bars = root.findall("svg:rect", ns)
+
+        # Alfa's result is 7/8 on a fixed 0–1 scale, so it gives the full bar width.
+        alfa_result = min((bar for bar in bars if bar.attrib["x"] == headings["Wynik"]),
+                          key=lambda bar: int(bar.attrib["y"]))
+        full_width = float(alfa_result.attrib["width"]) / (7 / 8)
+        time_x = headings["Czas"]
+        time_bars = sorted((bar for bar in bars if bar.attrib["x"] == time_x), key=lambda bar: int(bar.attrib["y"]))
+        for bar, median in zip(time_bars, (3600, 3000, 3300), strict=True):
+            self.assertAlmostEqual(float(bar.attrib["width"]) / full_width, median / 3600, places=5)
+        self.assertFalse(any(float(line.attrib["x1"]) >= float(time_x) for line in root.findall("svg:line", ns)))
+
     def test_readings_recompute_from_native_trials(self) -> None:
         records = {}
         for bundle in self.root.glob("*/bundle.json"):
@@ -225,6 +255,14 @@ class ModelsExamplesTests(unittest.TestCase):
         self.assertIn(gap, self.parts["coding"]["summary"]["unknown"])
         self.assertIn(gap, self.section("coding"))
         self.assertEqual([pilot["name"] for pilot in self.doc["pilot"]["pilots"]], ["Pierwszy pilot", "Uzupełnienie pilota"])
+        first, second = self.definition["pilots"]
+        controls = [
+            (trial["arm"], trial["task"], trial["outcome"])
+            for source in second["trials"] if source not in first["trials"]
+            for line in (self.root / source).read_text(encoding="utf-8").splitlines()
+            if (trial := json.loads(line))["rep"] == 0
+        ]
+        self.assertEqual(controls, [("beta", "t1", "completed")])
         results = {row["candidate"]["name"]: row for row in self.doc["pilot"]["results"]}
         self.assertEqual({name: row["verdict"] for name, row in results.items()},
                          {"Alfa": "insufficient", "Gamma": "continue", "Alfa Mini": "continue", "Delta": "stop"})
