@@ -168,14 +168,28 @@ class PilotTests(unittest.TestCase):
         self.assertIsNone(carbon[1]["baseline"])
         self.assertEqual(carbon[1]["attempts"], 1)
 
-    def test_orphan_is_listed_only_once_in_its_first_pilot(self) -> None:
-        first = self.write_pilot("first", [], [trial("orphan")])
+    def test_orphan_counts_each_arm_once_when_a_trial_file_is_shared(self) -> None:
+        first = self.write_pilot("first", [], [
+            trial("orphan"),
+            trial("alias", model="demo/orphan:high", outcome="model_failure"),
+        ])
         second = self.write_pilot("second", [], [], *first["trials"])
         report = read_pilots([first, second], self.roots)
         result, = report["results"]
         self.assertEqual((result["pilot"], result["verdict"], result["pairs"]), ("first", "insufficient", 0))
+        self.assertEqual((result["attempts"], result["unfinished"]), (2, 1))
         self.assertEqual(result["wall_s"], {"candidate": None, "baseline": None})
         self.assertIsNone(report["pilots"][0]["date"])
+
+    def test_orphan_counts_new_attempts_but_not_copied_records_in_later_pilots(self) -> None:
+        completed = trial("orphan")
+        first = self.write_pilot("first", [], [completed])
+        second = self.write_pilot("second", [], [
+            completed,
+            trial("alias", model="demo/orphan:high", outcome="model_failure"),
+        ])
+        result, = read_pilots([first, second], self.roots)["results"]
+        self.assertEqual((result["attempts"], result["unfinished"]), (2, 1))
 
     def test_control_attempt_does_not_change_results_or_synthetic_status(self) -> None:
         attempts = [trial("current"), trial("new")]

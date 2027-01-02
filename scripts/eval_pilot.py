@@ -42,6 +42,8 @@ _MEASURES = {
 _Pair = tuple[str, int]
 _ArmKey = tuple[str, str]
 _Model = tuple[str, str]
+_StageModel = tuple[str, str, str]
+_TrialKey = tuple[str, str, str, int, int]
 
 
 @dataclass(frozen=True)
@@ -57,6 +59,10 @@ class _Trial:
     wall: Decimal | None
     synthetic: bool
     record: dict
+
+    @property
+    def key(self) -> _TrialKey:
+        return (self.role, self.arm, *self.pair, self.attempt)
 
 
 @dataclass
@@ -155,10 +161,15 @@ def _trials(source: _Source, path: str) -> list[_Trial]:
     return source.trials
 
 
+def _same_record(left: dict, right: dict) -> bool:
+    # Dict equality would also equate different JSON types such as true and 1.
+    return left is right or encode(left) == encode(right)
+
+
 def _pool(
     trials: Iterable[_Trial], path: str, synthetic: bool | None
 ) -> tuple[dict[_ArmKey, _Arm], bool | None]:
-    seen: dict[tuple[str, str, str, int, int], dict] = {}
+    seen: dict[_TrialKey, dict] = {}
     arms: dict[_ArmKey, _Arm] = {}
     for trial in trials:
         require(
@@ -167,15 +178,10 @@ def _pool(
             "mixed_synthetic",
         )
         synthetic = trial.synthetic
-        key = (trial.role, trial.arm, *trial.pair, trial.attempt)
+        key = trial.key
         copy = seen.get(key)
         if copy is not None:
-            # Dict equality would also equate different JSON types such as true and 1.
-            require(
-                copy is trial.record or encode(copy) == encode(trial.record),
-                path + ".trials",
-                "identity_conflict",
-            )
+            require(_same_record(copy, trial.record), path + ".trials", "identity_conflict")
             continue
         seen[key] = trial.record
 
@@ -267,13 +273,15 @@ def _model(model: _Model) -> dict[str, str]:
     return {"model": model[0], "reasoning": model[1]}
 
 
-def _candidate_result(pilot: str, role: str, arm: _Arm) -> dict:
+def _candidate_result(
+    pilot: str, role: str, model: _Model, *, attempts: int = 0, unfinished: int = 0
+) -> dict:
     return {
         "pilot": pilot,
         "stage": _STAGES[role],
-        "candidate": _model(arm.model),
-        "attempts": arm.attempts,
-        "unfinished": arm.unfinished,
+        "candidate": _model(model),
+        "attempts": attempts,
+        "unfinished": unfinished,
     }
 
 
@@ -311,7 +319,9 @@ def _decision(
     base_cost, base_wall, base_day = _measurements(baseline, pairs, path)
     latest = max(mine_day, base_day) if mine_day is not None and base_day is not None else None
 
-    result = _candidate_result(name, role, candidate)
+    result = _candidate_result(
+        name, role, candidate.model, attempts=candidate.attempts, unfinished=candidate.unfinished
+    )
     result.update(
         baseline=_model(baseline.model),
         verdict=_VERDICTS[verdict],
@@ -325,13 +335,50 @@ def _decision(
     return result, latest
 
 
+def _undecided_results(
+    sources: Iterable[tuple[str, list[_Trial]]], decided: set[_StageModel]
+) -> Iterable[dict]:
+    observed: dict[_StageModel, dict] = {}
+    records: dict[_TrialKey, list[dict]] = defaultdict(list)
+    for name, trials in sources:
+        for trial in trials:
+            key = (_STAGES[trial.role], *trial.model)
+            if key in decided:
+                continue
+
+            # Independent pilots can reuse a trial key. Only identical records are copies.
+            copies = records[trial.key]
+            if copies and any(_same_record(copy, trial.record) for copy in copies):
+                continue
+            copies.append(trial.record)
+
+            result = observed.get(key)
+            if result is None:
+                result = _candidate_result(name, trial.role, trial.model)
+                result.update(
+                    baseline=None,
+                    verdict="insufficient",
+                    pairs=0,
+                    complete_pairs=None,
+                    reliability_failures=0,
+                    measures=[],
+                    cost_usd={"candidate": None, "baseline": None},
+                    wall_s={"candidate": None, "baseline": None},
+                )
+                observed[key] = result
+            result["attempts"] += 1
+            result["unfinished"] += trial.outcome != "completed"
+
+    return observed.values()
+
+
 def read_pilots(refs: list[dict], roots: dict[str, Path]) -> dict:
     """Return the recorded decisions and any models still awaiting a pilot verdict."""
     cache: dict[Path, _Source] = {}
+    trial_sources: dict[Path, tuple[str, list[_Trial]]] = {}
     synthetic = None
     pilots, results = [], []
-    decided: set[tuple[str, str, str]] = set()
-    observed: dict[tuple[str, str, str], tuple[str, str, _Arm]] = {}
+    decided: set[_StageModel] = set()
 
     for index, ref in enumerate(items(refs, "pilots", empty=True)):
         path = f"pilots[{index}]"
@@ -353,12 +400,13 @@ def read_pilots(refs: list[dict], roots: dict[str, Path]) -> dict:
             text(filename, path + ".trials")
             local, trials = _source(root, filename, roots, cache, path + ".trials")
             if local not in trial_files:
-                trial_files[local] = _trials(trials, path)
+                trials_in_file = _trials(trials, path)
+                trial_files[local] = trials_in_file
+                if local not in trial_sources:
+                    trial_sources[local] = (name, trials_in_file)
                 if local not in sources:
                     sources[local] = {"name": Path(filename).name, "sha256": trials.sha256}
         arms, synthetic = _pool(chain.from_iterable(trial_files.values()), path, synthetic)
-        for (role, _), arm in arms.items():
-            observed.setdefault((_STAGES[role], *arm.model), (name, role, arm))
 
         latest = None
         seen: set[_ArmKey] = set()
@@ -378,19 +426,5 @@ def read_pilots(refs: list[dict], roots: dict[str, Path]) -> dict:
             }
         )
 
-    for model, (name, role, arm) in observed.items():
-        if model not in decided:
-            result = _candidate_result(name, role, arm)
-            result.update(
-                baseline=None,
-                verdict="insufficient",
-                pairs=0,
-                complete_pairs=None,
-                reliability_failures=0,
-                measures=[],
-                cost_usd={"candidate": None, "baseline": None},
-                wall_s={"candidate": None, "baseline": None},
-            )
-            results.append(result)
-
+    results.extend(_undecided_results(trial_sources.values(), decided))
     return {"synthetic": bool(synthetic) if pilots else None, "pilots": pilots, "results": results}
