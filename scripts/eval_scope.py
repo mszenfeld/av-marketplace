@@ -620,7 +620,8 @@ def _work(plan: dict) -> tuple:
     return plan["purpose"], plan["variable"], plan["metric_profile"]["work_unit"]
 
 
-def _required_quality(plan: dict) -> list[str]:
+def required_quality(plan: dict) -> list[str]:
+    """Return required quality metrics in frozen rule order."""
     specs = plan["metric_profile"]["metrics"]
     return [
         rule["metric"]
@@ -630,7 +631,8 @@ def _required_quality(plan: dict) -> list[str]:
     ]
 
 
-def _required_cases(plan: dict) -> dict:
+def required_cases(plan: dict) -> dict:
+    """Index the required cases by identity for comparisons between plans."""
     return {
         (case["case_id"], case["case_version"]): {
             key: value
@@ -667,12 +669,12 @@ def _date_key(entry: dict) -> tuple[datetime, str]:
 def history(entry: dict, previous: list[dict]) -> list[dict]:
     """Compare a single quality metric across validated historical inputs."""
     plan = entry["plan"]
-    metric_name, required_cases = None, None
+    metric_name, current_cases = None, None
     series: Iterable[tuple[datetime | None, str | None, dict]]
     if plan is not None:
         work = _work(plan)
-        metric_name = _required_quality(plan)[0]
-        required_cases = _required_cases(plan)
+        metric_name = required_quality(plan)[0]
+        current_cases = required_cases(plan)
         current_date = _date_key(entry)
         earlier = sorted(
             (
@@ -709,10 +711,10 @@ def history(entry: dict, previous: list[dict]) -> list[dict]:
             reason = "not_comparable"
         elif past is not entry and (
             other["metric_profile"] != plan["metric_profile"]
-            or metric_name not in _required_quality(other)
+            or metric_name not in required_quality(other)
         ):
             reason = "other_metrics"
-        elif past is not entry and _required_cases(other) != required_cases:
+        elif past is not entry and required_cases(other) != current_cases:
             reason = "other_cases"
         elif past is not entry and (
             any(other[key] != plan[key] for key in ("level", "split", "stop"))

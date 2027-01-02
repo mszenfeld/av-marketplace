@@ -272,6 +272,214 @@ show `not_comparable`. These rows do not contribute a quality delta. A
 baseline change is shown separately from the candidate's change against
 its own baseline.
 
+## Compare models by stage
+
+Use `models` to see which models did better or worse at each stage of work,
+what they cost, how long they took, and what is still unknown. `report`
+checks recorded series against their own baselines and writes `result.json`;
+`models` reads those results and recorded pilot decisions. It does not run
+models or approve a release. It keeps whole configurations and preliminary
+pilots separate from stage results and does not rank models across stages.
+
+### Build the comparison
+
+Generate a sample with fictional model names, then rebuild it from its
+saved inputs to see how the CLI fits together:
+
+```sh
+out=$(mktemp -d)
+sample="$out/models"
+python3 scripts/av_eval_models_examples.py --out "$sample"
+
+set --
+for result in "$sample"/*/report/result.json; do
+  base_dir=${result%/report/result.json}
+  set -- "$@" --result "${base_dir##*/}=$result"
+done
+python3 scripts/av_eval.py models --definition "$sample/definition.json" \
+  "$@" --root "demo=$sample" --out "$out/comparison"
+```
+
+For your own data, repeat `--result NAME=FILE` once per `result.json`.
+Use those names in the definition's series references. Repeat
+`--root NAME=DIR` as needed for pilot files. Either flag can be omitted
+if there are no inputs of that type. Use a new or empty output directory
+for changed inputs. Running the command again with identical outputs
+leaves those files untouched.
+
+| File | Contents |
+|---|---|
+| `report.html` | Standalone report in Polish with no external assets. Open it in a browser and choose **Print → Save as PDF**. The print layout uses A4 landscape. |
+| `comparison.json` | Versioned comparison data for reuse in presentations. |
+| `charts/<part-id>.svg` | Main-group charts for parts with series. `charts/configurations.svg` covers whole configurations when measured. The same charts are embedded in the HTML. |
+| `report.sha256` | SHA-256 checksums of the HTML, JSON and SVGs. Run `shasum -a 256 -c report.sha256` from the output directory. |
+
+Only the sample's `report/` directory is meant for sharing. Keep its
+definition, pilot inputs, frozen configurations and intermediate reports
+private. Those files can contain real model selectors even though the
+measurements are fictional. The local QA server publishes only this
+sample's `report/` at <http://127.0.0.1:8127/models/report/report.html>.
+
+### Write the definition
+
+All fields in the table are required unless marked optional. Vendor, model
+and configuration IDs use lowercase letters, digits and hyphens. Keep IDs
+unique within each list, and assign each selector to only one model.
+
+| Field | What to set |
+|---|---|
+| `kind`, `schema_version` | `"model_report"` and the integer `1`. |
+| `title`, `date`, `synthetic` | A nonempty title, a `YYYY-MM-DD` date and a boolean. Set `synthetic: true` only for sample data. All inputs must agree with this flag. |
+| `approval` | `null` for draft descriptions, or `{"date", "ref"}` with a `YYYY-MM-DD` date and a reference to the owner's approval of those descriptions. This is not a trial or baseline approval. |
+| `vendors` | Nonempty list of `{"id", "name", "producer"}` in column order. `name` is the column heading; `producer` is the full company name. |
+| `models` | Nonempty list of `{"id", "name", "vendor", "selectors"}`. Use a display name of at most 24 characters, a vendor ID and a nonempty list of recorded selectors. |
+| `stages` | Exactly one object for each stage ID: `planning`, `plan_check`, `coding`, `code_review`, `findings_check`, `test_planning`, `app_testing`, `coordination`. Each object has the fields below. |
+| `stages[].id`, `stages[].example`, `stages[].success`, `stages[].typical_error`, `stages[].checked_by` | Use a stage ID and text or `null` for the example, success criterion and typical error. `checked_by` is a list of distinct values from `test`, `person`, `model`; use `[]` if not established. |
+| `stages[].lineup`, `stages[].current` | `lineup` lists the models planned for this stage as `{"model", "note"}`, without repeating model IDs. Use `null` when there is no note. `current` is the ID of the model used today; it must appear in `lineup` and be the baseline model for the first series in every part that has one. |
+| `stages[].parts` | Nonempty list of `{"name", "gap", "measures", "series"}`. Give different work separate parts when the results should not be combined, for example API tests and browser tests. Names must be unique within the stage and may be `null` only for a single part. |
+| `configurations` | `{"gap", "measures", "items"}`. Each item has `{"id", "name", "description", "series"}` and describes a complete set of roles, not a single model. The first series across `items` must compare against the current set, not against a listed configuration. Use `items: []` when no configurations are planned. |
+| `gap`, `measures`, `series` | A note on missing evidence (or `null`), a map from required quality metric IDs to reader-facing labels, and a list of `{"result", "series_id"}` with optional `label`. Use `series: []` for a part or configuration without recorded series. `label` names the whole [comparison group](#read-ratings-and-groups), not the series: set it on the series of that group listed first in the definition. Labels on the group's other series are not shown. For a separate group, the label replaces the difference text in the overview; the details still list the differences. |
+| `pilots` | List of `{"name", "root", "decisions", "trials"}` or `[]`. `root` names a `--root` directory. `decisions` is a relative path, and `trials` is a nonempty list of relative paths under that root. |
+
+The report prints descriptions, labels and pilot names from the
+definition verbatim. It also prints `--result` names and the file names
+of pilot decisions and trials, without their directories. None of these
+may contain code, private project or repository names, or text from
+closed tasks. Review the output before sharing it; reports built from
+real data also include model selectors in their technical data.
+
+### Read ratings and groups
+
+A series is rated from the required quality metrics and thresholds in its
+frozen plan:
+
+- `worse` if any required quality metric regressed beyond its threshold,
+  even if another improved. Exhausting retries can give `worse` when the
+  reliability threshold fails; an interruption alone is not such a failure.
+- `better` if at least one required quality metric improved beyond its
+  threshold and the rest were within tolerance or also improved; `same` if
+  all were within tolerance.
+- `insufficient` if the evidence cannot establish a rating, for example
+  because the series was interrupted or there were too few assessed pairs.
+
+The main number is the first required quality metric other than
+`unfinished_rate`, or `unfinished_rate` if it is the only one. Cost and
+waiting time do not determine the rating. Missing measurements are not
+zero. A cost comparison needs measured costs on the same basis and in the
+same unit; tariff estimates also need the same known tariff version.
+
+Each part's first series sets the main group. A different role, baseline,
+required cases, repetitions, retry policy, assessment (including the judging
+profile), thresholds or trial conditions keeps a series out of that group.
+Separate groups show why; a model tested only in one of them is marked as
+such, rather than as untested in the overview. A qualifying direct
+comparison appears in the stage details instead.
+
+Different reasoning settings are separate variants. To count several
+series as observations of one variant in a group, keep the same effective
+arm configuration, not just the same model name and reasoning setting.
+The series stay visible individually. If their decisive ratings agree,
+the variant keeps that rating; if they disagree, the report marks the
+result mixed and leaves the relevant best or worst answer unresolved.
+With no decisive rating the result is insufficient. Costs come from the
+latest decisive series supporting the combined rating. If the current
+model is the other side of a cost comparison, use its measurement from
+that same series, not its range across the group. When at least three
+candidates have decisive ratings, the report asks for an independent
+confirmation of the best candidate's advantage if one is still missing.
+
+### Compare two candidates directly
+
+When several candidates beat the current model or several do worse,
+the report does not pick the best or worst by comparing their gaps against
+that baseline. A candidate needs an unambiguous head-to-head advantage
+(or disadvantage for worst) against each rival for that spot. One metric
+improving and another regressing does not settle a head-to-head result.
+
+Both arms must exactly match candidate arms from the main group, including
+the frozen configuration, experiment profile, role assignments and routes.
+The required cases, assessment and retry policy must match. Only the
+baseline, repetitions and thresholds may differ from the main group.
+
+To collect this evidence with a real [baseline registry](#approve-a-role-baseline):
+
+1. Compare both candidates against the current approved baseline. Run
+   `av_eval.py report --baselines` with the registry still pointing to that
+   baseline and keep both `result.json` results.
+2. Separately calibrate one candidate's arm and obtain owner approval to
+   activate it as the new baseline for the same target and variant. The
+   original approval does not cover this arm or authorize this work.
+3. Run the other candidate against the new baseline. Save its `result.json`
+   while that baseline is active.
+4. Restore the original approval with `baseline switch`. Add the saved
+   results to the same part in the definition, listing a series against the
+   original baseline first. `models` reads these snapshots; rerunning
+   `report` for a series against an inactive baseline would give
+   `superseded_baseline`.
+
+### Include recorded pilots
+
+A pilot answers whether a model is worth further testing; it does not count
+as a full series. Use one decision per candidate arm and role, with as many
+candidates in that role as needed. A follow-up pilot reusing baseline trials
+must list its own `trials.jsonl` **and** the first pilot's trial file in its
+`trials` list. Mark runs repeated only to check for changed conditions as
+controls.
+
+| File | Fields the report reads |
+|---|---|
+| `decisions.json` | Array of objects with `role`, `candidate` and `baseline` (arm IDs), `verdict`, `pairs` (arrays of `[task, rep]`), `conditions`, and `reliability_failures` (list of strings, counted but not printed). Optional `complete_pairs` lists positive repetition numbers for complete sets; the report counts these separately from `pairs`. |
+| `decisions.json` → `conditions` | Object keyed by `recall`, `n_invalid`, `rubric_mean`, `blockers`, `hidden_test_passed` or `points`. Each value is either `null` or `{"candidate", "baseline", "holds"}` with numeric measurements and a boolean saying whether the threshold held. |
+| `trials.jsonl` | One JSON object per line. `role`, `arm`, `task`, `rep` and `attempt` identify a trial. The report skips controls with `rep: 0` or `stage: "control"`; `stage` is optional. Use positive integers for `rep` and `attempt` on measured trials. Supply `model` as `selector:reasoning` (split at the last colon), `outcome`, and `finished` as a `YYYY-MM-DD` date or ISO 8601 timestamp with a time zone. Give `cost_list_usd` and `wall_s` as numbers if measured; omit them or use `null` for missing values. Add `"synthetic": true` to sample trials only; omit it for real trials. |
+
+Role values are `plan`, `impl`, `review` and `qa`, for planning, coding,
+code review and application testing. Use verdicts `warto dalej testować`,
+`nie warto` (or `odpada`), and `za mało danych`. A tested model not named
+as either arm of any decision for the role is shown with insufficient
+pilot data.
+
+Identical trial records count once. An unmarked repeat with the same key
+but different content stops the report with `identity_conflict`. For pilot
+means, take the latest attempt other than `harness_failure` on each side of
+each listed pair, average the repetitions within a task, then average the
+tasks. If a measurement is missing, its mean is unavailable. The report
+still counts failed attempts; a reliability failure can also be a completed
+attempt rejected by a pilot rule.
+
+### Fix input errors
+
+The command exits `0` on success or `2` on an input or output error.
+If the diagnostic has a code (`code: field`), use the field to locate the problem.
+
+| Code or message | What to do |
+|---|---|
+| `invalid_json`, `duplicate_key`, `non_finite` | Fix the JSON or JSONL syntax, remove repeated keys and use finite numbers. |
+| `unsupported_version` | Use a version 1 definition and results from a compatible `report` command. |
+| `missing_field`, `unexpected_field`, `invalid_field` | Match the schema and allowed values above. Provide results with frozen plans, put `omp_quality` series of kind `model` or `role` in stage parts, and put kind `configuration` under configurations. Use distinct `NAME=PATH` aliases for each repeatable flag. |
+| `duplicate_id` | Remove duplicate IDs, selectors, series or plan references, repeated task–repetition pairs, or repeated decisions for the same candidate arm and role within one pilot. |
+| `missing_series`, `unlisted_series` | Check `--result` aliases and `series_id` values. Include every eligible series in the supplied results, even if a candidate lost. |
+| `unknown_model` | Map each recorded model selector to a catalog entry. |
+| `lineup_mismatch` | Put stage candidates in `lineup` and make sure each part starts with the `current` model as its baseline. For configurations, list a series against the current set before any comparison between listed sets. |
+| `missing_label` | Add a reader-facing label in `measures` for each required quality metric. |
+| `threshold_mismatch`, `measurement_mismatch` | Regenerate `result.json` from attempts and rules that match the frozen plan, including the case and repetition matrix. Do not edit the aggregates or thresholds in the result. |
+| `identity_conflict` | Mark control repeats with `rep: 0` or `stage: "control"`; unmarked repeats under the same key must be identical. Supply the original pilot's trial file if using its baseline. Check for missing trials for a decision's pairs or different setups being treated as one model variant or configuration. |
+| `mixed_synthetic` | Keep sample inputs and real evidence in separate reports with the matching `synthetic` flag. |
+| `evidence_missing`, `unsafe_path` | Supply readable pilot files using root names from `--root` and relative paths that stay inside those directories. |
+| `occupied_output`, `protected_input` | Use a fresh `--out` directory. Do not put an output over an input or use symlinks for files or subdirectories in the output tree. |
+| `File operation failed: …` | Check that the `--definition` and `--result` paths exist and are readable and that `--out` is writable. This message does not name the file. |
+
+### Reuse the results in a presentation
+
+Use `comparison.json` as the source: `overview` gives the rows and model
+blocks by vendor, including separate groups. In `overview` and `pilot.rows`,
+a block's `current` flag identifies the model used today at that stage.
+A reference in a separate group can still be the current model.
+Use each measurement's `display` text for the numbers as shown, including units, ranges and missing
+values. Use `stages[].parts[].summary` or `configurations.summary` for the
+best, worst, cost and open questions, and `glossary` for plain-language
+definitions. Take the matching `charts/*.svg` directly from the output
+rather than redrawing the bars from rounded display values.
+
 ## Model-free replay (L0)
 
 L0 runs recorded decisions against a base and a candidate in the OMP edition.

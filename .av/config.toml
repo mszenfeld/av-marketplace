@@ -6,15 +6,14 @@ mutations = "deny"
 start_services = "ask"
 
 [env.targets]
-# Rendered evaluation reports, docs/evaluations.md ("Try the contract"). No other committed file names a port
-# for them: env.services.up binds this one, so change it in both places.
+# Rendered evaluation reports. If changing the port, update env.services.up and the URL in docs/evaluations.md.
 reports = "http://127.0.0.1:8127"
 
 [env.services]
-# scripts/av_eval_report_examples.py:406-407 writes <name>/report/, and report() in scripts/av_eval.py puts report.html there.
+# generate() in scripts/av_eval_report_examples.py calls report() in scripts/av_eval.py to write <name>/report/report.html.
 health = ["reports:/examples/improvement/report/report.html"]
-# Builds the pages in a temporary directory and serves them with their linked evidence files, as described in
-# docs/evaluations.md ("Try the contract"). The loopback server follows
+# Serves the contract examples with their linked evidence, but publishes only report/ for the model comparison
+# sample (docs/evaluations.md). The loopback server follows
 # plugins/code-review/skills/overview-format/scripts/overview.py:1325-1336; it builds the pages again on the
 # first request after a change to scripts/*.py.
 up = '''
@@ -41,7 +40,7 @@ site, lock, built = work / "site", Lock(), 0
 
 
 def refresh():
-    """Build both example sets again whenever a script has changed."""
+    """Build every example set again whenever a script has changed."""
     global built
     newest = max(path.stat().st_mtime_ns for path in scripts.glob("*.py"))
     if newest == built:
@@ -49,6 +48,10 @@ def refresh():
     shutil.rmtree(site, ignore_errors=True)
     for name, script in (("examples", "av_eval_report_examples.py"), ("demo", "av_eval_examples.py")):
         subprocess.run([sys.executable, "-B", scripts / script, "--out", site / name], check=True)
+    models = work / "models"
+    shutil.rmtree(models, ignore_errors=True)
+    subprocess.run([sys.executable, "-B", scripts / "av_eval_models_examples.py", "--out", models], check=True)
+    shutil.copytree(models / "report", site / "models" / "report")
     built = newest
 
 
